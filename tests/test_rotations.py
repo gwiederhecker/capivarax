@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from brillouinx import rotations as rot
+from capivarax import rotations as rot
 
 rng = np.random.default_rng(1234)
 
@@ -137,7 +137,7 @@ def test_bond_matrix_matches_full_tensor_rotation():
 
 
 def test_isotropic_stiffness_invariant():
-    from brillouinx.materials import voigt_from_components
+    from capivarax.materials import voigt_from_components
 
     C = voigt_from_components({"c11": 78e9, "c12": 16e9}, "isotropic")
     R = random_R()

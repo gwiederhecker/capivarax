@@ -1,8 +1,8 @@
 """Material library: named materials loaded from YAML/JSON files.
 
-File format (``format: brillouinx-materials/1``)::
+File format (``format: capivarax-materials/1``)::
 
-    format: brillouinx-materials/1
+    format: capivarax-materials/1
     materials:
       SiO2:
         description: Fused silica
@@ -35,7 +35,7 @@ from .material import Material
 
 __all__ = ["MaterialLibrary", "builtin_library", "numbat_library", "load_library"]
 
-FORMAT = "brillouinx-materials/1"
+FORMAT = "capivarax-materials/1"
 
 
 class MaterialLibrary:
@@ -134,8 +134,8 @@ def numbat_library() -> MaterialLibrary:
 def load_library(sources: Iterable[str] | None, base_dir: str | None = None) -> MaterialLibrary:
     """Build a library from a list of sources.
 
-    ``builtin`` (brillouinx's own entries), ``numbat`` (the bundled NumBAT files),
-    a brillouinx YAML/JSON file, a single NumBAT JSON file, or a NumBAT
+    ``builtin`` (capivarax's own entries), ``numbat`` (the bundled NumBAT files),
+    a capivarax YAML/JSON file, a single NumBAT JSON file, or a NumBAT
     ``material_data`` directory.
     """
     lib = MaterialLibrary()

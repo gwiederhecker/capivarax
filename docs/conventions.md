@@ -35,7 +35,7 @@ wafer and then turn the propagation direction by phi within the wafer plane" is
 `[x-cut-y-prop, {axis_angle: {axis: y, angle_deg: -phi}}]` (turning the crystal by `-phi`
 about the wafer normal turns the guide by `+phi` relative to the crystal).
 
-`brillouinx orient '<json spec>'` prints `R`; `brillouinx materials LiNbO3 --orientation x-cut-y-prop`
+`capivarax orient '<json spec>'` prints `R`; `capivarax materials LiNbO3 --orientation x-cut-y-prop`
 prints the crystal and lab-frame tensors.
 
 ## Tested properties (tests/test_rotations.py, tests/test_fem_consistency.py)

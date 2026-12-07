@@ -5,8 +5,8 @@ import pytest
 from scipy.optimize import brentq
 from scipy.special import iv, jv, jvp, kv, kvp
 
-from brillouinx import rotations as rot
-from brillouinx.materials import MaterialLibrary, builtin_library
+from capivarax import rotations as rot
+from capivarax.materials import MaterialLibrary, builtin_library
 
 from conftest import const_material, make_solver
 

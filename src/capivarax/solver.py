@@ -1,6 +1,6 @@
 """Optical mode solver for straight waveguides (mixed Nedelec x Lagrange, complex PETSc/SLEPc).
 
-Two drivers share one set of assembled blocks (see :mod:`brillouinx.forms`):
+Two drivers share one set of assembled blocks (see :mod:`capivarax.forms`):
 
 * :meth:`OpticalModeSolver.solve_wavelength`: fixed ``k0``, quadratic
   eigenproblem in ``beta`` (SLEPc PEP, TOAR, shift-and-invert about
@@ -34,7 +34,7 @@ from .transforms import CoordinateTransform, Identity
 __all__ = ["OpticalModeSolver", "Mode", "SolverSettings"]
 
 if not np.issubdtype(PETSc.ScalarType, np.complexfloating):  # pragma: no cover
-    raise ImportError("brillouinx needs a complex PETSc/SLEPc build (petsc=*=complex*)")
+    raise ImportError("capivarax needs a complex PETSc/SLEPc build (petsc=*=complex*)")
 
 
 @dataclass

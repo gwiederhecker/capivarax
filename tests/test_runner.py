@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import yaml
 
-from brillouinx.runner import run
+from capivarax.runner import run
 
 pytestmark = pytest.mark.slow
 
@@ -39,7 +39,7 @@ def test_run_yaml(tmp_path):
     f.write_text(INPUT)
     res = run(str(f))
     out = json.loads((tmp_path / "out" / "results.json").read_text())
-    assert out["format"] == "brillouinx-results/1"
+    assert out["format"] == "capivarax-results/1"
     assert len(out["solves"]) == 2 and len(out["solves"][0]["modes"]) == 2
     reg = {r["name"]: r for r in out["solves"][0]["regions"]}
     e = np.array(reg["core"]["eps_lab_real"])

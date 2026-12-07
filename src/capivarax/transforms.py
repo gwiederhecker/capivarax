@@ -9,7 +9,7 @@ into equivalent material tensors on the computational coordinates ``xi``
     \tilde\varepsilon = \det(J)\, J^{-1} \varepsilon J^{-T}, \qquad
     \tilde\mu = \det(J)\, J^{-1} \mu J^{-T}.
 
-The straight-guide forms in :mod:`brillouinx.forms` take ``eps`` and
+The straight-guide forms in :mod:`capivarax.forms` take ``eps`` and
 ``mu_inv`` as UFL tensor expressions, so a twisted guide (helicoidal map,
 ``J`` with a ``z`` column ``(alpha*xi2, -alpha*xi1, 1)``) or a PML (complex
 stretch ``J = diag(s_x, s_y, 1)``) only needs a new :class:`CoordinateTransform`

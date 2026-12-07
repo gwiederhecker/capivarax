@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "brillouinx/input/1",
-  "title": "brillouinx optical mode-solver input",
+  "$id": "capivarax/input/1",
+  "title": "capivarax optical mode-solver input",
   "description": "Lengths and wavelengths in micrometres. Solver frame: x, y transverse (y = wafer normal), z propagation.",
   "type": "object",
   "required": ["geometry", "wavelength"],
@@ -13,7 +13,7 @@
       "additionalProperties": false,
       "properties": {
         "library": {"type": "array", "items": {"type": "string"},
-                    "description": "'builtin', a brillouinx YAML/JSON material file, a NumBAT material JSON, or a NumBAT material_data directory"},
+                    "description": "'builtin', a capivarax YAML/JSON material file, a NumBAT material JSON, or a NumBAT material_data directory"},
         "define": {"type": "object", "additionalProperties": {"$ref": "#/$defs/material"}}
       }
     },

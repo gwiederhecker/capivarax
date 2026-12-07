@@ -1,4 +1,4 @@
-"""brillouinx: vector FEM mode solvers for (eventually twisted) optical and acoustic waveguides."""
+"""capivarax: vector FEM mode solvers for (eventually twisted) optical and acoustic waveguides."""
 
 __version__ = "0.1.0.dev0"
 

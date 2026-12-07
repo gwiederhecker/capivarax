@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from brillouinx.geometry import Geometry, build_mesh
-from brillouinx.materials import Constant, Material, MaterialLibrary, OpticalModel, builtin_library
-from brillouinx.solver import OpticalModeSolver, SolverSettings
+from capivarax.geometry import Geometry, build_mesh
+from capivarax.materials import Constant, Material, MaterialLibrary, OpticalModel, builtin_library
+from capivarax.solver import OpticalModeSolver, SolverSettings
 
 
 def make_solver(geom: dict, lib: MaterialLibrary | None = None, degree: int = 2, family: str = "N1curl",

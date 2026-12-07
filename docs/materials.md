@@ -1,10 +1,10 @@
 # Material library
 
-Materials are YAML (or JSON) files with `format: brillouinx-materials/1`; see
-`src/brillouinx/materials/data/builtin.yaml` for complete examples.
+Materials are YAML (or JSON) files with `format: capivarax-materials/1`; see
+`src/capivarax/materials/data/builtin.yaml` for complete examples.
 
 ```yaml
-format: brillouinx-materials/1
+format: capivarax-materials/1
 materials:
   MyCrystal:
     description: free text
@@ -51,7 +51,7 @@ primary sources cited in the file; the values were checked against published ind
 
 ## NumBAT material library
 NumBAT's `backend/material_data/*.json` (46 files, commit `c8c9871`, 1 Dec 2026) is bundled
-unmodified in `src/brillouinx/materials/data/numbat/` with NumBAT's licence and a `NOTICE.md`
+unmodified in `src/capivarax/materials/data/numbat/` with NumBAT's licence and a `NOTICE.md`
 giving copyright and provenance. Use it with
 
 ```yaml
@@ -65,7 +65,7 @@ NumBAT files store a single, non-dispersive optical index (`Re_n`, `Im_n`; one f
 imported; NumBAT's cuts assume its own frame, so check them against `docs/conventions.md`.
 
 To contribute a material upstream:
-`brillouinx materials LiNbO3 --wavelength 1.55 --export-numbat LiNbO3_2026_X.json`, fill in
+`capivarax materials LiNbO3 --wavelength 1.55 --export-numbat LiNbO3_2026_X.json`, fill in
 author/date/doi, and open a pull request against NumBAT. The export writes the index (and full
 `eps_ij` tensor for anisotropic media) at that wavelength, all non-zero Voigt components, and named
 orientations as axis-angle codes. `tests/test_materials.py` checks that the export reloads to the

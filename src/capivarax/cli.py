@@ -1,4 +1,4 @@
-"""Command line: ``brillouinx run input.yaml``, ``brillouinx materials``, ``brillouinx orient``."""
+"""Command line: ``capivarax run input.yaml``, ``capivarax materials``, ``capivarax orient``."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="brillouinx")
+    p = argparse.ArgumentParser(prog="capivarax")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="solve the modes described by a YAML/JSON input")
     r.add_argument("input")

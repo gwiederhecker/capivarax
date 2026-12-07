@@ -10,7 +10,7 @@ import time
 import numpy as np
 import yaml
 
-from brillouinx.runner import build_problem
+from capivarax.runner import build_problem
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

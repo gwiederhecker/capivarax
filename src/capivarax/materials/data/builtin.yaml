@@ -1,4 +1,4 @@
-# Built-in materials for brillouinx.
+# Built-in materials for capivarax.
 #
 # Optical dispersion coefficients are taken from the refractiveindex.info
 # database (M. N. Polyanskiy, Sci. Data 11, 94 (2024); CC0 1.0 public-domain
@@ -8,7 +8,7 @@
 # used by the optical solver; they are here so the elastic solver can share
 # this library.  NumBAT's own files are bundled separately in numbat/.  Every entry records its primary source (``references``) and
 # the transcription it was taken from (``data_source``).
-format: brillouinx-materials/1
+format: capivarax-materials/1
 materials:
   Vacuum:
     description: Vacuum

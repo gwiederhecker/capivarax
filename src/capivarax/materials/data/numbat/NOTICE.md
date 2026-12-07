@@ -10,11 +10,11 @@ and contributors, and is distributed under the GNU General Public License
 licence text is in `LICENSE-NumBAT-GPL-3.0.txt`). Each file names the authors
 and the publication its values come from (`author`, `date`, `doi`).
 
-brillouinx loads these files with `materials: {library: [builtin, numbat]}`.
+capivarax loads these files with `materials: {library: [builtin, numbat]}`.
 Each file holds a single, non-dispersive optical index valid near the
 wavelength it was written for.
 
 Please cite NumBAT and the original data sources when you use these values.
 To contribute a material upstream, export it with
-`brillouinx materials NAME --export-numbat NAME.json --wavelength WL` and open a
+`capivarax materials NAME --export-numbat NAME.json --wavelength WL` and open a
 pull request against NumBAT.

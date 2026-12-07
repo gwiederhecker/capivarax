@@ -6,7 +6,7 @@ from importlib import resources
 import pytest
 import yaml
 
-SCHEMA = json.loads(resources.files("brillouinx").joinpath("schema/input.schema.json").read_text())
+SCHEMA = json.loads(resources.files("capivarax").joinpath("schema/input.schema.json").read_text())
 EXAMPLES = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "..", "examples", "*.yaml")))
 
 

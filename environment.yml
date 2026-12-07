@@ -1,5 +1,5 @@
-# conda env create -f environment.yml && conda activate brillouinx && pip install -e . --no-deps
-name: brillouinx
+# conda env create -f environment.yml && conda activate capivarax && pip install -e . --no-deps
+name: capivarax
 channels:
   - conda-forge
 dependencies:

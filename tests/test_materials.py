@@ -6,8 +6,8 @@ import textwrap
 import numpy as np
 import pytest
 
-from brillouinx.materials import MaterialLibrary, builtin_library, load_library, make_model
-from brillouinx.materials.importers import load_numbat_json, load_rii_file
+from capivarax.materials import MaterialLibrary, builtin_library, load_library, make_model
+from capivarax.materials.importers import load_numbat_json, load_rii_file
 
 LIB = builtin_library()
 
@@ -58,7 +58,7 @@ def test_tabulated_and_constant():
 def test_yaml_roundtrip_and_user_file(tmp_path):
     f = tmp_path / "mine.yaml"
     f.write_text(textwrap.dedent("""
-        format: brillouinx-materials/1
+        format: capivarax-materials/1
         materials:
           Glass:
             optical: {type: isotropic, n: {model: constant, n: 1.47}}
@@ -155,7 +155,7 @@ def test_bundled_numbat_library():
 
 
 def test_numbat_export_roundtrip(tmp_path):
-    from brillouinx.materials.importers import material_to_numbat
+    from capivarax.materials.importers import material_to_numbat
 
     lib = load_library(["builtin"])
     for name, wl in (("LiNbO3", 1.55), ("Si", 1.55), ("KTP", 1.064)):

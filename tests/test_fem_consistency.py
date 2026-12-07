@@ -3,11 +3,11 @@
 import numpy as np
 import pytest
 
-from brillouinx import rotations as rot
-from brillouinx.geometry import Geometry, build_mesh
-from brillouinx.materials import Constant, Material, MaterialLibrary, OpticalModel, builtin_library
-from brillouinx.solver import OpticalModeSolver, SolverSettings
-from brillouinx.transforms import DiagonalStretch
+from capivarax import rotations as rot
+from capivarax.geometry import Geometry, build_mesh
+from capivarax.materials import Constant, Material, MaterialLibrary, OpticalModel, builtin_library
+from capivarax.solver import OpticalModeSolver, SolverSettings
+from capivarax.transforms import DiagonalStretch
 
 from conftest import const_material, make_solver
 

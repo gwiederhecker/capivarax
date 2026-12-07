@@ -139,7 +139,7 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
 
     msh = solver.mesh
     results: dict[str, Any] = {
-        "format": "brillouinx-results/1",
+        "format": "capivarax-results/1",
         "code_version": __version__,
         "name": cfg.get("name", ""),
         "input": cfg,

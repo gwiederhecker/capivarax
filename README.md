@@ -1,11 +1,11 @@
-# brillouinx
+# capivarax
 
 Vector finite-element mode solver for optical waveguides with fully anisotropic, rotated crystals,
 built on FEniCSx (DOLFINx 0.11, complex PETSc/SLEPc) and gmsh. It is the first piece of a Brillouin
 package for straight and, later, helically twisted waveguides; the elastic (SAFE) and gain modules
 will share the same material library and declarative input.
 
-GPL-3.0-or-later. *The name is a placeholder (see "Open decisions").*
+GPL-3.0-or-later. Named after the capivaras (capybaras) of Campinas.
 
 ## What it does
 * Mixed Nedelec (`N1curl`/`N2curl`) x Lagrange formulation, `E = (e_t, e_z) exp(i beta z)` with no
@@ -19,7 +19,7 @@ GPL-3.0-or-later. *The name is a placeholder (see "Open decisions").*
   for upstream contributions; refractiveindex.info (CC0) files can be read directly.
 * Explicit crystal orientation per region: named cuts, lab/crystal axis maps, axis-angle, Euler
   angles (scipy convention), matrices, NumBAT axis-angle codes, and lab-frame sequences of these.
-* Declarative YAML/JSON input with a JSON Schema (`src/brillouinx/schema/input.schema.json`),
+* Declarative YAML/JSON input with a JSON Schema (`src/capivarax/schema/input.schema.json`),
   structured `results.json` and sampled fields (`.npz`), so a browser UI can drive it.
 * PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric and PML will enter.
@@ -27,17 +27,17 @@ GPL-3.0-or-later. *The name is a placeholder (see "Open decisions").*
 ## Install
 ```bash
 conda env create -f environment.yml      # or mamba / micromamba
-conda activate brillouinx
+conda activate capivarax
 pip install -e . --no-deps
 pytest                                   # ~30 s
 ```
 
 ## Use
 ```bash
-brillouinx run examples/tfln_ridge_xcut.yaml
-brillouinx materials                       # list
-brillouinx materials LiNbO3 --wavelength 1.55 --orientation x-cut-y-prop
-brillouinx orient '{"euler": {"seq": "ZXZ", "angles_deg": [0, 30, 0]}}'
+capivarax run examples/tfln_ridge_xcut.yaml
+capivarax materials                       # list
+capivarax materials LiNbO3 --wavelength 1.55 --orientation x-cut-y-prop
+capivarax orient '{"euler": {"seq": "ZXZ", "angles_deg": [0, 30, 0]}}'
 ```
 
 ```yaml
@@ -65,7 +65,7 @@ output: {directory: out, fields: {grid: [201, 126]}}
 
 Python:
 ```python
-from brillouinx.runner import run
+from capivarax.runner import run
 res = run("examples/si_wire.yaml")
 res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"]
 ```
@@ -78,7 +78,7 @@ res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"
 
 ## Layout
 ```
-src/brillouinx/
+src/capivarax/
   rotations.py        orientation specs -> R; rank-2 and Voigt (Bond) rotations
   materials/          dispersion models, Material, library loader, importers, data/builtin.yaml
   geometry.py         declarative shapes -> gmsh -> DOLFINx mesh with region tags
@@ -92,11 +92,8 @@ validation/           convergence study for the rectangular-guide examples
 examples/             Si wire, x-cut TFLN ridge (plain and rotated), step-index fibre
 ```
 
-## Open decisions
-* **Name**: `brillouinx` is a placeholder (FEniCSx-style, like waveguicsx).
-
 ## Licence
-GPL-3.0-or-later (see `LICENSE`). `src/brillouinx/materials/data/numbat/` holds NumBAT's material
+GPL-3.0-or-later (see `LICENSE`). `src/capivarax/materials/data/numbat/` holds NumBAT's material
 files, copied unmodified with their attribution and NumBAT's licence (GPL-3.0-or-later per its source
 headers); see the `NOTICE.md` there. Built-in optical data come from the public-domain (CC0)
 refractiveindex.info database and cite their primary sources. Dependencies (DOLFINx LGPL-3,
