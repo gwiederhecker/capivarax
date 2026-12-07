@@ -41,6 +41,7 @@ import numpy as np
 import yaml
 
 from . import __version__
+from .dispersion import dispersion_table, resonator_dispersion, wavelength_grid
 from .geometry import Geometry, build_mesh
 from .materials import Material, MaterialLibrary, load_library
 from .solver import Mode, OpticalModeSolver, SolverSettings
@@ -80,7 +81,7 @@ def _wavelengths(cfg: dict[str, Any]) -> list[float]:
     wl = cfg.get("wavelength", cfg.get("wavelengths"))
     if wl is None:
         raise ValueError("input needs 'wavelength' (um)")
-    return [float(w) for w in (wl if isinstance(wl, (list, tuple)) else [wl])]
+    return wavelength_grid(wl)
 
 
 def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int) -> dict[str, np.ndarray]:
@@ -168,7 +169,10 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
             })
         return tab
 
-    if driver == "fixed_wavelength":
+    dcfg = cfg.get("dispersion")
+    if dcfg is not None and driver == "fixed_wavelength":
+        results["dispersion"] = _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose)
+    elif driver == "fixed_wavelength":
         for wl in _wavelengths(cfg):
             modes = solver.solve_wavelength(wl, num_modes, n_target)
             entry = {"driver": driver, "wavelength_um": wl, "regions": region_table(wl), "modes": []}
@@ -204,6 +208,47 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
             json.dump(_jsonable(results), fh, indent=1)
     return _jsonable(results)
+
+
+def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose) -> dict[str, Any]:
+    wls = _wavelengths(cfg)
+    if len(wls) < 3:
+        raise ValueError("dispersion needs a wavelength sweep: wavelength: {start, stop, step}")
+    track = solver.track(wls, start_mode=int(dcfg.get("track_mode", 0)),
+                         num_modes=int(dcfg.get("num_candidates", max(num_modes, 4))),
+                         n_target=n_target, verbose=verbose)
+    tab = dispersion_table([m.wavelength for m in track], [m.beta for m in track],
+                           [m.data["group_index"] for m in track])
+    order = np.argsort([2 * np.pi / m.wavelength for m in track])
+    extra = {
+        "gamma_per_W_per_m": np.array([track[i].data.get("gamma_per_W_per_m", np.nan) for i in order]),
+        "te_fraction": np.array([track[i].data["te_fraction"] for i in order]),
+        "effective_area_um2": np.array([track[i].data["effective_area_um2"] for i in order]),
+        "loss_dB_per_cm": np.array([track[i].data["loss_dB_per_cm"] for i in order]),
+        "overlap_with_previous": np.array([track[i].data["overlap"] for i in order]),
+    }
+    tab.update(extra)
+    out: dict[str, Any] = {"track_mode": int(dcfg.get("track_mode", 0)),
+                           "table": {k: np.asarray(v).tolist() for k, v in tab.items()}}
+    low = [m.wavelength for m in track if m.data["overlap"] < float(dcfg.get("overlap_warning", 0.9))]
+    if low:
+        out["warning"] = f"field overlap below threshold at {low} um: possible mode crossing; check the track"
+    rcfg = dcfg.get("resonator")
+    if rcfg:
+        out["resonator"] = resonator_dispersion(
+            tab, float(rcfg.get("pump_wavelength_um", wls[len(wls) // 2])),
+            radius_um=rcfg.get("radius_um"), fsr_GHz=rcfg.get("fsr_GHz"),
+            length_um=rcfg.get("length_um"), mu_max=int(rcfg.get("mu_max", 100)))
+    if outdir and solver.mesh.comm.rank == 0:
+        keys = list(tab)
+        arr = np.column_stack([np.asarray(tab[k], float) for k in keys])
+        np.savetxt(os.path.join(outdir, "dispersion.csv"), arr, delimiter=",", header=",".join(keys), comments="")
+        if rcfg:
+            r = out["resonator"]
+            np.savetxt(os.path.join(outdir, "dint.csv"),
+                       np.column_stack([r["mu"], r["Dint_over_2pi_GHz_exact"], r["Dint_over_2pi_GHz_taylor"]]),
+                       delimiter=",", header="mu,Dint_over_2pi_GHz_exact,Dint_over_2pi_GHz_taylor", comments="")
+    return out
 
 
 def _jsonable(o: Any) -> Any:

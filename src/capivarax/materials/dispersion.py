@@ -166,9 +166,17 @@ def make_model(spec: Any, base_dir: str | None = None) -> DispersionModel:
         Cc = spec.get("C", [])
         if len(B) != len(Cc):
             raise ValueError("sellmeier: B and C must have equal length")
+        if not spec.get("power_terms"):
+            # Any number of poles: formula 2, n^2 - 1 = (A - 1) + sum B l^2/(l^2 - C)
+            if len(B) > 8:
+                raise ValueError("sellmeier: at most 8 pole terms")
+            co = [A - 1.0]
+            for b, c in zip(B, Cc):
+                co += [float(b), float(c)]
+            return Formula(2, co, _range(spec), ref, float(spec.get("k", 0.0)))
         coeffs: list[float] = [A, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         if len(B) > 2:
-            raise ValueError("sellmeier: at most two pole terms with power terms; use formula 2 instead")
+            raise ValueError("sellmeier with power_terms: at most two pole terms; use formula 4 directly")
         # Map onto formula 4: C2 l^2/(l^2 - C4^1) ...
         for i, (b, c) in enumerate(zip(B, Cc)):
             coeffs[1 + 4 * i : 5 + 4 * i] = [float(b), 2.0, float(c), 1.0]

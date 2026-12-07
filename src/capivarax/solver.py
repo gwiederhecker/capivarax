@@ -322,6 +322,51 @@ class OpticalModeSolver:
             self._normalise(md)
         return keep
 
+    def overlap(self, u_ref: fem.Function, u: fem.Function) -> float:
+        """|u_ref^H M u| / sqrt(u_ref^H M u_ref  u^H M u) with the current mass matrix (same mesh)."""
+        M = self.mats["M"]
+        a, b = u_ref.x.petsc_vec, u.x.petsc_vec
+        tmp = b.duplicate()
+        M.mult(b, tmp)
+        ab = tmp.dot(a)
+        M.mult(b, tmp)
+        bb = tmp.dot(b)
+        M.mult(a, tmp)
+        aa = tmp.dot(a)
+        return float(abs(ab) / np.sqrt(abs(aa) * abs(bb)))
+
+    def track(self, wavelengths, start_mode: int = 0, num_modes: int = 6, n_target: float | None = None,
+              props: bool = True, verbose: bool = False) -> list[Mode]:
+        """Follow one mode across a wavelength list by maximum field overlap with the previous point.
+
+        The first wavelength picks mode ``start_mode`` (ordered by decreasing n_eff); later points
+        pick the candidate with the largest M-weighted overlap.  The mesh is fixed, so dof vectors
+        are directly comparable.  ``md.data['overlap']`` records the overlap (close to 1 for a
+        clean track; a drop flags a crossing or anticrossing).
+        """
+        out: list[Mode] = []
+        prev: Mode | None = None
+        for wl in wavelengths:
+            cands = self.solve_wavelength(float(wl), num_modes, n_target)
+            if not cands:
+                raise RuntimeError(f"no modes found at {wl} um")
+            if prev is None:
+                if start_mode >= len(cands):
+                    raise RuntimeError(f"only {len(cands)} modes at {wl} um; cannot start from mode {start_mode}")
+                pick, ov = cands[start_mode], 1.0
+            else:
+                ovs = [self.overlap(prev.u, c.u) for c in cands]
+                k = int(np.argmax(ovs))
+                pick, ov = cands[k], ovs[k]
+            pick.data["overlap"] = ov
+            if props:
+                self.mode_properties(pick, group_index=True)
+            if verbose:
+                print(f"  {wl:.5f} um  neff={pick.neff.real:.8f}  overlap={ov:.4f}")
+            out.append(pick)
+            prev = pick
+        return out
+
     # ------------------------------------------------------------ post-process
     def fields(self, u: fem.Function, beta: complex, k0: float):
         """UFL expressions for E and Z0*H of a mode (``Z0 H = mu^-1 curl E / (i k0)``)."""
@@ -382,8 +427,44 @@ class OpticalModeSolver:
         }
         if group_index:
             out["group_index"] = self.group_index(md)
+        if any(self.lib[r.material].n2 is not None for r in self.regions):
+            out.update(self.nonlinear_gamma(md))
         md.data.update(out)
         return out
+
+    # ------------------------------------------------------------ nonlinear
+    def _kerr_weight(self, wl: float) -> fem.Function:
+        """Per-cell n2 * n^2 (m^2/W), n^2 = mean of the real diagonal of eps_lab."""
+        W = fem.functionspace(self.mesh, ("DG", 0))
+        w = fem.Function(W)
+        ct = self.bundle.cell_tags
+        for r in self.regions:
+            cells = ct.find(r.tag)
+            if cells.size == 0:
+                continue
+            mat = self.lib[r.material]
+            n_sq = float(np.trace(self.region_eps(r, wl)).real / 3)
+            w.x.array[W.dofmap.list[cells, 0]] = mat.n2_at(wl) * n_sq
+        w.x.scatter_forward()
+        return w
+
+    def nonlinear_gamma(self, md: Mode) -> dict[str, float]:
+        """Full-vectorial Kerr coefficient (Afshar and Monro, Opt. Express 17, 2298 (2009)):
+
+        gamma = k0 (eps0/mu0) int n^2 n2 (2|e|^4 + |e.e|^2)/3 dA / |int Re(e x h*).z dA|^2.
+
+        With this solver's normalisation (0.5 Re int e x Z0 h* = 1) the impedances cancel and
+        gamma = k0 int n^2 n2 (2|E|^4 + |E.E|^2)/3 dA / 4.  Returned in 1/(W m).  In the scalar,
+        weakly guiding limit it reduces to k0 n2 / A_eff.
+        """
+        E, _ = self.fields(md.u, md.beta, md.k0)
+        EE = ufl.inner(E, E)  # |E|^2 (real)
+        Ed = E[0] * E[0] + E[1] * E[1] + E[2] * E[2]  # E.E (complex, no conjugate)
+        integrand = (2 * EE * EE + Ed * ufl.conj(Ed)) / 3
+        w = self._kerr_weight(md.wavelength)
+        I = self._scalar(w * ufl.real(integrand) * self.dx).real  # (m^2/W) / um^2
+        gamma = md.k0 * 1e6 * I * 1e12 / 4.0
+        return {"gamma_per_W_per_m": gamma}
 
     def group_index(self, md: Mode, rel_step: float = 1e-4) -> float:
         """n_g = 1 / (dk0/dbeta) from the Hellmann-Feynman relation, including material dispersion.

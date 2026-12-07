@@ -23,6 +23,8 @@ GPL-3.0-or-later.
   angles (scipy convention), matrices, NumBAT axis-angle codes, and lab-frame sequences of these.
 * Declarative YAML/JSON input with a JSON Schema (`src/capivarax/schema/input.schema.json`),
   structured `results.json` and sampled fields (`.npz`), so a browser UI can drive it.
+* Wavelength sweeps with mode tracking: n_g, beta_2..beta_4, D, microresonator D1-D3 and exact
+  D_int(mu), and the full-vectorial Kerr coefficient gamma from per-material n2 (`docs/dispersion.md`).
 * PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric and PML will enter.
 
@@ -92,6 +94,7 @@ res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"
 * `docs/conventions.md`: solver frame, orientation matrix, every rotation form, composition rule.
 * `docs/materials.md`: material file format, dispersion models, NumBAT data and export, provenance.
 * `docs/formulation.md`: weak form, drivers, boundary handling, group index, extension to twist/PML.
+* `docs/dispersion.md`: GVD, D_int and gamma: method, input, output, validation.
 * `docs/validation.md`: what is validated, to what accuracy, and what is not.
 
 ## Layout
@@ -107,8 +110,8 @@ src/capivarax/
   ui/                 browser UI (Panel + Plotly): model.py and plots.py have no GUI dependency
   schema/             JSON Schema of the input
 tests/                pytest: rotations, materials, analytic FEM checks, invariances, runner
-validation/           convergence study for the rectangular-guide examples
-examples/             Si wire, x-cut TFLN ridge (plain and rotated), step-index fibre
+validation/           convergence study; silica nanowire vs exact HE11 dispersion
+examples/             Si wire, x-cut TFLN ridge (plain and rotated), step-index fibre, Si3N4 ring dispersion
 ```
 
 ## Licence

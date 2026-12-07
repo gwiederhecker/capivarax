@@ -21,6 +21,9 @@ materials:
       stiffness_voigt: {c11: 2.0e11, c12: 5.5e10, c13: 7.0e10, c14: 8.0e9, c33: 2.4e11, c44: 6.0e10}
       photoelastic_voigt: {p11: -0.02, p12: 0.06, p13: 0.17, p14: -0.05, p31: 0.14, p33: 0.12, p41: -0.11, p44: 0.12}
       viscosity_voigt: {eta11: 1.0e-3}
+    nonlinear:                          # Kerr coefficient for gamma (m^2/W); number or [[wl_um, n2], ...]
+      n2: 2.4e-19
+      reference: "Author, Journal (year)"
     orientations:                       # named orientations usable in inputs
       x-cut-y-prop: {lab_axes: {y: X, z: Y}}
 ```
@@ -29,7 +32,8 @@ materials:
 * `constant`: `{n, k}` (a bare number also works);
 * `formula`: refractiveindex.info formulas 1-6, coefficients in that database's order, so they can
   be pasted from it; `k` adds constant absorption;
-* `sellmeier`: `n^2 = A + sum B_i lambda^2/(lambda^2 - C_i) + sum p lambda^q` (`power_terms: [[p, q]]`);
+* `sellmeier`: `n^2 = A + sum B_i lambda^2/(lambda^2 - C_i)` with any number (up to 8) of terms, `C_i`
+  in um^2 (optional `power_terms: [[p, q]]` adding `p lambda^q`, then at most two poles);
 * `tabulated`: rows `[lambda, n]` or `[lambda, n, k]`, linear interpolation;
 * `refractiveindex.info`: `{file: path/to/rii.yml}` reads one file of that CC0 database (formulas
   1-6, tabulated n, k, nk).

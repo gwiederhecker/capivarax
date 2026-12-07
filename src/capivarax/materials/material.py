@@ -87,9 +87,27 @@ class Material:
     photoelastic: np.ndarray | None = None
     viscosity: np.ndarray | None = None
     source: str | None = None
+    n2: Any = None  # Kerr coefficient, m^2/W: a number or [[wl_um, n2], ...] (isotropic chi3 approximation)
+    n2_info: dict[str, Any] = field(default_factory=dict)  # reference, method, ...
     extra: dict[str, Any] = field(default_factory=dict)
 
     # --- optics -----------------------------------------------------------
+    def n2_at(self, wl_um: float) -> float:
+        """Kerr coefficient (m^2/W) at ``wl_um``; tabulated data are interpolated linearly
+        and held constant (with a warning) outside the tabulated range."""
+        if self.n2 is None:
+            return 0.0
+        if np.isscalar(self.n2):
+            return float(self.n2)
+        tab = np.asarray(self.n2, float)
+        tab = tab[np.argsort(tab[:, 0])]
+        if not (tab[0, 0] <= wl_um <= tab[-1, 0]):
+            import warnings
+
+            warnings.warn(f"{self.name}: n2 tabulated only for {tab[0, 0]}-{tab[-1, 0]} um; "
+                          f"using the nearest value at {wl_um} um", stacklevel=2)
+        return float(np.interp(wl_um, tab[:, 0], tab[:, 1]))
+
     def eps_crystal(self, wl_um: float) -> np.ndarray:
         return self.optical.eps_crystal(wl_um)
 
@@ -133,6 +151,8 @@ class Material:
             mech["viscosity_voigt"] = np.asarray(self.viscosity).tolist()
         if mech:
             d["acoustic"] = mech
+        if self.n2 is not None:
+            d["nonlinear"] = {"n2": self.n2, **self.n2_info}
         return d
 
     @classmethod
@@ -155,6 +175,7 @@ class Material:
             return np.asarray(v, float)
 
         refs = d.get("references", [])
+        nl = d.get("nonlinear", {}) or {}
         return cls(
             name=name,
             optical=opt,
@@ -168,7 +189,10 @@ class Material:
             photoelastic=_voigt("photoelastic_voigt", symmetric=False),
             viscosity=_voigt("viscosity_voigt"),
             source=source,
-            extra={k: v for k, v in d.items() if k not in {"optical", "magnetic", "acoustic", "description", "crystal_class", "references", "orientations"}},
+            n2=(float(nl["n2"]) if np.isscalar(nl["n2"]) else [list(map(float, r)) for r in nl["n2"]])
+            if nl.get("n2") is not None else None,
+            n2_info={k: v for k, v in nl.items() if k != "n2"},
+            extra={k: v for k, v in d.items() if k not in {"optical", "magnetic", "acoustic", "description", "crystal_class", "references", "orientations", "nonlinear"}},
         )
 
 
