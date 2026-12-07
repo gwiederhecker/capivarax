@@ -1,4 +1,7 @@
-"""capivarax: vector FEM mode solvers for (eventually twisted) optical and acoustic waveguides."""
+"""capivarax: Coupled Acoustic-Photonic Interactions in Vectorial, Anisotropic and Rotating Architectures.
+
+Vector FEM mode solvers for (eventually twisted) optical and acoustic waveguides on FEniCSx.
+"""
 
 __version__ = "0.1.0.dev0"
 

@@ -5,7 +5,9 @@ built on FEniCSx (DOLFINx 0.11, complex PETSc/SLEPc) and gmsh. It is the first p
 package for straight and, later, helically twisted waveguides; the elastic (SAFE) and gain modules
 will share the same material library and declarative input.
 
-GPL-3.0-or-later. Named after the capivaras (capybaras) of Campinas.
+**C**oupled **A**coustic–**P**hotonic **I**nteractions in **V**ectorial, **A**nisotropic and
+**R**otating **A**rchitectures, with the FEniCSx `x`; named after the capivaras of Campinas.
+GPL-3.0-or-later.
 
 ## What it does
 * Mixed Nedelec (`N1curl`/`N2curl`) x Lagrange formulation, `E = (e_t, e_z) exp(i beta z)` with no
