@@ -42,6 +42,10 @@ capivarax ui --workspace ~/sims --port 5010
 python -m capivarax.ui               # same thing
 ```
 
+## Docker
+`docker run --rm -p 5006:5006 -v "$PWD/runs:/work" ghcr.io/gwiederhecker/capivarax` serves the UI with
+`/work` as the workspace (see `Dockerfile`; Windows: `docs/windows.md`).
+
 ## Server
 ```bash
 capivarax ui --address 0.0.0.0 --port 5006 --allow-websocket-origin myhost.example.org:5006 \
