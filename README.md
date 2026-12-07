@@ -71,7 +71,7 @@ output: {directory: out, fields: {grid: [201, 126]}}
 ### Browser interface
 ```bash
 capivarax ui                              # opens http://localhost:5006, runs stored under ./runs
-capivarax ui --workspace D:\sims          # another workspace
+capivarax ui --workspace ~/sims           # another workspace
 ```
 Six tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, editable
 region table), **Materials & orientation** (per-region crystal orientation with R, eps_crystal,
