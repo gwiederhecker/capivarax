@@ -1,0 +1,20 @@
+# X-cut thin-film LiNbO3 ridge (600 nm film, 300 nm etch, 60 deg walls) on SiO2, air top.
+# Solver frame: y = wafer normal, z = propagation.  'x-cut-y-prop' puts crystal X along y
+# and crystal Y along z, so quasi-TE modes (E along x) see n_e.
+name: x-cut TFLN ridge, Y-propagating
+geometry:
+  domain: {shape: rectangle, center: [0, 0.5], width: 8.0, height: 5.0, material: Air}
+  regions:
+    - {name: box, shape: rectangle, center: [0, -1.0], width: 8.0, height: 2.0, material: SiO2}
+    - {name: slab, shape: rectangle, center: [0, 0.15], width: 8.0, height: 0.3,
+       material: LiNbO3, orientation: x-cut-y-prop, mesh_size: 0.04}
+    - {name: ridge, shape: trapezoid, center: [0, 0.45], bottom_width: 1.546, top_width: 1.2, height: 0.3,
+       material: LiNbO3, orientation: x-cut-y-prop, mesh_size: 0.04}
+  mesh: {size: 0.25}
+wavelength: 1.55
+solver:
+  num_modes: 4
+  element: {family: N1curl, degree: 2}
+output:
+  directory: out_tfln
+  fields: {grid: [201, 126]}

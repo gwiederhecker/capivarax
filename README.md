@@ -1,0 +1,103 @@
+# brillouinx
+
+Vector finite-element mode solver for optical waveguides with fully anisotropic, rotated crystals,
+built on FEniCSx (DOLFINx 0.11, complex PETSc/SLEPc) and gmsh. It is the first piece of a Brillouin
+package for straight and, later, helically twisted waveguides; the elastic (SAFE) and gain modules
+will share the same material library and declarative input.
+
+GPL-3.0-or-later. *The name is a placeholder (see "Open decisions").*
+
+## What it does
+* Mixed Nedelec (`N1curl`/`N2curl`) x Lagrange formulation, `E = (e_t, e_z) exp(i beta z)` with no
+  `e_z` rescaling, so any 3x3 complex `eps` and `mu` (including `eps_xz`, `eps_yz`) is exact.
+* Two drivers on the same assembled blocks: fixed wavelength -> quadratic eigenproblem in `beta`
+  (SLEPc PEP, dispersive and lossy materials exact); fixed `beta` -> Hermitian problem in `k0^2`.
+* Material library in YAML: dispersive isotropic, uniaxial, biaxial or full-tensor permittivity,
+  named crystal orientations, and slots for density, stiffness, photoelastic and viscosity tensors.
+  Every built-in value cites its primary source. NumBAT's material library (46 files) is bundled
+  with attribution (`library: [builtin, numbat]`), and materials can be exported to NumBAT's format
+  for upstream contributions; refractiveindex.info (CC0) files can be read directly.
+* Explicit crystal orientation per region: named cuts, lab/crystal axis maps, axis-angle, Euler
+  angles (scipy convention), matrices, NumBAT axis-angle codes, and lab-frame sequences of these.
+* Declarative YAML/JSON input with a JSON Schema (`src/brillouinx/schema/input.schema.json`),
+  structured `results.json` and sampled fields (`.npz`), so a browser UI can drive it.
+* PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
+* Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric and PML will enter.
+
+## Install
+```bash
+conda env create -f environment.yml      # or mamba / micromamba
+conda activate brillouinx
+pip install -e . --no-deps
+pytest                                   # ~30 s
+```
+
+## Use
+```bash
+brillouinx run examples/tfln_ridge_xcut.yaml
+brillouinx materials                       # list
+brillouinx materials LiNbO3 --wavelength 1.55 --orientation x-cut-y-prop
+brillouinx orient '{"euler": {"seq": "ZXZ", "angles_deg": [0, 30, 0]}}'
+```
+
+```yaml
+name: x-cut TFLN ridge, 30 deg off Y
+geometry:
+  domain: {shape: rectangle, center: [0, 0.5], width: 8, height: 5, material: Air}
+  regions:
+    - {name: box, shape: rectangle, center: [0, -1], width: 8, height: 2, material: SiO2}
+    - name: ridge
+      shape: trapezoid
+      center: [0, 0.45]
+      bottom_width: 1.546
+      top_width: 1.2
+      height: 0.3
+      material: LiNbO3
+      mesh_size: 0.04
+      orientation:                 # applied in order about fixed lab axes
+        sequence:
+          - x-cut-y-prop           # named: crystal X along y (wafer normal), Y along z
+          - {axis_angle: {axis: y, angle_deg: -30}}
+wavelength: 1.55                   # um; a list gives a sweep
+solver: {num_modes: 4, element: {family: N1curl, degree: 2}}
+output: {directory: out, fields: {grid: [201, 126]}}
+```
+
+Python:
+```python
+from brillouinx.runner import run
+res = run("examples/si_wire.yaml")
+res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"]
+```
+
+## Documentation
+* `docs/conventions.md`: solver frame, orientation matrix, every rotation form, composition rule.
+* `docs/materials.md`: material file format, dispersion models, NumBAT data and export, provenance.
+* `docs/formulation.md`: weak form, drivers, boundary handling, group index, extension to twist/PML.
+* `docs/validation.md`: what is validated, to what accuracy, and what is not.
+
+## Layout
+```
+src/brillouinx/
+  rotations.py        orientation specs -> R; rank-2 and Voigt (Bond) rotations
+  materials/          dispersion models, Material, library loader, importers, data/builtin.yaml
+  geometry.py         declarative shapes -> gmsh -> DOLFINx mesh with region tags
+  forms.py            UFL blocks K0, K1, K2, M
+  transforms.py       coordinate-transformation hook (identity, stretch; helicoidal/PML next)
+  solver.py           OpticalModeSolver: PEP and EPS drivers, normalisation, mode properties
+  runner.py, cli.py   YAML/JSON driver, results.json, field sampling
+  schema/             JSON Schema of the input
+tests/                pytest: rotations, materials, analytic FEM checks, invariances, runner
+validation/           convergence study for the rectangular-guide examples
+examples/             Si wire, x-cut TFLN ridge (plain and rotated), step-index fibre
+```
+
+## Open decisions
+* **Name**: `brillouinx` is a placeholder (FEniCSx-style, like waveguicsx).
+
+## Licence
+GPL-3.0-or-later (see `LICENSE`). `src/brillouinx/materials/data/numbat/` holds NumBAT's material
+files, copied unmodified with their attribution and NumBAT's licence (GPL-3.0-or-later per its source
+headers); see the `NOTICE.md` there. Built-in optical data come from the public-domain (CC0)
+refractiveindex.info database and cite their primary sources. Dependencies (DOLFINx LGPL-3,
+PETSc/SLEPc BSD-2, gmsh GPL-2-or-later, NumPy/SciPy BSD) are all compatible with GPL-3.

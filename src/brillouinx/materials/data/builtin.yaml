@@ -1,0 +1,161 @@
+# Built-in materials for brillouinx.
+#
+# Optical dispersion coefficients are taken from the refractiveindex.info
+# database (M. N. Polyanskiy, Sci. Data 11, 94 (2024); CC0 1.0 public-domain
+# dedication), which transcribes the primary sources cited per material.
+# Formula numbers follow that database's definitions (see dispersion.py).
+# Wavelengths in micrometres.  Acoustic data are SI (kg/m^3, Pa) and are not
+# used by the optical solver; they are here so the elastic solver can share
+# this library.  NumBAT's own files are bundled separately in numbat/.  Every entry records its primary source (``references``) and
+# the transcription it was taken from (``data_source``).
+format: brillouinx-materials/1
+materials:
+  Vacuum:
+    description: Vacuum
+    optical: {type: isotropic, n: {model: constant, n: 1.0}}
+    references: ["definition"]
+    data_source: "exact"
+
+  Air:
+    description: Standard air, 15 C, 101325 Pa, 450 ppm CO2 (Ciddor 1996)
+    optical:
+      type: isotropic
+      n: {model: formula, formula: 6, coefficients: [0, 0.05792105, 238.0185, 0.00167917, 57.362],
+          wavelength_range: [0.23, 1.69]}
+    references: ["P. E. Ciddor, Appl. Opt. 35, 1566 (1996), doi:10.1364/AO.35.001566"]
+    data_source: "coefficients as published by Ciddor (1996)"
+
+  SiO2:
+    description: Fused silica, 20 C (Malitson 1965)
+    crystal_class: isotropic
+    optical:
+      type: isotropic
+      n: {model: formula, formula: 1,
+          coefficients: [0, 0.6961663, 0.0684043, 0.4079426, 0.1162414, 0.8974794, 9.896161],
+          wavelength_range: [0.21, 6.7]}
+    acoustic:
+      # Stiffness and density deliberately left out until checked against a primary source.
+      photoelastic_voigt: {p11: 0.121, p12: 0.270}
+    references:
+      - "I. H. Malitson, J. Opt. Soc. Am. 55, 1205 (1965), doi:10.1364/JOSA.55.001205"
+      - "Photoelastic: R. W. Dixon, J. Appl. Phys. 38, 5149 (1967), doi:10.1063/1.1709293"
+    data_source: "optical: refractiveindex.info main/SiO2/nk/Malitson.yml (CC0)"
+
+  Si:
+    description: Crystalline silicon, 293 K (H. H. Li 1980), tabulated 1.2-14 um
+    crystal_class: cubic
+    optical:
+      type: isotropic
+      n:
+        model: tabulated
+        data:
+          - [1.20, 3.5167]
+          - [1.22, 3.5133]
+          - [1.24, 3.5102]
+          - [1.26, 3.5072]
+          - [1.28, 3.5043]
+          - [1.30, 3.5016]
+          - [1.32, 3.4990]
+          - [1.34, 3.4965]
+          - [1.36, 3.4941]
+          - [1.38, 3.4918]
+          - [1.40, 3.4896]
+          - [1.45, 3.4845]
+          - [1.50, 3.4799]
+          - [1.55, 3.4757]
+          - [1.60, 3.4719]
+          - [1.65, 3.4684]
+          - [1.70, 3.4653]
+          - [1.80, 3.4597]
+          - [1.90, 3.4550]
+          - [2.00, 3.4510]
+          - [2.25, 3.4431]
+          - [2.50, 3.4375]
+          - [2.75, 3.4334]
+          - [3.00, 3.4302]
+          - [4.00, 3.4229]
+          - [5.00, 3.4195]
+          - [6.00, 3.4177]
+          - [7.00, 3.4165]
+          - [8.00, 3.4158]
+          - [9.00, 3.4153]
+          - [10.0, 3.4150]
+          - [11.0, 3.4147]
+          - [12.0, 3.4145]
+          - [13.0, 3.4144]
+          - [14.0, 3.4142]
+    acoustic:
+      density: 2329.0
+      stiffness_voigt: {c11: 165.7e9, c12: 63.9e9, c44: 79.6e9}
+      photoelastic_voigt: {p11: -0.094, p12: 0.017, p44: -0.051}
+    references:
+      - "H. H. Li, J. Phys. Chem. Ref. Data 9, 561 (1980), doi:10.1063/1.555624"
+      - "Density: CRC Handbook of Chemistry and Physics"
+      - "Stiffness: J. J. Hall, Phys. Rev. 161, 756 (1967), doi:10.1103/PhysRev.161.756"
+      - "Photoelastic: D. K. Biegelsen, Phys. Rev. Lett. 32, 1196 (1974), doi:10.1103/PhysRevLett.32.1196"
+    data_source: "optical: refractiveindex.info main/Si/nk/Li-293K.yml (CC0)"
+    orientations:
+      "[100]-wafer-[011]-prop": {lab_axes: {y: [1, 0, 0], z: [0, 1, 1]}}
+
+  Si3N4:
+    description: LPCVD stoichiometric silicon nitride film (Luke et al. 2015)
+    crystal_class: isotropic
+    optical:
+      type: isotropic
+      n: {model: formula, formula: 1, coefficients: [0, 3.0249, 0.1353406, 40314, 1239.842],
+          wavelength_range: [0.31, 5.504]}
+    references: ["K. Luke et al., Opt. Lett. 40, 4823 (2015), doi:10.1364/OL.40.004823"]
+    data_source: "refractiveindex.info main/Si3N4/nk/Luke.yml (CC0)"
+
+  LiNbO3:
+    description: Congruent lithium niobate, 21 C (Zelmon et al. 1997); crystal Z = optic c-axis
+    crystal_class: trigonal_3m
+    optical:
+      type: uniaxial
+      ordinary: {model: formula, formula: 2,
+                 coefficients: [0, 2.6734, 0.01764, 1.2290, 0.05914, 12.614, 474.60],
+                 wavelength_range: [0.4, 5.0]}
+      extraordinary: {model: formula, formula: 2,
+                      coefficients: [0, 2.9804, 0.02047, 0.5981, 0.0666, 8.9543, 416.08],
+                      wavelength_range: [0.4, 5.0]}
+    references: ["D. E. Zelmon, D. L. Small, D. Jundt, J. Opt. Soc. Am. B 14, 3319 (1997), doi:10.1364/JOSAB.14.003319"]
+    data_source: "refractiveindex.info main/LiNbO3/nk/Zelmon-o.yml, Zelmon-e.yml (CC0)"
+    # Solver frame: y = wafer normal, z = propagation, x = y cross z.
+    orientations:
+      z-cut-x-prop: {lab_axes: {y: Z, z: X}}
+      z-cut-y-prop: {lab_axes: {y: Z, z: Y}}
+      x-cut-y-prop: {lab_axes: {y: X, z: Y}}
+      x-cut-z-prop: {lab_axes: {y: X, z: Z}}
+      y-cut-x-prop: {lab_axes: {y: Y, z: X}}
+      y-cut-z-prop: {lab_axes: {y: Y, z: Z}}
+
+  Al2O3:
+    description: Synthetic sapphire, 20 C (Malitson 1962/1972); crystal Z = c-axis
+    crystal_class: trigonal
+    optical:
+      type: uniaxial
+      ordinary: {model: formula, formula: 1,
+                 coefficients: [0, 1.4313493, 0.0726631, 0.65054713, 0.1193242, 5.3414021, 18.028251],
+                 wavelength_range: [0.2, 5.0]}
+      extraordinary: {model: formula, formula: 1,
+                      coefficients: [0, 1.5039759, 0.0740288, 0.55069141, 0.1216529, 6.5927379, 20.072248],
+                      wavelength_range: [0.2, 5.0]}
+    references: ["I. H. Malitson, M. J. Dodge, J. Opt. Soc. Am. 62, 1405 (1972)"]
+    data_source: "refractiveindex.info main/Al2O3/nk/Malitson-o.yml, Malitson-e.yml (CC0)"
+    orientations:
+      c-cut-a-prop: {lab_axes: {y: Z, z: X}}
+      a-cut-c-prop: {lab_axes: {y: X, z: Z}}
+
+  KTP:
+    description: KTiOPO4, 20 C (Kato and Takaoka 2002); crystal X, Y, Z = alpha, beta, gamma (nX < nY < nZ)
+    crystal_class: orthorhombic_mm2
+    optical:
+      type: biaxial
+      X: {model: formula, formula: 4, coefficients: [3.29100, 0.04140, 0, 0.03978, 1, 9.35522, 0, 31.45571, 1],
+          wavelength_range: [0.43, 3.54]}
+      Y: {model: formula, formula: 4, coefficients: [3.45018, 0.04341, 0, 0.04597, 1, 16.98825, 0, 39.43799, 1],
+          wavelength_range: [0.43, 3.54]}
+      Z: {model: formula, formula: 4, coefficients: [4.59423, 0.06206, 0, 0.04763, 1, 110.80672, 0, 86.12171, 1],
+          wavelength_range: [0.43, 3.54]}
+    references: ["K. Kato, E. Takaoka, Appl. Opt. 41, 5040 (2002), doi:10.1364/AO.41.005040"]
+    data_source: "refractiveindex.info main/KTiOPO4/nk/Kato-alpha.yml, -beta, -gamma (CC0)"

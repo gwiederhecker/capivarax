@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brillouinx"
+version = "0.1.0.dev0"
+description = "Vector finite-element mode solvers for anisotropic (and, later, twisted) optical and acoustic waveguides on FEniCSx"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+# DOLFINx, petsc4py, slepc4py and gmsh come from conda-forge (see environment.yml);
+# they are deliberately not listed here so pip does not try to build them.
+dependencies = ["numpy>=1.26", "pyyaml>=6", "scipy>=1.11"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "jsonschema>=4"]
+
+[project.scripts]
+brillouinx = "brillouinx.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+brillouinx = ["materials/data/*.yaml", "materials/data/numbat/*", "schema/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: FEM convergence/validation runs (deselect with -m 'not slow')"]
+filterwarnings = ["ignore::DeprecationWarning"]

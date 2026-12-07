@@ -1,0 +1,219 @@
+"""Declarative 2D cross-section geometry, meshed with gmsh (OpenCASCADE kernel).
+
+A geometry is a background ``domain`` plus an ordered list of ``regions``.
+Regions are fragmented against each other; where shapes overlap, the region
+listed *later* wins.  Each region becomes one cell tag (``domain`` = 1, then
+2, 3, ... in list order) so material and orientation can be assigned per
+region.
+
+Shapes (all lengths in um)::
+
+    {shape: rectangle, center: [x, y], width: w, height: h}
+    {shape: circle,    center: [x, y], radius: r}
+    {shape: ellipse,   center: [x, y], rx: a, ry: b}
+    {shape: polygon,   points: [[x, y], ...]}
+    {shape: trapezoid, center: [x, y], top_width: wt, bottom_width: wb, height: h}  # ridge with sloped walls
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+__all__ = ["Region", "Geometry", "build_mesh", "MeshBundle"]
+
+
+_NON_SHAPE = ("name", "material", "orientation", "mesh_size", "edge_mesh_size", "edge_distance")
+
+
+@dataclass
+class Region:
+    name: str
+    shape: dict[str, Any]
+    material: str
+    orientation: Any = None
+    mesh_size: float | None = None
+    edge_mesh_size: float | None = None  # size on the region's boundary (corners/interfaces)
+    edge_distance: float | None = None  # grade from edge_mesh_size to mesh_size over this distance
+    tag: int = 0
+
+
+@dataclass
+class Geometry:
+    domain: Region
+    regions: list[Region] = field(default_factory=list)
+    mesh_size: float = 0.1
+    mesh_order: int = 1
+    algorithm: int = 6
+
+    @property
+    def all_regions(self) -> list[Region]:
+        return [self.domain, *self.regions]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Geometry":
+        dom = d["domain"]
+        domain = Region(
+            name=dom.get("name", "domain"),
+            shape={k: v for k, v in dom.items() if k not in _NON_SHAPE},
+            material=dom["material"],
+            orientation=dom.get("orientation"),
+            mesh_size=dom.get("mesh_size"),
+            tag=1,
+        )
+        regions = []
+        for i, r in enumerate(d.get("regions", []) or []):
+            regions.append(
+                Region(
+                    name=r.get("name", f"region{i + 1}"),
+                    shape={k: v for k, v in r.items() if k not in _NON_SHAPE},
+                    material=r["material"],
+                    orientation=r.get("orientation"),
+                    mesh_size=r.get("mesh_size"),
+                    edge_mesh_size=r.get("edge_mesh_size"),
+                    edge_distance=r.get("edge_distance"),
+                    tag=i + 2,
+                )
+            )
+        names = [domain.name] + [r.name for r in regions]
+        if len(set(names)) != len(names):
+            raise ValueError(f"region names must be unique: {names}")
+        m = d.get("mesh", {}) or {}
+        return cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)))
+
+    def bounding_box(self) -> tuple[float, float, float, float]:
+        s = self.domain.shape
+        c = np.asarray(s.get("center", [0.0, 0.0]), float)
+        if s["shape"] == "rectangle":
+            return (c[0] - s["width"] / 2, c[1] - s["height"] / 2, c[0] + s["width"] / 2, c[1] + s["height"] / 2)
+        if s["shape"] == "circle":
+            r = s["radius"]
+            return (c[0] - r, c[1] - r, c[0] + r, c[1] + r)
+        raise ValueError("domain must be a rectangle or a circle")
+
+
+def _add_shape(occ, s: dict[str, Any]) -> int:
+    kind = s["shape"]
+    c = np.asarray(s.get("center", [0.0, 0.0]), float)
+    if kind == "rectangle":
+        w, h = float(s["width"]), float(s["height"])
+        return occ.addRectangle(c[0] - w / 2, c[1] - h / 2, 0.0, w, h)
+    if kind == "circle":
+        r = float(s["radius"])
+        return occ.addDisk(c[0], c[1], 0.0, r, r)
+    if kind == "ellipse":
+        rx, ry = float(s["rx"]), float(s["ry"])
+        if rx >= ry:
+            return occ.addDisk(c[0], c[1], 0.0, rx, ry)
+        tag = occ.addDisk(c[0], c[1], 0.0, ry, rx)
+        occ.rotate([(2, tag)], c[0], c[1], 0.0, 0, 0, 1, np.pi / 2)
+        return tag
+    if kind in ("polygon", "trapezoid"):
+        if kind == "trapezoid":
+            wt, wb, h = float(s["top_width"]), float(s["bottom_width"]), float(s["height"])
+            pts = [(c[0] - wb / 2, c[1] - h / 2), (c[0] + wb / 2, c[1] - h / 2), (c[0] + wt / 2, c[1] + h / 2), (c[0] - wt / 2, c[1] + h / 2)]
+        else:
+            pts = [tuple(map(float, p)) for p in s["points"]]
+        ptags = [occ.addPoint(x, y, 0.0) for x, y in pts]
+        ltags = [occ.addLine(ptags[i], ptags[(i + 1) % len(ptags)]) for i in range(len(ptags))]
+        loop = occ.addCurveLoop(ltags)
+        return occ.addPlaneSurface([loop])
+    raise ValueError(f"unknown shape {kind!r}")
+
+
+@dataclass
+class MeshBundle:
+    mesh: Any
+    cell_tags: Any
+    facet_tags: Any
+    geometry: Geometry
+
+
+def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str | None = None) -> MeshBundle:
+    """Mesh ``geom`` with gmsh and return a DOLFINx mesh with region cell tags."""
+    import gmsh
+    from mpi4py import MPI
+
+    from dolfinx.io import gmsh as gmshio
+
+    comm = comm or MPI.COMM_WORLD
+    initialized_here = not gmsh.isInitialized()
+    if initialized_here:
+        gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 1 if verbose else 0)
+    gmsh.model.add("cross_section")
+    try:
+        if comm.rank == 0:
+            occ = gmsh.model.occ
+            tags = [_add_shape(occ, r.shape) for r in geom.all_regions]
+            if len(tags) > 1:
+                _, out_map = occ.fragment([(2, tags[0])], [(2, t) for t in tags[1:]])
+            else:
+                out_map = [[(2, tags[0])]]
+            occ.synchronize()
+            owner: dict[int, int] = {}
+            for idx, pieces in enumerate(out_map):  # later inputs override earlier
+                for dim, t in pieces:
+                    if dim == 2:
+                        owner[t] = idx
+            # Pieces outside the domain are dropped.
+            dom_pieces = {t for d, t in out_map[0] if d == 2}
+            outside = [(2, t) for t in owner if t not in dom_pieces]
+            if outside:
+                gmsh.model.occ.remove(outside, recursive=True)
+                gmsh.model.occ.synchronize()
+                for _, t in outside:
+                    owner.pop(t)
+            for idx, reg in enumerate(geom.all_regions):
+                surf = [t for t, o in owner.items() if o == idx]
+                if surf:
+                    gmsh.model.addPhysicalGroup(2, surf, reg.tag, name=reg.name)
+            bnd = gmsh.model.getBoundary([(2, t) for t in owner], oriented=False, combined=True)
+            gmsh.model.addPhysicalGroup(1, [abs(t) for _, t in bnd], 1, name="outer")
+
+            # Mesh size: global max, per-region constant fields.
+            gmsh.option.setNumber("Mesh.MeshSizeMax", geom.mesh_size)
+            gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 24)
+            gmsh.option.setNumber("Mesh.Algorithm", geom.algorithm)
+            fields = []
+            for idx, reg in enumerate(geom.all_regions):
+                surf = [t for t, o in owner.items() if o == idx]
+                if reg.mesh_size and surf:
+                    f = gmsh.model.mesh.field.add("Constant")
+                    gmsh.model.mesh.field.setNumbers(f, "SurfacesList", surf)
+                    gmsh.model.mesh.field.setNumber(f, "VIn", float(reg.mesh_size))
+                    gmsh.model.mesh.field.setNumber(f, "VOut", geom.mesh_size)
+                    gmsh.model.mesh.field.setNumber(f, "IncludeBoundary", 1)
+                    fields.append(f)
+                if reg.edge_mesh_size and surf:
+                    curves = gmsh.model.getBoundary([(2, t) for t in surf], oriented=False, combined=True)
+                    fd = gmsh.model.mesh.field.add("Distance")
+                    gmsh.model.mesh.field.setNumbers(fd, "CurvesList", [abs(c) for _, c in curves])
+                    gmsh.model.mesh.field.setNumber(fd, "Sampling", 200)
+                    ft = gmsh.model.mesh.field.add("Threshold")
+                    gmsh.model.mesh.field.setNumber(ft, "InField", fd)
+                    gmsh.model.mesh.field.setNumber(ft, "SizeMin", float(reg.edge_mesh_size))
+                    gmsh.model.mesh.field.setNumber(ft, "SizeMax", float(geom.mesh_size))
+                    gmsh.model.mesh.field.setNumber(ft, "StopAtDistMax", 1)
+                    gmsh.model.mesh.field.setNumber(ft, "DistMin", 0.0)
+                    gmsh.model.mesh.field.setNumber(ft, "DistMax", float(reg.edge_distance or 5 * reg.edge_mesh_size))
+                    fields.append(ft)
+            if fields:
+                fmin = gmsh.model.mesh.field.add("Min")
+                gmsh.model.mesh.field.setNumbers(fmin, "FieldsList", fields)
+                gmsh.model.mesh.field.setAsBackgroundMesh(fmin)
+            gmsh.model.mesh.generate(2)
+            if geom.mesh_order > 1:
+                gmsh.model.mesh.setOrder(geom.mesh_order)
+            if msh_file:
+                gmsh.write(msh_file)
+        data = gmshio.model_to_mesh(gmsh.model, comm, 0, gdim=2)
+    finally:
+        gmsh.model.remove()
+        if initialized_here:
+            gmsh.finalize()
+    return MeshBundle(data.mesh, data.cell_tags, data.facet_tags, geom)

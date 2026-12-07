@@ -1,0 +1,18 @@
+# conda env create -f environment.yml && conda activate brillouinx && pip install -e . --no-deps
+name: brillouinx
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - fenics-dolfinx=0.11
+  - petsc=*=complex*
+  - slepc=*=complex*
+  - mpich
+  - gmsh
+  - python-gmsh
+  - numpy
+  - scipy
+  - pyyaml
+  - pytest
+  - jsonschema
+  - matplotlib

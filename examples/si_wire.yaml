@@ -1,0 +1,18 @@
+# 500 nm x 220 nm silicon wire, SiO2 cladding, 1550 nm.
+name: Si wire 500x220 in SiO2
+geometry:
+  domain: {shape: rectangle, width: 4.0, height: 3.0, material: SiO2}
+  regions:
+    - {name: core, shape: rectangle, width: 0.5, height: 0.22, material: Si, mesh_size: 0.02}
+  mesh: {size: 0.2}
+wavelength: [1.50, 1.55, 1.60]
+solver:
+  driver: fixed_wavelength
+  num_modes: 2
+  # Degree 3: the 90-degree high-contrast corners make low orders converge slowly (~h^1).
+  element: {family: N1curl, degree: 3}
+  boundary: pec
+output:
+  directory: out_si_wire
+  group_index: true
+  fields: {grid: [161, 121]}

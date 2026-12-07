@@ -1,0 +1,39 @@
+# Same ridge, propagation direction rotated in the wafer plane by 30 deg away from crystal Y
+# towards crystal Z.  Orientation steps compose about fixed lab axes, applied in order:
+#   1. x-cut-y-prop (named orientation from the material library)
+#   2. rotate the crystal by -30 deg about the wafer normal (lab y)
+# The result has eps_xz != 0, so quasi-TE and quasi-TM hybridise.
+name: x-cut TFLN ridge, 30 deg off Y
+geometry:
+  domain: {shape: rectangle, center: [0, 0.5], width: 8.0, height: 5.0, material: Air}
+  regions:
+    - {name: box, shape: rectangle, center: [0, -1.0], width: 8.0, height: 2.0, material: SiO2}
+    - name: slab
+      shape: rectangle
+      center: [0, 0.15]
+      width: 8.0
+      height: 0.3
+      material: LiNbO3
+      mesh_size: 0.04
+      orientation:
+        sequence:
+          - x-cut-y-prop
+          - {axis_angle: {axis: y, angle_deg: -30}}
+    - name: ridge
+      shape: trapezoid
+      center: [0, 0.45]
+      bottom_width: 1.546
+      top_width: 1.2
+      height: 0.3
+      material: LiNbO3
+      mesh_size: 0.04
+      orientation:
+        sequence:
+          - x-cut-y-prop
+          - {axis_angle: {axis: y, angle_deg: -30}}
+  mesh: {size: 0.25}
+wavelength: 1.55
+solver:
+  num_modes: 4
+output:
+  directory: out_tfln_rot

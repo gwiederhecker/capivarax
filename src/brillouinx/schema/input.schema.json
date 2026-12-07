@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "brillouinx/input/1",
+  "title": "brillouinx optical mode-solver input",
+  "description": "Lengths and wavelengths in micrometres. Solver frame: x, y transverse (y = wafer normal), z propagation.",
+  "type": "object",
+  "required": ["geometry", "wavelength"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {"type": "string"},
+    "materials": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "library": {"type": "array", "items": {"type": "string"},
+                    "description": "'builtin', a brillouinx YAML/JSON material file, a NumBAT material JSON, or a NumBAT material_data directory"},
+        "define": {"type": "object", "additionalProperties": {"$ref": "#/$defs/material"}}
+      }
+    },
+    "geometry": {
+      "type": "object",
+      "required": ["domain"],
+      "additionalProperties": false,
+      "properties": {
+        "domain": {"allOf": [{"$ref": "#/$defs/region"}],
+                   "description": "Background; must be a rectangle or circle. Its outer boundary carries the boundary conditions."},
+        "regions": {"type": "array", "items": {"$ref": "#/$defs/region"},
+                    "description": "Later regions override earlier ones where they overlap."},
+        "mesh": {"type": "object", "additionalProperties": false, "properties": {
+          "size": {"type": "number", "exclusiveMinimum": 0},
+          "order": {"type": "integer", "enum": [1, 2, 3], "description": "Geometric order (2 = curved P2 cells)"},
+          "algorithm": {"type": "integer"}}}
+      }
+    },
+    "wavelength": {"oneOf": [{"type": "number", "exclusiveMinimum": 0},
+                             {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 1}]},
+    "solver": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "driver": {"enum": ["fixed_wavelength", "fixed_beta"]},
+        "num_modes": {"type": "integer", "minimum": 1},
+        "n_target": {"type": ["number", "null"], "description": "Shift for shift-and-invert; default 1.001 x max index"},
+        "beta": {"type": "array", "items": {"type": "number"}, "description": "fixed_beta driver, 1/um"},
+        "neff": {"type": "array", "items": {"type": "number"}, "description": "fixed_beta driver: beta = neff k0(material_wavelength)"},
+        "material_wavelength": {"type": "number"},
+        "element": {"type": "object", "additionalProperties": false, "properties": {
+          "family": {"enum": ["N1curl", "N2curl"]},
+          "degree": {"type": "integer", "minimum": 1, "maximum": 4}}},
+        "boundary": {"oneOf": [{"enum": ["pec", "pmc"]},
+                               {"type": "object", "additionalProperties": false,
+                                "properties": {"default": {"enum": ["pec", "pmc"]}, "left": {"enum": ["pec", "pmc"]},
+                                               "right": {"enum": ["pec", "pmc"]}, "top": {"enum": ["pec", "pmc"]},
+                                               "bottom": {"enum": ["pec", "pmc"]}}}]},
+        "tolerance": {"type": "number"},
+        "max_iterations": {"type": "integer"},
+        "ncv": {"type": ["integer", "null"]},
+        "transform": {"type": "object", "description": "Coordinate transformation (identity | stretch); helicoidal and PML planned"}
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directory": {"type": "string"},
+        "group_index": {"type": "boolean"},
+        "fields": {"type": ["object", "null"], "properties": {
+          "grid": {"type": "array", "items": {"type": "integer", "minimum": 2}, "minItems": 2, "maxItems": 2}}}
+      }
+    }
+  },
+  "$defs": {
+    "vec2": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "direction": {"oneOf": [{"type": "string", "pattern": "^[+-]?[XYZxyz]$"},
+                            {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+    "orientation": {
+      "description": "Active rotation R (columns = crystal axes in lab frame); eps_lab = R eps_crystal R^T. Sequences compose about fixed lab axes: R = R_n ... R_1.",
+      "oneOf": [
+        {"type": "null"},
+        {"type": "string", "description": "'identity' or a named orientation of the material"},
+        {"type": "array", "items": {"$ref": "#/$defs/orientation"}},
+        {"type": "object", "additionalProperties": false, "required": ["sequence"],
+         "properties": {"sequence": {"type": "array", "items": {"$ref": "#/$defs/orientation"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["axis_angle"],
+         "properties": {"axis_angle": {"type": "object", "required": ["axis", "angle_deg"], "properties": {
+           "axis": {"oneOf": [{"enum": ["x", "y", "z"]}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+           "angle_deg": {"type": "number"}}}}},
+        {"type": "object", "additionalProperties": false, "required": ["euler"],
+         "properties": {"euler": {"type": "object", "required": ["seq", "angles_deg"], "properties": {
+           "seq": {"type": "string", "pattern": "^([XYZ]{3}|[xyz]{3})$", "description": "upper-case intrinsic, lower-case extrinsic (scipy convention)"},
+           "angles_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}}}}},
+        {"type": "object", "additionalProperties": false, "required": ["lab_axes"],
+         "properties": {"lab_axes": {"type": "object", "description": "crystal direction lying along each lab axis (give two)",
+           "properties": {"x": {"$ref": "#/$defs/direction"}, "y": {"$ref": "#/$defs/direction"}, "z": {"$ref": "#/$defs/direction"}}}}},
+        {"type": "object", "additionalProperties": false, "required": ["crystal_axes"],
+         "properties": {"crystal_axes": {"type": "object", "description": "lab direction of each crystal axis (give two)",
+           "properties": {"X": {"$ref": "#/$defs/direction"}, "Y": {"$ref": "#/$defs/direction"}, "Z": {"$ref": "#/$defs/direction"}}}}},
+        {"type": "object", "additionalProperties": false, "required": ["matrix"],
+         "properties": {"matrix": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "minItems": 3, "maxItems": 3}}},
+        {"type": "object", "additionalProperties": false, "required": ["numbat"],
+         "properties": {"numbat": {"type": "string", "description": "NumBAT code 'ux,uy,uz,deg' or 'ident'"}}},
+        {"type": "object", "additionalProperties": false, "required": ["named"], "properties": {"named": {"type": "string"}}}
+      ]
+    },
+    "region": {
+      "type": "object",
+      "required": ["shape", "material"],
+      "properties": {
+        "name": {"type": "string"},
+        "material": {"type": "string"},
+        "orientation": {"$ref": "#/$defs/orientation"},
+        "mesh_size": {"type": "number", "exclusiveMinimum": 0},
+        "edge_mesh_size": {"type": "number", "exclusiveMinimum": 0},
+        "edge_distance": {"type": "number", "exclusiveMinimum": 0},
+        "shape": {"enum": ["rectangle", "circle", "ellipse", "polygon", "trapezoid"]},
+        "center": {"$ref": "#/$defs/vec2"},
+        "width": {"type": "number"}, "height": {"type": "number"}, "radius": {"type": "number"},
+        "rx": {"type": "number"}, "ry": {"type": "number"},
+        "top_width": {"type": "number"}, "bottom_width": {"type": "number"},
+        "points": {"type": "array", "items": {"$ref": "#/$defs/vec2"}, "minItems": 3}
+      }
+    },
+    "dispersion": {
+      "oneOf": [
+        {"type": "number"},
+        {"type": "object", "required": ["model"], "properties": {
+          "model": {"enum": ["constant", "formula", "sellmeier", "tabulated", "refractiveindex.info"]},
+          "n": {"type": "number"}, "k": {"type": "number"},
+          "formula": {"type": "integer", "minimum": 1, "maximum": 6},
+          "coefficients": {"type": "array", "items": {"type": "number"}},
+          "A": {"type": "number"}, "B": {"type": "array", "items": {"type": "number"}}, "C": {"type": "array", "items": {"type": "number"}},
+          "power_terms": {"type": "array"},
+          "data": {"type": "array"}, "file": {"type": "string"},
+          "wavelength_range": {"$ref": "#/$defs/vec2"}, "reference": {"type": "string"}}}
+      ]
+    },
+    "material": {
+      "type": "object",
+      "required": ["optical"],
+      "properties": {
+        "description": {"type": "string"},
+        "crystal_class": {"type": "string"},
+        "references": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+        "optical": {"oneOf": [
+          {"$ref": "#/$defs/dispersion"},
+          {"type": "object", "required": ["type"], "properties": {
+            "type": {"enum": ["isotropic", "uniaxial", "biaxial", "tensor"]},
+            "n": {"$ref": "#/$defs/dispersion"},
+            "ordinary": {"$ref": "#/$defs/dispersion"}, "extraordinary": {"$ref": "#/$defs/dispersion"},
+            "X": {"$ref": "#/$defs/dispersion"}, "Y": {"$ref": "#/$defs/dispersion"}, "Z": {"$ref": "#/$defs/dispersion"},
+            "eps_real": {"type": "array"}, "eps_imag": {"type": "array"}}}]},
+        "magnetic": {"type": "object", "properties": {"mu_r": {}}},
+        "acoustic": {"type": "object", "description": "Not used by the optical solver; SI units, crystal frame, Voigt",
+          "properties": {"density": {"type": "number"}, "stiffness_voigt": {}, "photoelastic_voigt": {}, "viscosity_voigt": {}}},
+        "orientations": {"type": "object", "additionalProperties": {"$ref": "#/$defs/orientation"}}
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# Step-index fibre with user-defined constant-index materials and curved (P2) geometry.
+name: step-index fibre, V = 2.79
+materials:
+  library: []
+  define:
+    core: {optical: {type: isotropic, n: {model: constant, n: 2.0}}}
+    clad: {optical: {type: isotropic, n: {model: constant, n: 1.45}}}
+geometry:
+  domain: {shape: circle, radius: 2.5, material: clad}
+  regions:
+    - {name: core, shape: circle, radius: 0.5, material: core, mesh_size: 0.04}
+  mesh: {size: 0.2, order: 2}
+wavelength: 1.55
+solver: {num_modes: 6}
+output: {directory: out_fibre, group_index: false}

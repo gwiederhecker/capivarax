@@ -1,0 +1,412 @@
+"""Optical mode solver for straight waveguides (mixed Nedelec x Lagrange, complex PETSc/SLEPc).
+
+Two drivers share one set of assembled blocks (see :mod:`brillouinx.forms`):
+
+* :meth:`OpticalModeSolver.solve_wavelength`: fixed ``k0``, quadratic
+  eigenproblem in ``beta`` (SLEPc PEP, TOAR, shift-and-invert about
+  ``beta_target = k0 * n_target``).  Materials are evaluated at that
+  wavelength, so material dispersion is exact.  Works for lossy media.
+* :meth:`OpticalModeSolver.solve_beta`: fixed real ``beta``, generalised
+  eigenproblem in ``k0^2`` (SLEPc EPS, Krylov-Schur, shift-and-invert);
+  Hermitian (GHEP) for lossless media.  Materials are frozen at
+  ``material_wavelength``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import ufl
+from basix.ufl import element, mixed_element
+from dolfinx import fem
+from dolfinx.fem.petsc import assemble_matrix
+from dolfinx.mesh import exterior_facet_indices, locate_entities_boundary
+from petsc4py import PETSc
+from slepc4py import SLEPc
+
+from .forms import build_forms, curl_parts, field_vector
+from .geometry import MeshBundle
+from .materials import MaterialLibrary
+from .transforms import CoordinateTransform, Identity
+
+__all__ = ["OpticalModeSolver", "Mode", "SolverSettings"]
+
+if not np.issubdtype(PETSc.ScalarType, np.complexfloating):  # pragma: no cover
+    raise ImportError("brillouinx needs a complex PETSc/SLEPc build (petsc=*=complex*)")
+
+
+@dataclass
+class SolverSettings:
+    element_family: str = "N1curl"  # N1curl (first kind) or N2curl (second kind)
+    degree: int = 2
+    boundary: dict[str, str] = field(default_factory=lambda: {"default": "pec"})
+    tol: float = 1e-10
+    max_it: int = 500
+    ncv: int | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | None) -> "SolverSettings":
+        d = dict(d or {})
+        el = d.get("element", {}) or {}
+        b = d.get("boundary", "pec")
+        if isinstance(b, str):
+            b = {"default": b}
+        return cls(
+            element_family=el.get("family", "N1curl"),
+            degree=int(el.get("degree", 2)),
+            boundary={k: str(v).lower() for k, v in b.items()},
+            tol=float(d.get("tolerance", 1e-10)),
+            max_it=int(d.get("max_iterations", 500)),
+            ncv=d.get("ncv"),
+        )
+
+
+@dataclass
+class Mode:
+    index: int
+    wavelength: float  # um
+    k0: float  # 1/um
+    beta: complex  # 1/um
+    residual: float
+    u: fem.Function  # mixed (e_t, e_z), normalised to unit power
+    data: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def neff(self) -> complex:
+        return self.beta / self.k0
+
+
+class OpticalModeSolver:
+    """Assemble and solve the waveguide eigenproblem on a tagged mesh."""
+
+    def __init__(
+        self,
+        bundle: MeshBundle,
+        library: MaterialLibrary,
+        settings: SolverSettings | None = None,
+        transform: CoordinateTransform | None = None,
+        orientations: dict[str, Any] | None = None,
+    ):
+        self.bundle = bundle
+        self.mesh = bundle.mesh
+        self.lib = library
+        self.settings = settings or SolverSettings()
+        self.transform = transform or Identity()
+        self.regions = bundle.geometry.all_regions
+        self.orientation_override = orientations or {}
+        for r in self.regions:
+            if r.material not in library:
+                raise KeyError(f"region {r.name!r}: material {r.material!r} not in library {library.names()}")
+
+        msh = self.mesh
+        cell = msh.basix_cell()
+        s = self.settings
+        lag_deg = s.degree if s.element_family == "N1curl" else s.degree + 1
+        Ne = element(s.element_family, cell, s.degree, dtype=PETSc.RealType)
+        La = element("Lagrange", cell, lag_deg, dtype=PETSc.RealType)
+        self.V = fem.functionspace(msh, mixed_element([Ne, La]))
+        self.T = fem.functionspace(msh, ("DG", 0, (3, 3)))
+        self.eps_fn = fem.Function(self.T, name="eps")
+        self.mu_fn = fem.Function(self.T, name="mu")
+        self.dx = ufl.Measure("dx", domain=msh, subdomain_data=bundle.cell_tags)
+        x = ufl.SpatialCoordinate(msh)
+        eps_t, mu_t = self.transform.apply(self.eps_fn, self.mu_fn, x)
+        self.eps_expr, self.nu_expr = eps_t, ufl.inv(mu_t)
+        f = build_forms(self.V, self.eps_expr, self.nu_expr, self.dx)
+        self._forms = {k: fem.form(getattr(f, k)) for k in ("K0", "K1", "K2", "M")}
+        self.bcs = self._make_bcs()
+        self._wl_assembled: float | None = None
+        self.mats: dict[str, PETSc.Mat] = {}
+
+    # ------------------------------------------------------------------ setup
+    def region_rotation(self, region) -> np.ndarray:
+        spec = self.orientation_override.get(region.name, region.orientation)
+        return self.lib[region.material].rotation(spec)
+
+    def region_eps(self, region, wl: float) -> np.ndarray:
+        m = self.lib[region.material]
+        R = self.region_rotation(region)
+        return R @ m.eps_crystal(wl) @ R.T
+
+    def region_mu(self, region) -> np.ndarray:
+        m = self.lib[region.material]
+        R = self.region_rotation(region)
+        return R @ m.mu_r @ R.T
+
+    def set_wavelength(self, wl: float) -> None:
+        """Fill the per-cell tensors for vacuum wavelength ``wl`` (um)."""
+        ct = self.bundle.cell_tags
+        dm = self.T.dofmap
+        e_arr = self.eps_fn.x.array.reshape(-1, 9)
+        m_arr = self.mu_fn.x.array.reshape(-1, 9)
+        e_arr[:] = np.nan
+        for r in self.regions:
+            cells = ct.find(r.tag)
+            if cells.size == 0:
+                continue
+            dofs = dm.list[cells, 0]
+            e_arr[dofs] = self.region_eps(r, wl).reshape(9)
+            m_arr[dofs] = self.region_mu(r).reshape(9)
+        if np.isnan(e_arr).any():
+            raise RuntimeError("some cells have no material (untagged cells)")
+        self.eps_fn.x.scatter_forward()
+        self.mu_fn.x.scatter_forward()
+
+    def max_index(self, wl: float) -> float:
+        return max(self.lib[r.material].max_index(wl) for r in self.regions)
+
+    def _boundary_facets(self) -> np.ndarray:
+        msh = self.mesh
+        fdim = msh.topology.dim - 1
+        msh.topology.create_connectivity(fdim, msh.topology.dim)
+        b = self.settings.boundary
+        default = b.get("default", "pec")
+        sides = {k: v for k, v in b.items() if k != "default"}
+        all_facets = exterior_facet_indices(msh.topology)
+        if not sides:
+            return all_facets if default == "pec" else np.zeros(0, np.int32)
+        x0, y0, x1, y1 = self.bundle.geometry.bounding_box()
+        tol = 1e-8 * max(x1 - x0, y1 - y0)
+        locs = {
+            "left": lambda x: np.isclose(x[0], x0, atol=tol),
+            "right": lambda x: np.isclose(x[0], x1, atol=tol),
+            "bottom": lambda x: np.isclose(x[1], y0, atol=tol),
+            "top": lambda x: np.isclose(x[1], y1, atol=tol),
+        }
+        unknown = set(sides) - set(locs)
+        if unknown:
+            raise ValueError(f"unknown boundary sides {unknown}; use left/right/top/bottom/default")
+        side_facets = {k: locate_entities_boundary(msh, fdim, f) for k, f in locs.items()}
+        pec = set(all_facets.tolist()) if default == "pec" else set()
+        for name, kind in sides.items():
+            if kind == "pec":
+                pec |= set(side_facets[name].tolist())
+            elif kind == "pmc":
+                pec -= set(side_facets[name].tolist())
+            else:
+                raise ValueError(f"boundary type {kind!r} not supported (pec, pmc)")
+        # A facet shared by two sides (corner) keeps PEC if any side says PEC.
+        for name, kind in sides.items():
+            if kind == "pec":
+                pec |= set(side_facets[name].tolist())
+        return np.array(sorted(pec), dtype=np.int32)
+
+    def _make_bcs(self):
+        facets = self._boundary_facets()
+        fdim = self.mesh.topology.dim - 1
+        dofs = fem.locate_dofs_topological(self.V, fdim, facets)
+        zero = fem.Function(self.V)
+        zero.x.array[:] = 0.0
+        return [fem.dirichletbc(zero, dofs)]
+
+    def assemble(self, wl: float, diag: dict[str, float] | None = None) -> dict[str, PETSc.Mat]:
+        """Assemble K0, K1, K2, M at wavelength ``wl``.
+
+        ``diag`` gives the value placed on constrained (PEC) rows of each block.
+        """
+        diag = diag or {"K0": 1.0, "K1": 0.0, "K2": 0.0, "M": 0.0}
+        self.set_wavelength(wl)
+        mats = {}
+        for k, f in self._forms.items():
+            A = assemble_matrix(f, bcs=self.bcs, diag=diag[k])
+            A.assemble()
+            mats[k] = A
+        self.mats = mats
+        self._wl_assembled = wl
+        return mats
+
+    # ---------------------------------------------------------------- drivers
+    def _linear_solver_setup(self, st: SLEPc.ST) -> None:
+        st.setType(SLEPc.ST.Type.SINVERT)
+        ksp = st.getKSP()
+        ksp.setType("preonly")
+        pc = ksp.getPC()
+        pc.setType("lu")
+        pc.setFactorSolverType("mumps")
+
+    def solve_wavelength(self, wl: float, num_modes: int = 4, n_target: float | None = None) -> list[Mode]:
+        """Fixed wavelength (um): quadratic eigenproblem in beta."""
+        k0 = 2 * np.pi / wl
+        # Default shift just above the largest material index: never exactly on a
+        # (TEM-like) eigenvalue, and nearest to the most confined modes.
+        n_target = n_target if n_target is not None else self.max_index(wl) * (1 + 1e-3)
+        m = self.assemble(wl)
+        A0 = m["K0"].copy()
+        A0.axpy(-(k0**2), m["M"])  # M has 0 on constrained rows, K0 has 1
+        pep = SLEPc.PEP().create(self.mesh.comm)
+        pep.setOperators([A0, m["K1"], m["K2"]])
+        pep.setProblemType(SLEPc.PEP.ProblemType.GENERAL)
+        pep.setType(SLEPc.PEP.Type.TOAR)
+        pep.setDimensions(nev=num_modes, ncv=self.settings.ncv or max(2 * num_modes + 10, 24))
+        pep.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
+        pep.setTarget(k0 * n_target)
+        pep.setWhichEigenpairs(SLEPc.PEP.Which.TARGET_MAGNITUDE)
+        pep.setScale(SLEPc.PEP.Scale.SCALAR)
+        self._linear_solver_setup(pep.getST())
+        pep.setFromOptions()
+        pep.solve()
+        modes = []
+        for i in range(pep.getConverged()):
+            u = fem.Function(self.V)
+            beta = pep.getEigenpair(i, u.x.petsc_vec)
+            u.x.scatter_forward()
+            res = pep.computeError(i, SLEPc.PEP.ErrorType.BACKWARD)
+            modes.append(Mode(i, wl, k0, complex(beta), float(res), u))
+        pep.destroy()
+        A0.destroy()
+        return self._finalise(modes, wl, num_modes)
+
+    def solve_beta(self, beta: float, material_wavelength: float, num_modes: int = 4, n_target: float | None = None) -> list[Mode]:
+        """Fixed real propagation constant ``beta`` (1/um): eigenproblem in k0^2."""
+        n_target = n_target if n_target is not None else self.max_index(material_wavelength) * (1 + 1e-3)
+        k0_t = beta / n_target
+        big = 1e6 * k0_t**2  # constrained rows -> eigenvalue far from the target
+        m = self.assemble(material_wavelength, diag={"K0": big, "K1": 0.0, "K2": 0.0, "M": 1.0})
+        A = m["K0"].copy()
+        A.axpy(beta, m["K1"])
+        A.axpy(beta**2, m["K2"])
+        hermitian = self._is_hermitian(A) and self._is_hermitian(m["M"])
+        eps = SLEPc.EPS().create(self.mesh.comm)
+        eps.setOperators(A, m["M"])
+        eps.setProblemType(SLEPc.EPS.ProblemType.GHEP if hermitian else SLEPc.EPS.ProblemType.GNHEP)
+        eps.setType(SLEPc.EPS.Type.KRYLOVSCHUR)
+        eps.setDimensions(nev=num_modes, ncv=self.settings.ncv or max(2 * num_modes + 10, 24))
+        eps.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
+        eps.setTarget(k0_t**2)
+        eps.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
+        self._linear_solver_setup(eps.getST())
+        eps.setFromOptions()
+        eps.solve()
+        modes = []
+        for i in range(eps.getConverged()):
+            u = fem.Function(self.V)
+            lam = eps.getEigenpair(i, u.x.petsc_vec)
+            u.x.scatter_forward()
+            k0 = complex(np.sqrt(lam))
+            res = eps.computeError(i, SLEPc.EPS.ErrorType.RELATIVE)
+            modes.append(Mode(i, 2 * np.pi / k0.real, k0.real, complex(beta), float(res), u, {"k0_complex": k0}))
+        eps.destroy()
+        A.destroy()
+        # Re-assemble with PEP diagonal convention for post-processing.
+        self.assemble(material_wavelength)
+        out = []
+        for md in modes:
+            if md.data["k0_complex"].real <= 0 or md.data["k0_complex"].real > 1e2 * k0_t:
+                continue
+            out.append(md)
+        # Fixed-beta: lower k0 (higher n_eff) first
+        out.sort(key=lambda md: md.k0)
+        out = out[:num_modes]
+        for i, md in enumerate(out):
+            md.index = i
+            self._normalise(md)
+        return out
+
+    @staticmethod
+    def _is_hermitian(A: PETSc.Mat, tol: float = 1e-12) -> bool:
+        B = A.duplicate(copy=True)
+        B.hermitianTranspose()
+        B.axpy(-1.0, A)
+        return B.norm() <= tol * max(A.norm(), 1.0)
+
+    def _finalise(self, modes: list[Mode], wl: float, num_modes: int) -> list[Mode]:
+        nmax = self.max_index(wl)
+        k0 = 2 * np.pi / wl
+        keep = [md for md in modes if md.beta.real > 0 and md.beta.real / k0 <= nmax * (1 + 1e-6)]
+        keep.sort(key=lambda md: -md.beta.real)
+        keep = keep[:num_modes]
+        for i, md in enumerate(keep):
+            md.index = i
+            self._normalise(md)
+        return keep
+
+    # ------------------------------------------------------------ post-process
+    def fields(self, u: fem.Function, beta: complex, k0: float):
+        """UFL expressions for E and Z0*H of a mode (``Z0 H = mu^-1 curl E / (i k0)``)."""
+        et, ez = ufl.split(u)
+        E = field_vector(et, ez)
+        P, Q = curl_parts(et, ez)
+        H = self.nu_expr * (P + 1j * beta * Q) / (1j * k0)
+        return E, H
+
+    def _scalar(self, expr) -> complex:
+        val = fem.assemble_scalar(fem.form(expr))
+        return complex(self.mesh.comm.allreduce(val))
+
+    def _normalise(self, md: Mode) -> None:
+        """Scale to unit power flux 0.5 Re int (E x Z0 H*)_z dA = 1 and fix the phase."""
+        E, H = self.fields(md.u, md.beta, md.k0)
+        Sz = 0.5 * (E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
+        p = self._scalar(Sz * self.dx)
+        if abs(p) > 0:
+            md.u.x.array[:] /= np.sqrt(abs(p.real)) if p.real != 0 else np.sqrt(abs(p))
+        # Phase: make the largest-magnitude dof real positive.
+        arr = md.u.x.array
+        imax = int(np.argmax(np.abs(arr)))
+        loc = arr[imax]
+        gmax = self.mesh.comm.allreduce((abs(loc), self.mesh.comm.rank), op=__import__("mpi4py").MPI.MAXLOC)
+        ph = self.mesh.comm.bcast(loc / abs(loc) if abs(loc) > 0 else 1.0, root=gmax[1])
+        md.u.x.array[:] /= ph
+        md.u.x.scatter_forward()
+        md.data["power_raw"] = p
+
+    def mode_properties(self, md: Mode, group_index: bool = True) -> dict[str, Any]:
+        """Scalar mode data for structured output."""
+        E, H = self.fields(md.u, md.beta, md.k0)
+        dx = self.dx
+        Sz = 0.5 * ufl.real(E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
+        P_tot = self._scalar(Sz * dx).real
+        Ex2 = self._scalar(ufl.real(E[0] * ufl.conj(E[0])) * dx).real
+        Ey2 = self._scalar(ufl.real(E[1] * ufl.conj(E[1])) * dx).real
+        Ez2 = self._scalar(ufl.real(E[2] * ufl.conj(E[2])) * dx).real
+        E2 = ufl.real(ufl.inner(E, E))
+        aeff = (self._scalar(E2 * dx).real ** 2) / self._scalar(E2 * E2 * dx).real
+        frac = {}
+        for r in self.regions:
+            frac[r.name] = self._scalar(Sz * dx(r.tag)).real / P_tot if P_tot else float("nan")
+        neff = md.beta / md.k0
+        out = {
+            "index": md.index,
+            "wavelength_um": md.wavelength,
+            "k0_per_um": md.k0,
+            "beta_per_um": [md.beta.real, md.beta.imag],
+            "neff": [neff.real, neff.imag],
+            "loss_dB_per_cm": float(20 * np.log10(np.e) * md.beta.imag * 1e4),
+            "te_fraction": Ex2 / (Ex2 + Ey2) if (Ex2 + Ey2) > 0 else float("nan"),
+            "longitudinal_fraction": Ez2 / (Ex2 + Ey2 + Ez2),
+            "power_fraction": frac,
+            "effective_area_um2": float(aeff),
+            "residual": md.residual,
+        }
+        if group_index:
+            out["group_index"] = self.group_index(md)
+        md.data.update(out)
+        return out
+
+    def group_index(self, md: Mode, rel_step: float = 1e-4) -> float:
+        """n_g = 1 / (dk0/dbeta) from the Hellmann-Feynman relation, including material dispersion.
+
+        ``u^H [ (K1 + 2 beta K2) dbeta - (2 k0 M + k0^2 dM/dk0) dk0 ] u = 0``.
+        Exact for lossless media; for lossy media the real part is reported.
+        """
+        wl = md.wavelength
+        m = self.assemble(wl)
+        u = md.u.x.petsc_vec
+        tmp = u.duplicate()
+
+        def quad(A):
+            A.mult(u, tmp)
+            return tmp.dot(u)  # u^H A u  (PETSc dot conjugates the 2nd arg: y^H x)
+
+        num_b = quad(m["K1"]) + 2 * md.beta * quad(m["K2"])
+        M0 = quad(m["M"])
+        k0 = md.k0
+        dk = rel_step * k0
+        Mp = quad(self.assemble(2 * np.pi / (k0 + dk))["M"])
+        Mm = quad(self.assemble(2 * np.pi / (k0 - dk))["M"])
+        dM = (Mp - Mm) / (2 * dk)
+        self.assemble(wl)
+        num_k = 2 * k0 * M0 + k0**2 * dM
+        return float((num_k / num_b).real)
