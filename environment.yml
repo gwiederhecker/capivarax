@@ -16,3 +16,7 @@ dependencies:
   - pytest
   - jsonschema
   - matplotlib
+  # browser UI (capivarax ui)
+  - panel>=1.4
+  - plotly
+  - pandas

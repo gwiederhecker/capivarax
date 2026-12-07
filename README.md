@@ -65,6 +65,22 @@ solver: {num_modes: 4, element: {family: N1curl, degree: 2}}
 output: {directory: out, fields: {grid: [201, 126]}}
 ```
 
+### Browser interface
+```bash
+capivarax ui                              # opens http://localhost:5006, runs stored under ./runs
+capivarax ui --workspace D:\sims          # another workspace
+```
+Six tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, editable
+region table), **Materials & orientation** (per-region crystal orientation with R, eps_crystal,
+eps_lab and a 3D view of the crystal axes in the lab frame), **Mesh** (gmsh mesh by region, size and
+quality statistics), **Run & sweep** (single wavelength or sweeps uniform in wavelength or frequency,
+tracked-mode dispersion runs, solver settings), **Modes** (mode table; |E|, |E|^2, Sz and every E/H
+component on the sampled grid, with transverse-field arrows) and **Dispersion** (n_eff, n_g,
+beta2, D, gamma ... versus wavelength or frequency; D_int for resonators; CSV export). The UI only
+edits the input file and calls `capivarax mesh` / `capivarax run` in a subprocess, so a run started
+from the browser is the same as one from the shell; its `input.yaml` is kept next to its results.
+See `docs/ui.md` for server deployment.
+
 Python:
 ```python
 from capivarax.runner import run
@@ -88,6 +104,7 @@ src/capivarax/
   transforms.py       coordinate-transformation hook (identity, stretch; helicoidal/PML next)
   solver.py           OpticalModeSolver: PEP and EPS drivers, normalisation, mode properties
   runner.py, cli.py   YAML/JSON driver, results.json, field sampling
+  ui/                 browser UI (Panel + Plotly): model.py and plots.py have no GUI dependency
   schema/             JSON Schema of the input
 tests/                pytest: rotations, materials, analytic FEM checks, invariances, runner
 validation/           convergence study for the rectangular-guide examples

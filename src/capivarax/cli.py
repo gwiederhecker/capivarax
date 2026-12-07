@@ -1,4 +1,4 @@
-"""Command line: ``capivarax run input.yaml``, ``capivarax materials``, ``capivarax orient``."""
+"""Command line: ``capivarax run input.yaml``, ``mesh``, ``materials``, ``orient``, ``ui``."""
 
 from __future__ import annotations
 
@@ -22,6 +22,16 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--orientation", default=None, help="named orientation or JSON spec")
     m.add_argument("--export-numbat", default=None, metavar="FILE.json",
                    help="write the material in NumBAT's JSON format (index at --wavelength)")
+    me = sub.add_parser("mesh", help="mesh the geometry of an input and save vertices/triangles/tags (.npz)")
+    me.add_argument("input")
+    me.add_argument("--out", default="mesh.npz")
+    me.add_argument("--msh", default=None, help="also write the gmsh .msh file")
+    u = sub.add_parser("ui", help="start the browser user interface (needs panel and plotly)")
+    u.add_argument("--workspace", default=".", help="directory where runs are stored and searched")
+    u.add_argument("--port", type=int, default=5006)
+    u.add_argument("--address", default="localhost", help="0.0.0.0 to serve on a network")
+    u.add_argument("--allow-websocket-origin", action="append", default=None)
+    u.add_argument("--no-browser", action="store_true")
     parser_orient = sub.add_parser("orient", help="print the rotation matrix for an orientation spec (JSON)")
     parser_orient.add_argument("spec")
     args = p.parse_args(argv)
@@ -35,6 +45,22 @@ def main(argv: list[str] | None = None) -> int:
             for md in s["modes"]:
                 print(f"{key} mode {md['index']}: neff={md['neff'][0]:.8f}{md['neff'][1]:+.2e}j"
                       f"  ng={md.get('group_index', float('nan')):.5f}  TE-frac={md['te_fraction']:.3f}")
+        return 0
+    if args.cmd == "mesh":
+        from .geometry import Geometry, build_mesh, mesh_arrays
+        from .runner import load_input
+
+        cfg, _ = load_input(args.input)
+        bundle = build_mesh(Geometry.from_dict(cfg["geometry"]), msh_file=args.msh)
+        arr = mesh_arrays(bundle)
+        np.savez_compressed(args.out, **arr)
+        print(f"wrote {args.out}: {len(arr['triangles'])} triangles, {len(arr['points'])} vertices")
+        return 0
+    if args.cmd == "ui":
+        from .ui.app import serve
+
+        serve(workspace=args.workspace, port=args.port, address=args.address,
+              allow_websocket_origin=args.allow_websocket_origin, show=not args.no_browser)
         return 0
     if args.cmd == "materials":
         from .materials import load_library
