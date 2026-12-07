@@ -29,6 +29,7 @@ GPL-3.0-or-later.
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric and PML will enter.
 
 ## Install
+Linux or macOS; on Windows use WSL (conda-forge has no Windows build of SLEPc or complex PETSc).
 ```bash
 conda env create -f environment.yml      # or mamba / micromamba
 conda activate capivarax

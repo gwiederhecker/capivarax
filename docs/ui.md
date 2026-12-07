@@ -31,11 +31,14 @@ The "phase-aligned" part rotates each component by the phase at its own peak bef
 part. The solver fixes one phase per mode, so E_t and E_z are 90 degrees apart and the plain real
 part of one of them is numerically zero.
 
-## Local use (Windows or Linux)
+## Local use
+On Windows, use WSL (Ubuntu): conda-forge has no Windows builds of SLEPc or complex PETSc, so the
+environment cannot be created natively. Start the UI with `capivarax ui --no-browser` inside WSL and
+open http://localhost:5006 in the Windows browser (WSL2 forwards localhost).
 ```bash
 conda activate capivarax
 capivarax ui                         # browser opens at http://localhost:5006
-capivarax ui --workspace C:\sims --port 5010
+capivarax ui --workspace ~/sims --port 5010
 python -m capivarax.ui               # same thing
 ```
 
