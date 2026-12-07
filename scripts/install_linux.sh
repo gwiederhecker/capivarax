@@ -3,6 +3,8 @@
 #
 #   bash install_linux.sh [--branch NAME] [--dir PATH] [--env NAME]
 #
+#   curl -fsSL https://raw.githubusercontent.com/gwiederhecker/capivarax/main/scripts/install_linux.sh | bash
+#
 # Run it from a clone, or on its own (it then clones the repository into --dir, default ~/capivarax).
 # It installs Miniforge into ~/miniforge3 if no conda/mamba is found, creates or updates the conda
 # environment from environment.yml, installs capivarax in editable mode, runs a quick check and
@@ -18,7 +20,7 @@ while [[ $# -gt 0 ]]; do
     --branch) BRANCH="$2"; shift 2 ;;
     --dir) DIR="$2"; shift 2 ;;
     --env) ENV_NAME="$2"; shift 2 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) echo "usage: install_linux.sh [--branch NAME] [--dir PATH] [--env NAME]"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -37,8 +39,10 @@ for tool in git curl; do
 done
 
 # ---------------------------------------------------------------- repository
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -f "$HERE/../environment.yml" && -f "$HERE/../pyproject.toml" ]]; then
+SRC="${BASH_SOURCE[0]:-}"   # empty when piped: curl ... | bash
+HERE=""
+if [[ -n "$SRC" && -f "$SRC" ]]; then HERE="$(cd "$(dirname "$SRC")" && pwd)"; fi
+if [[ -n "$HERE" && -f "$HERE/../environment.yml" && -f "$HERE/../pyproject.toml" ]]; then
   DIR="$(cd "$HERE/.." && pwd)"
   say "Using the repository at $DIR"
 else
@@ -104,6 +108,22 @@ print(f"  DOLFINx {dolfinx.__version__}, PETSc complex, gmsh {gmsh.__version__},
 PY
 chmod +x "$DIR/scripts/capivarax-ui" 2>/dev/null || true
 
+# Under WSL, put a double-clickable launcher on the Windows desktop (best effort).
+WIN_LAUNCHER=""
+if grep -qi microsoft /proc/version 2>/dev/null && command -v powershell.exe >/dev/null 2>&1; then
+  desk="$(powershell.exe -NoProfile -Command "[Environment]::GetFolderPath('Desktop')" 2>/dev/null | tr -d '\r')"
+  if [[ -n "$desk" ]] && deskl="$(wslpath -u "$desk" 2>/dev/null)" && [[ -d "$deskl" ]]; then
+    distro="${WSL_DISTRO_NAME:-}"
+    {
+      printf '@echo off\r\n'
+      printf 'rem capivarax browser UI (runs in WSL). Keep this window open while using it; close it to stop.\r\n'
+      printf 'wsl.exe %s-- bash -lc "%s/scripts/capivarax-ui %%*"\r\n' "${distro:+-d $distro }" "$DIR"
+    } > "$deskl/capivarax UI.cmd"
+    WIN_LAUNCHER="$desk\\capivarax UI.cmd"
+    say "Windows launcher: $WIN_LAUNCHER"
+  fi
+fi
+
 cat <<MSG
 
 $(printf '\033[1;32m')capivarax is installed.$(printf '\033[0m')
@@ -116,5 +136,7 @@ or by hand:
     capivarax ui --workspace ~/capivarax-runs --no-browser      # then open http://localhost:5006
 
 Run the tests:   cd $DIR && conda activate $ENV_NAME && pytest -m "not slow"
-From Windows:    double-click scripts\\capivarax-ui.cmd (opened via \\\\wsl\$\\...\\capivarax\\scripts)
 MSG
+if [[ -n "$WIN_LAUNCHER" ]]; then
+  echo "From Windows:    double-click \"capivarax UI\" on your desktop"
+fi

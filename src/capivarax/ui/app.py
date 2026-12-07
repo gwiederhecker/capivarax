@@ -27,6 +27,12 @@ from ..rotations import orientation_matrix
 from . import model as M
 from . import plots as P
 
+# Columns with a fixed width but content-driven height are intended; silence Bokeh's W-1005 about them.
+from bokeh.core.validation import silence  # noqa: E402
+from bokeh.core.validation.warnings import FIXED_SIZING_MODE  # noqa: E402
+
+silence(FIXED_SIZING_MODE, True)
+
 pn.extension("plotly", "tabulator", "codeeditor", sizing_mode="stretch_width")
 
 def _num_format(col: str) -> str:
