@@ -1,0 +1,21 @@
+# Si3N4 microring waveguide (1.6 um x 0.8 um, SiO2 clad): GVD, D_int and gamma, 1.3-1.8 um.
+name: Si3N4 ring waveguide dispersion
+geometry:
+  domain: {shape: rectangle, width: 6.0, height: 5.0, material: SiO2}
+  regions:
+    - {name: core, shape: rectangle, width: 1.6, height: 0.8, material: Si3N4, mesh_size: 0.06}
+  mesh: {size: 0.3}
+wavelength: {start: 1.30, stop: 1.80, step: 0.02}
+solver:
+  num_modes: 4
+  element: {family: N1curl, degree: 2}
+dispersion:
+  track_mode: 0              # fundamental (quasi-TE) mode at the first wavelength
+  num_candidates: 4
+  resonator:
+    radius_um: 100           # or fsr_GHz, or length_um
+    pump_wavelength_um: 1.55
+    mu_max: 150
+output:
+  directory: out_si3n4_ring
+  group_index: true

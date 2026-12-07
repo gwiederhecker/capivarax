@@ -17,6 +17,10 @@ Run everything: `pytest` (about 30 s on 4 cores). `pytest -m "not slow"` runs on
 | end-to-end YAML -> results.json + fields, both drivers | `test_runner` | runs |
 | examples validate against `schema/input.schema.json` | `test_schema` | valid |
 
+## Dispersion and nonlinearity
+See `docs/dispersion.md`: silica nanowire vs exact HE11 (n_eff 1e-7, n_g 4e-6, beta_2/beta_3 0.04 %),
+analytic Sellmeier-filled box, exact gamma for TE10, D_k/D_int closed forms.
+
 ## Rectangular guides (convergence, `validation/convergence.py`)
 `validation/convergence_results.md` has the tables.
 

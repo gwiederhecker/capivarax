@@ -27,6 +27,10 @@ materials:
 
   SiO2:
     description: Fused silica, 20 C (Malitson 1965)
+    nonlinear:
+      n2: [[0.351, 3.60e-20], [0.527, 3.00e-20], [1.053, 2.74e-20]]
+      reference: "D. Milam, Appl. Opt. 37, 546 (1998), doi:10.1364/AO.37.000546 (compilation)"
+      data_source: "refractiveindex.info main/SiO2/n2/Milam.yml (CC0)"
     crystal_class: isotropic
     optical:
       type: isotropic
@@ -43,6 +47,12 @@ materials:
 
   Si:
     description: Crystalline silicon, 293 K (H. H. Li 1980), tabulated 1.2-14 um
+    nonlinear:
+      n2: [[1.03, 2.71e-18], [1.16, 5.21e-18], [1.22, 4.70e-18], [1.40, 5.57e-18], [1.48, 5.48e-18],
+           [1.55, 4.84e-18], [1.62, 8.24e-18], [1.69, 6.57e-18], [1.76, 1.15e-17], [1.85, 1.25e-17],
+           [1.95, 1.12e-17], [2.15, 1.01e-17]]
+      reference: "A. D. Bristow, N. Rotenberg, H. M. van Driel, Appl. Phys. Lett. 90, 191104 (2007), doi:10.1063/1.2737359; Z-scan, 200 fs"
+      data_source: "refractiveindex.info main/Si/n2/Bristow.yml (CC0)"
     crystal_class: cubic
     optical:
       type: isotropic
@@ -99,6 +109,10 @@ materials:
 
   Si3N4:
     description: LPCVD stoichiometric silicon nitride film (Luke et al. 2015)
+    nonlinear:
+      n2: 2.4e-19
+      reference: "K. Ikeda, R. E. Saperstein, N. Alic, Y. Fainman, Opt. Express 16, 12987 (2008), doi:10.1364/OE.16.012987"
+      data_source: "value as published (around 1550 nm)"
     crystal_class: isotropic
     optical:
       type: isotropic
@@ -109,6 +123,10 @@ materials:
 
   LiNbO3:
     description: Congruent lithium niobate, 21 C (Zelmon et al. 1997); crystal Z = optic c-axis
+    nonlinear:
+      n2: [[0.532, 8.25e-19], [1.064, 9.33e-20]]
+      reference: "R. DeSalvo et al., IEEE J. Quantum Electron. 32, 1324 (1996), doi:10.1109/3.511545; E along c, Z-scan"
+      data_source: "refractiveindex.info main/LiNbO3/n2/DeSalvo.yml (CC0)"
     crystal_class: trigonal_3m
     optical:
       type: uniaxial
@@ -131,6 +149,10 @@ materials:
 
   Al2O3:
     description: Synthetic sapphire, 20 C (Malitson 1962/1972); crystal Z = c-axis
+    nonlinear:
+      n2: [[0.266, 5.97e-20], [0.355, 3.75e-20], [0.532, 3.33e-20], [1.064, 3.12e-20]]
+      reference: "R. DeSalvo et al., IEEE J. Quantum Electron. 32, 1324 (1996), doi:10.1109/3.511545; E along c, Z-scan"
+      data_source: "refractiveindex.info main/Al2O3/n2/DeSalvo.yml (CC0)"
     crystal_class: trigonal
     optical:
       type: uniaxial
@@ -148,6 +170,10 @@ materials:
 
   KTP:
     description: KTiOPO4, 20 C (Kato and Takaoka 2002); crystal X, Y, Z = alpha, beta, gamma (nX < nY < nZ)
+    nonlinear:
+      n2: 2.40e-19
+      reference: "R. DeSalvo et al., IEEE J. Quantum Electron. 32, 1324 (1996), doi:10.1109/3.511545; E along Y, 1064 nm"
+      data_source: "refractiveindex.info main/KTiOPO4/n2/DeSalvo-beta.yml (CC0)"
     crystal_class: orthorhombic_mm2
     optical:
       type: biaxial
