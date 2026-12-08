@@ -1,0 +1,18 @@
+# Twisted step-index fibre: exact benchmark. With continuous rotational symmetry the twist only
+# shifts beta by j*alpha (j = total angular momentum: HE11 +-1, TE01/TM01 0, HE21 +-2), so
+# neff_lab_estimate reproduces the untwisted n_eff and the HE11 pair splits into circular states.
+name: twisted step-index fibre, V = 2.79, period 100 um
+materials:
+  library: []
+  define:
+    core: {optical: {type: isotropic, n: {model: constant, n: 2.0}}}
+    clad: {optical: {type: isotropic, n: {model: constant, n: 1.45}}}
+geometry:
+  domain: {shape: circle, radius: 2.5, material: clad}
+  regions:
+    - {name: core, shape: circle, radius: 0.5, material: core, mesh_size: 0.04}
+  mesh: {size: 0.2, order: 2}
+  twist: {period: 100}
+wavelength: 1.55
+solver: {num_modes: 6}
+output: {directory: out_twisted_fibre, group_index: false, fields: {grid: [121, 121]}}

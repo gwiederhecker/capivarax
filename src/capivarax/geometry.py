@@ -13,6 +13,15 @@ Shapes (all lengths in um)::
     {shape: ellipse,   center: [x, y], rx: a, ry: b}
     {shape: polygon,   points: [[x, y], ...]}
     {shape: trapezoid, center: [x, y], top_width: wt, bottom_width: wb, height: h}  # ridge with sloped walls
+    {shape: hole_lattice, center: [x, y], lattice: hexagonal, pitch: L, radius: r, rings: N,
+     missing: 1}   # many circles in one region, e.g. the air holes of a photonic crystal fibre
+
+``hole_lattice`` places circles of radius ``r`` on a hexagonal (default) or square lattice of
+pitch ``L`` around ``center``, in rings ``missing .. N`` (ring ``k`` has ``6k`` sites on a
+hexagonal and ``8k`` on a square lattice; ring 0 is the centre).  ``missing: 1`` (default)
+leaves out only the central hole, giving a solid-core PCF with ``N`` rings of holes;
+``missing: 2`` leaves out the first ring as well (a 7-cell core).  ``diameter`` may be given
+instead of ``radius``.
 """
 
 from __future__ import annotations
@@ -94,6 +103,53 @@ class Geometry:
         raise ValueError("domain must be a rectangle or a circle")
 
 
+def lattice_sites(s: dict[str, Any]) -> np.ndarray:
+    """Centres of the circles of a ``hole_lattice`` shape, shape ``(n, 2)``."""
+    c = np.asarray(s.get("center", [0.0, 0.0]), float)
+    L = float(s["pitch"])
+    rings = int(s["rings"])
+    first = int(s.get("missing", 1))
+    kind = s.get("lattice", "hexagonal")
+    pts: list[tuple[float, float]] = []
+    for k in range(first, rings + 1):
+        if k == 0:
+            pts.append((0.0, 0.0))
+            continue
+        if kind == "hexagonal":
+            u = [np.array([np.cos(np.pi / 3 * m), np.sin(np.pi / 3 * m)]) for m in range(6)]
+            for m in range(6):
+                for t in range(k):
+                    p = L * (k * u[m] + t * u[(m + 2) % 6])
+                    pts.append((p[0], p[1]))
+        elif kind == "square":
+            for i in range(-k, k + 1):
+                for j in range(-k, k + 1):
+                    if max(abs(i), abs(j)) == k:
+                        pts.append((L * i, L * j))
+        else:
+            raise ValueError(f"hole_lattice: unknown lattice {kind!r} (hexagonal, square)")
+    return np.asarray(pts, float).reshape(-1, 2) + c
+
+
+def _lattice_radius(s: dict[str, Any]) -> float:
+    if "radius" in s:
+        return float(s["radius"])
+    if "diameter" in s:
+        return 0.5 * float(s["diameter"])
+    raise ValueError("hole_lattice needs radius or diameter")
+
+
+def _add_shapes(occ, s: dict[str, Any]) -> list[int]:
+    """OCC surface tags of a region (several for ``hole_lattice``)."""
+    if s["shape"] == "hole_lattice":
+        r = _lattice_radius(s)
+        sites = lattice_sites(s)
+        if len(sites) == 0:
+            raise ValueError("hole_lattice has no holes (rings < missing)")
+        return [occ.addDisk(float(x), float(y), 0.0, r, r) for x, y in sites]
+    return [_add_shape(occ, s)]
+
+
 def _add_shape(occ, s: dict[str, Any]) -> int:
     kind = s["shape"]
     c = np.asarray(s.get("center", [0.0, 0.0]), float)
@@ -147,17 +203,23 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
     try:
         if comm.rank == 0:
             occ = gmsh.model.occ
-            tags = [_add_shape(occ, r.shape) for r in geom.all_regions]
+            if geom.domain.shape.get("shape") == "hole_lattice":
+                raise ValueError("the domain must be a rectangle or a circle")
+            tags, region_of = [], []
+            for idx, r in enumerate(geom.all_regions):
+                for t in _add_shapes(occ, r.shape):
+                    tags.append(t)
+                    region_of.append(idx)
             if len(tags) > 1:
                 _, out_map = occ.fragment([(2, tags[0])], [(2, t) for t in tags[1:]])
             else:
                 out_map = [[(2, tags[0])]]
             occ.synchronize()
             owner: dict[int, int] = {}
-            for idx, pieces in enumerate(out_map):  # later inputs override earlier
+            for k, pieces in enumerate(out_map):  # later inputs override earlier
                 for dim, t in pieces:
                     if dim == 2:
-                        owner[t] = idx
+                        owner[t] = region_of[k]
             # Pieces outside the domain are dropped.
             dom_pieces = {t for d, t in out_map[0] if d == 2}
             outside = [(2, t) for t in owner if t not in dom_pieces]

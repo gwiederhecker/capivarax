@@ -60,6 +60,11 @@ def apply_symmetry(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] 
         raise ValueError(f"geometry.symmetry: use {{x: pec|pmc, y: pec|pmc}}, got {sym}")
     if not planes:
         return cfg, None
+    from .transforms import twist_rate
+
+    if twist_rate((cfg.get("geometry") or {}).get("twist")) != 0.0:
+        raise ValueError("geometry.symmetry cannot be combined with geometry.twist: a twisted guide is "
+                         "chiral and has no mirror planes; solve the full cross-section")
     out = copy.deepcopy(cfg)
     g = out["geometry"]
     g.pop("symmetry", None)

@@ -15,6 +15,7 @@ Run everything: `pytest` (about 30 s on 4 cores). `pytest -m "not slow"` runs on
 | Si wire: Hellmann-Feynman `n_g` vs finite differences with dispersive Si/SiO2 | idem | 2e-4 |
 | material indices vs published values (SiO2, Si, Si3N4, LiNbO3, KTP) | `test_materials` | 1e-4 to 2e-3 |
 | end-to-end YAML -> results.json + fields, both drivers | `test_runner` | runs |
+| twisted step-index fibre: `beta = beta_0 + j alpha` (HE11, TE01, TM01; axis on and off the origin), tiny twist = straight guide, isotropy and symmetry guards | `test_twist` | 1e-3 alpha (coarse mesh); 1e-5 alpha in `validation/twisted_fibre.py` |
 | examples validate against `schema/input.schema.json` | `test_schema` | valid |
 
 ## Dispersion and nonlinearity
@@ -31,6 +32,10 @@ analytic Sellmeier-filled box, exact gamma for TE10, D_k/D_int closed forms.
   **it has not been compared with NumBAT or another code yet**.
 * **x-cut TFLN ridge** (600 nm film, 300 nm etch, 1.2 um top, 60-degree walls, SiO2/air), TE0:
   n_eff -> 1.90757, observed order 2.1 (k=2). Not yet compared with an external solver.
+
+## Twisted guides
+See `docs/twist.md` and `validation/twisted_fibre_results.md`: exact angular-momentum shift of a
+centred fibre, off-axis helical core vs the helix-path + Berry-phase asymptotics, twisted PCF showcase.
 
 ## Not validated yet
 * Against NumBAT mode solutions on the same geometry and materials (needs NumBAT's Fortran build;

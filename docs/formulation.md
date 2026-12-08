@@ -49,11 +49,9 @@ eigenvalue); for the fixed-beta EPS they carry `1e6 k0_t^2` and `1` (eigenvalue 
 ## Extension points (twist, PML)
 `OpticalModeSolver` takes a `CoordinateTransform` whose `jacobian(x)` returns the UFL 3x3 matrix
 `J = dx/dxi`; the solver uses `eps~ = det(J) J^-1 eps J^-T`, `mu~ = det(J) J^-1 mu J^-T` in the same
-blocks. A helicoidal map (constant `J` columns plus `(alpha xi2, -alpha xi1, 1)` in the third
-column) adds `xi`-dependent transverse-longitudinal coupling that the forms already handle; a PML is a
-complex diagonal stretch. Only `Identity` and `DiagonalStretch` exist now; the stretch is validated
-by solving a physical guide on a mesh compressed by `s` with `J = diag(s, 1, 1)` (agreement 1e-10).
-
-What changes for twist and is not done yet: the power-flux expression (use the transformed metric),
-mode normalisation for non-Hermitian (PML) problems (use the bilinear, unconjugated product), and the
-helical Bloch bookkeeping for phase matching.
+blocks. Implemented: `Identity`, `DiagonalStretch` (validated by solving a physical guide on a mesh
+compressed by `s` with `J = diag(s, 1, 1)`, agreement 1e-10), `Helicoidal` (twisted guides, see
+`docs/twist.md`) and `Composite` (chain rule, e.g. a PML defined in the twisted frame). The unknowns
+are covariant components; `solver.fields(..., physical=True)` maps them to lab-frame fields
+(`J^-T E~`). Still to do for PML: mode normalisation for non-Hermitian problems (bilinear,
+unconjugated product).
