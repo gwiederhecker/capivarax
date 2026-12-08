@@ -86,12 +86,16 @@ CONDA_BASE="$("$CONDA" info --base)"
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 say "conda: $CONDA_BASE"
 
+# Package specs from environment.yml, installed from conda-forge only (--override-channels), so a
+# Miniconda/Anaconda setup with the 'defaults' channel (and its Terms of Service prompt) is not involved.
+mapfile -t SPECS < <(awk '/^dependencies:/{f=1; next} f && /^[^ #-]/{f=0} f && /^ *- /{sub(/^ *- */, ""); sub(/ *#.*/, ""); if ($0 != "") print}' "$DIR/environment.yml")
+[[ ${#SPECS[@]} -gt 0 ]] || { echo "could not read dependencies from environment.yml" >&2; exit 1; }
 if conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
   say "Updating environment '$ENV_NAME' (a few minutes)"
-  conda env update -n "$ENV_NAME" -f "$DIR/environment.yml"
+  conda install -y -n "$ENV_NAME" --override-channels -c conda-forge "${SPECS[@]}"
 else
   say "Creating environment '$ENV_NAME' (FEniCSx, PETSc/SLEPc complex, gmsh, UI; several minutes)"
-  conda env create -n "$ENV_NAME" -f "$DIR/environment.yml"
+  conda create -y -n "$ENV_NAME" --override-channels -c conda-forge "${SPECS[@]}"
 fi
 conda activate "$ENV_NAME"
 ENV_PREFIX="$CONDA_PREFIX"
@@ -102,7 +106,7 @@ fi
 # Some conda configurations do not add pip to new environments; never fall back to a system pip.
 if ! "$PY" -m pip --version >/dev/null 2>&1; then
   say "Adding pip to the environment"
-  conda install -y -n "$ENV_NAME" -c conda-forge pip setuptools
+  conda install -y -n "$ENV_NAME" --override-channels -c conda-forge pip setuptools
 fi
 "$PY" -m pip install --no-deps --no-build-isolation -e "$DIR" -q
 
