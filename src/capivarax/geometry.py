@@ -13,6 +13,15 @@ Shapes (all lengths in um)::
     {shape: ellipse,   center: [x, y], rx: a, ry: b}
     {shape: polygon,   points: [[x, y], ...]}
     {shape: trapezoid, center: [x, y], top_width: wt, bottom_width: wb, height: h}  # ridge with sloped walls
+
+An optional ``pml`` block (rectangular domain only) turns the outer frame of the domain into a
+perfectly matched layer (see :class:`capivarax.transforms.CartesianPML`)::
+
+    pml: {thickness: 2.0, order: 2, reflection: 1e-8, sides: [left, right, bottom, top],
+          n_background: 1.0}
+
+The mesh is cut along the inner edges of the layer, so regions keep their materials inside the
+PML (a substrate reaching the domain edge continues into the layer, as it should).
 """
 
 from __future__ import annotations
@@ -47,6 +56,7 @@ class Geometry:
     mesh_size: float = 0.1
     mesh_order: int = 1
     algorithm: int = 6
+    pml: dict[str, Any] | None = None
 
     @property
     def all_regions(self) -> list[Region]:
@@ -81,7 +91,21 @@ class Geometry:
         if len(set(names)) != len(names):
             raise ValueError(f"region names must be unique: {names}")
         m = d.get("mesh", {}) or {}
-        return cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)))
+        pml = d.get("pml")
+        if pml:
+            pml = dict(pml)
+            if domain.shape.get("shape") != "rectangle":
+                raise ValueError("geometry.pml needs a rectangular domain")
+            if float(pml.get("thickness", 0)) <= 0:
+                raise ValueError("geometry.pml.thickness must be > 0")
+        return cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)),
+                   pml or None)
+
+    def pml_transform(self):
+        """The :class:`~capivarax.transforms.CartesianPML` of this geometry, or ``None``."""
+        from .transforms import make_pml
+
+        return make_pml(self.pml, self.bounding_box())
 
     def bounding_box(self) -> tuple[float, float, float, float]:
         s = self.domain.shape
@@ -148,13 +172,18 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
         if comm.rank == 0:
             occ = gmsh.model.occ
             tags = [_add_shape(occ, r.shape) for r in geom.all_regions]
+            nreg = len(tags)
+            pml = geom.pml_transform()
+            if pml is not None:  # cut the mesh along the PML's inner edges (owns no cells)
+                xi0, eta0, xi1, eta1 = pml.inner
+                tags.append(occ.addRectangle(xi0, eta0, 0.0, xi1 - xi0, eta1 - eta0))
             if len(tags) > 1:
                 _, out_map = occ.fragment([(2, tags[0])], [(2, t) for t in tags[1:]])
             else:
                 out_map = [[(2, tags[0])]]
             occ.synchronize()
             owner: dict[int, int] = {}
-            for idx, pieces in enumerate(out_map):  # later inputs override earlier
+            for idx, pieces in enumerate(out_map[:nreg]):  # later inputs override earlier
                 for dim, t in pieces:
                     if dim == 2:
                         owner[t] = idx

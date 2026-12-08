@@ -74,6 +74,12 @@ def apply_symmetry(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] 
     if "y" in planes:
         new_c[1], h = c[1] + h / 4, h / 2
     dom["center"], dom["width"], dom["height"] = new_c, w, h
+    if g.get("pml"):  # no absorbing layer on a symmetry plane
+        pml = dict(g["pml"])
+        sides = [sd for sd in pml.get("sides", ["left", "right", "bottom", "top"])
+                 if sd not in [_SIDE[a] for a in planes]]
+        pml["sides"] = sides
+        g["pml"] = pml
     s = out.setdefault("solver", {}) or {}
     out["solver"] = s
     b = s.get("boundary", "pec")

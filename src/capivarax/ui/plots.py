@@ -130,6 +130,25 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
             fig.add_shape(type="line", x0=x0, x1=x1, y0=cy, y1=cy, line=dict(color="#d62728", width=2, dash="dash"))
             fig.add_annotation(x=x1, y=cy, text=f"{str(sym['y']).upper()} wall", showarrow=False, xshift=-34, yshift=9,
                                font=dict(color="#d62728", size=11))
+    pml = (cfg.get("geometry") or {}).get("pml") or {}
+    if pml and dom.get("shape") == "rectangle" and pml.get("thickness"):
+        cx, cy = [float(v) for v in dom.get("center", [0.0, 0.0])]
+        w, h, d = float(dom["width"]), float(dom["height"]), float(pml["thickness"])
+        x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+        sides = pml.get("sides") or ["left", "right", "bottom", "top"]
+        if sym.get("x"):
+            sides = [sd for sd in sides if sd != "left"]
+        if sym.get("y"):
+            sides = [sd for sd in sides if sd != "bottom"]
+        frame = dict(fillcolor="rgba(120,120,120,0.28)", line=dict(width=0), layer="above")
+        boxes = {"left": (x0, x0 + d, y0, y1), "right": (x1 - d, x1, y0, y1),
+                 "bottom": (x0, x1, y0, y0 + d), "top": (x0, x1, y1 - d, y1)}
+        for sd in sides:
+            bx0, bx1, by0, by1 = boxes[sd]
+            fig.add_shape(type="rect", x0=bx0, x1=bx1, y0=by0, y1=by1, **frame)
+        if sides:
+            fig.add_annotation(x=x1 - d / 2 if "right" in sides else x0 + d / 2, y=cy + h / 4, text="PML", textangle=-90,
+                               showarrow=False, font=dict(color="#444", size=11))
     fig.update_xaxes(title="x (µm)")
     fig.update_yaxes(title="y (µm), wafer normal")
     return _layout(fig, cfg.get("name", ""), equal=True, height=height)

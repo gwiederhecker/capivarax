@@ -113,6 +113,7 @@ FIELD_PRESETS: dict[str, str | None] = {
 }
 PART_OPTIONS = {"real, phase-aligned": "aligned", "abs": "abs", "real": "real", "imag": "imag", "phase": "phase"}
 PART_FUN = {"abs": np.abs, "aligned": M.phase_aligned, "real": np.real, "imag": np.imag, "phase": np.angle}
+PML_REFLECTIONS = ["1e-4", "1e-6", "1e-8", "1e-10", "1e-12"]
 WALLS_X = {"none (full width)": "", "PEC wall: Ex even, Ey odd (quasi-TE0)": "pec",
            "PMC wall: Ey even, Ex odd (quasi-TM0)": "pmc"}
 WALLS_Y = {"none (full height)": "", "PEC wall: Ey even, Ex odd": "pec", "PMC wall: Ex even, Ey odd": "pmc"}
@@ -299,6 +300,10 @@ class App:
         self.sym_x = pn.widgets.Select(name="Mirror plane x = x_c (vertical)", options=WALLS_X, value="", width=330)
         self.sym_y = pn.widgets.Select(name="Mirror plane y = y_c (horizontal)", options=WALLS_Y, value="", width=330)
         self.sym_note = note("")
+        self.pml_on = pn.widgets.Checkbox(name="Perfectly matched layer (PML) inside the domain edges", value=False)
+        self.pml_d = pn.widgets.FloatInput(name="Thickness (µm)", value=1.0, start=1e-3, step=0.1, width=130)
+        self.pml_order = pn.widgets.IntInput(name="Profile order", value=2, start=0, end=6, width=110)
+        self.pml_R = pn.widgets.Select(name="Target reflection", options=PML_REFLECTIONS, value="1e-8", width=130)
         self.region_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, height=210, layout="fit_data_stretch",
                                                  selectable=1, theme="simple")
         self.region_table.on_edit(self._on_region_edit)
@@ -311,6 +316,11 @@ class App:
                 self.messages,
                 card("Cross-section", self.geom_pane),
                 card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note),
+                card("Absorbing boundary", self.pml_on, pn.Row(self.pml_d, self.pml_order, self.pml_R),
+                     note("Rectangular PML (complex coordinate stretch) in the outer frame of a rectangular domain, "
+                          "so leaky modes get a complex n<sub>eff</sub> and a loss. For leaky modes set "
+                          "<b>n target</b> (Solver tab) just below the cladding index: the PML strength is tuned to the "
+                          "grazing radiation of such modes. Not applied on symmetry planes.")),
                 card("Regions", self.region_table,
                      note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
                           "orientation</b>. Later regions override earlier ones where they overlap."))),
@@ -766,7 +776,8 @@ class App:
         self._form_widgets = [self.sw_mode, self.sw_wl, self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing, self.sw_disp,
                               self.sw_track, self.sw_cand, self.sw_ring, self.sw_pump, self.sw_mumax, self.so_modes,
                               self.so_family, self.so_degree, self.so_target, self.so_bc, self.so_ng, self.so_fields,
-                              self.so_nx, self.so_ny, self.sym_x, self.sym_y]
+                              self.so_nx, self.so_ny, self.sym_x, self.sym_y,
+                              self.pml_on, self.pml_d, self.pml_order, self.pml_R]
         for w in self._form_widgets:
             w.param.watch(self._on_forms, "value")
         self.sweep_preview = pn.pane.HTML("")
@@ -872,6 +883,15 @@ class App:
         sx, sy = str(sym.get("x") or "").lower(), str(sym.get("y") or "").lower()
         self.sym_x.value = sx if sx in ("pec", "pmc") else ""
         self.sym_y.value = sy if sy in ("pec", "pmc") else ""
+        pml = (cfg.get("geometry", {}) or {}).get("pml") or {}
+        self.pml_on.value = bool(pml)
+        if pml:
+            self.pml_d.value = float(pml.get("thickness", 1.0))
+            self.pml_order.value = int(pml.get("order", 2))
+            r = f"{float(pml.get('reflection', 1e-8)):.0e}".replace("e-0", "e-")
+            if r not in self.pml_R.options:
+                self.pml_R.options = [*PML_REFLECTIONS, r]
+            self.pml_R.value = r
         self._update_form_visibility()
 
     def _update_form_visibility(self) -> None:
@@ -886,6 +906,7 @@ class App:
             self.sw_spacing.value = "uniform in wavelength"
         self.sw_spacing.disabled = disp
         self.so_nx.disabled = self.so_ny.disabled = not self.so_fields.value
+        self.pml_d.disabled = self.pml_order.disabled = self.pml_R.disabled = not self.pml_on.value
 
     def _on_forms(self, event) -> None:
         if self._syncing:
@@ -942,6 +963,13 @@ class App:
             g["symmetry"] = sym
         else:
             g.pop("symmetry", None)
+        if self.pml_on.value:
+            pml = dict(g.get("pml") or {})  # keeps sides / n_transverse / n_background set in the YAML
+            pml.update(thickness=float(self.pml_d.value or 1.0), order=int(self.pml_order.value),
+                       reflection=float(self.pml_R.value))
+            g["pml"] = pml
+        else:
+            g.pop("pml", None)
         self._set_cfg(cfg, source="forms")
 
     # ---- cascaded sweeps

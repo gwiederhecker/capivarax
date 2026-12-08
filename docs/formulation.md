@@ -46,6 +46,44 @@ eigenvalue); for the fixed-beta EPS they carry `1e6 k0_t^2` and `1` (eigenvalue 
 * TE fraction, longitudinal fraction, per-region power fraction, effective area
   `(int |E|^2)^2 / int |E|^4`, loss in dB/cm from `Im beta`.
 
+## Rectangular PML (`geometry.pml`)
+A Cartesian perfectly matched layer occupies the outer frame (thickness `d`) of a rectangular
+domain, and the mesh is cut along its inner edges. It is the transform `CartesianPML`:
+`J = diag(s_x, s_y, 1)`, `s_x = 1 + i sigma0 ((xi - x_1)/d)^m` beyond the inner edge `x_1`
+(likewise on the other sides; corners stretch both ways). With fields `~ exp(i(beta z - omega t))`
+this damps outgoing waves. The strength follows from the target round-trip reflection `R`
+(PEC wall behind the layer): `sigma0 = (m + 1) ln(1/R) / (2 k0 n_t d)`, recomputed at every
+wavelength.
+
+`n_t` is the transverse index of the wave the layer must absorb. Leaky modes radiate at grazing
+incidence, with `k_t = k0 sqrt(n_b^2 - n_eff^2)`; for an anti-resonant fibre `k_t / k0 ~ 0.06`, so
+the usual choice `n_t = n_b` makes the layer ~17 times too weak and the leakage loss came out 60 %
+too high. Default `n_transverse: auto` uses `sqrt(n_b^2 - n_target^2)` (floor `0.05 n_b`) when the
+shift `n_target` is below the domain index `n_b`, and `n_b` otherwise (guided modes, evanescent in
+the layer). So for leaky modes set `solver.n_target` just below the cladding index.
+
+```yaml
+geometry:
+  pml: {thickness: 3.0, order: 2, reflection: 1.0e-8}   # optional: sides, n_transverse, n_background,
+                                                        #           strength (fixes sigma0), quadrature_degree
+```
+
+* The eigenproblem is complex symmetric, not Hermitian; PEP returns complex `beta`, and
+  `Im n_eff`, `loss_dB_per_cm` include leakage.
+* Forms with a PML use a fixed quadrature degree (`2k + 2`, +2 on curved meshes): UFL's estimate for
+  the rational `J^-1` coefficients is otherwise huge (173 s instead of 0.5 s to assemble 40k dofs).
+* Post-processing integrals (power normalisation, power fractions, `A_eff`, `gamma`, TE fraction)
+  run over the physical (inner) box only. `pml_energy_fraction` (share of `int |E|^2` inside the layer)
+  flags layer modes: physical modes have a small value.
+* Group index with a PML uses the left eigenvector `conj(S u)` (`S` flips `e_z`), valid because
+  `T(beta)^T = T(-beta) = S T(beta) S` without transverse-longitudinal tensor coupling; with such
+  coupling it falls back to `u` (approximate for leaky modes).
+* Modes are chosen as the `num_modes` nearest the shift, then ordered by `Re n_eff` (SLEPc can
+  converge more than requested, and with a PML the extra ones are layer modes).
+* Symmetry planes never carry a PML; `geometry.symmetry` drops those sides.
+* Rectangular PML around circular structures is fine: see `validation/capillary_pml.py`.
+* Not done: cylindrical PML, combination with a twist, PML under `solver.transform`.
+
 ## Extension points (twist, PML)
 `OpticalModeSolver` takes a `CoordinateTransform` whose `jacobian(x)` returns the UFL 3x3 matrix
 `J = dx/dxi`; the solver uses `eps~ = det(J) J^-1 eps J^-T`, `mu~ = det(J) J^-1 mu J^-T` in the same

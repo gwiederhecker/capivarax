@@ -96,6 +96,74 @@
               ]
             }
           }
+        },
+        "pml": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thickness"
+          ],
+          "description": "Rectangular perfectly matched layer in the outer frame of a rectangular domain (complex stretch; leaky modes get complex n_eff)",
+          "properties": {
+            "thickness": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "Layer thickness (um), inside the domain"
+            },
+            "order": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Polynomial profile order m of Im(s) (default 2)"
+            },
+            "reflection": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 1,
+              "description": "Target normal-incidence round-trip reflection (default 1e-8); sets sigma0 at each wavelength"
+            },
+            "strength": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Fix sigma0 = max Im(s) directly (overrides reflection)"
+            },
+            "n_background": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Index of the medium in the layer (default: real index of the domain material)"
+            },
+            "sides": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "left",
+                  "right",
+                  "bottom",
+                  "top"
+                ]
+              },
+              "uniqueItems": true
+            },
+            "quadrature_degree": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "Quadrature degree of all forms when a PML is present (default 2 x element degree + 2, +2 for curved meshes)"
+            },
+            "n_transverse": {
+              "type": [
+                "number",
+                "string",
+                "null"
+              ],
+              "description": "'auto' (default): sigma0 uses k0 sqrt(n_background^2 - n_target^2) for leaky modes (n_target < n_background), else k0 n_background; or a number"
+            }
+          }
         }
       }
     },
@@ -251,7 +319,7 @@
         },
         "transform": {
           "type": "object",
-          "description": "Coordinate transformation (identity | stretch); helicoidal and PML planned"
+          "description": "Coordinate transformation (identity | stretch); for a PML use geometry.pml"
         }
       }
     },
