@@ -121,3 +121,40 @@ def test_untwisted_jz_and_twist_metadata():
     assert math.isclose(res["transform"]["rate_rad_per_um"], 0.05)
     s = build_problem(_fibre(0.05))
     assert s.transform.twist_rate == 0.05
+
+
+def _leaky_fibre(alpha=0.0):
+    """Core n=2 (r=0.5) in a 0.9 um gap of n=1.45, then n=1.9 out to a circular PML: HE11 leaks."""
+    cfg = {"materials": {"library": [], "define": {
+               "core": {"optical": {"type": "isotropic", "n": 2.0}},
+               "gap": {"optical": {"type": "isotropic", "n": 1.45}},
+               "out": {"optical": {"type": "isotropic", "n": 1.9}}}},
+           "geometry": {"domain": {"shape": "circle", "radius": 3.2, "material": "out"},
+                        "regions": [{"name": "gap", "shape": "circle", "radius": 1.4, "material": "gap"},
+                                    {"name": "core", "shape": "circle", "radius": 0.5, "material": "core",
+                                     "mesh_size": 0.07}],
+                        "pml": {"shape": "circular", "thickness": 1.0}, "mesh": {"size": 0.2, "order": 2}},
+           "wavelength": 1.55, "solver": {"num_modes": 2, "n_target": 1.78}, "output": {"group_index": False}}
+    if alpha:
+        cfg["geometry"]["twist"] = {"rate": alpha}
+    return cfg
+
+
+@pytest.mark.slow
+def test_twist_with_circular_pml_leaky_mode():
+    """Twist composed with a circular PML (PML = inner map): the complex beta of a leaky HE11 shifts by
+    exactly j alpha and its leakage Im(beta) is unchanged, since the guide and the PML are rotationally
+    symmetric."""
+    alpha = 0.05
+    ref = run(_leaky_fibre(), write=False)
+    b0 = np.mean([complex(*m["beta_per_um"]) for m in ref["solves"][0]["modes"]])
+    assert b0.imag > 1e-5  # leaky
+    res = run(_leaky_fibre(alpha), write=False)
+    assert [p["type"] for p in res["transform"]["parts"]] == ["helicoidal", "cylindrical_pml"]
+    assert "pml" in res["solver"]
+    for m in res["solves"][0]["modes"]:
+        j = round(m["angular_momentum_jz"])
+        assert abs(j) == 1
+        b = complex(*m["beta_per_um"])
+        assert abs(b.real - (b0.real + j * alpha)) < 1e-3 * alpha
+        assert abs(b.imag - b0.imag) < 1e-3 * b0.imag

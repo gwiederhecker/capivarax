@@ -75,9 +75,13 @@ def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> Optica
     bundle = build_mesh(geom, comm=comm)
     scfg = cfg.get("solver", {}) or {}
     settings = SolverSettings.from_dict(scfg)
-    transform = make_transform(scfg.get("transform"))
+    transform = geom.pml_transform()
+    if transform is not None and scfg.get("transform"):
+        raise ValueError("geometry.pml and solver.transform cannot be combined yet")
+    transform = transform or make_transform(scfg.get("transform"))
     twist = make_twist((cfg.get("geometry") or {}).get("twist"))
     if not twist.is_identity():
+        # PML (or solver.transform) is the inner map: the absorber is defined in the twisted frame
         transform = twist if transform.is_identity() else Composite(twist, transform)
     return OpticalModeSolver(bundle, lib, settings, transform)
 
@@ -189,6 +193,16 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         "transform": solver.transform.describe(),
         "solves": [],
     }
+    pml = solver.transform.pml_part()
+    if pml is not None:
+        wl_ref = _wavelengths(cfg)[0] if cfg.get("wavelength", cfg.get("wavelengths")) is not None else None
+        if wl_ref is not None:
+            pml.set_wavelength(wl_ref)
+        results["solver"]["pml"] = pml.describe()
+        results["solver"]["pml"]["note"] = (
+            "Complex eigenvalues: Im(n_eff) and loss_dB_per_cm include leakage. Power, effective area, "
+            "fractions and gamma are integrated over the physical region (inner box) only; sigma0 is "
+            "recomputed at each wavelength from the target reflection.")
 
     def region_table(wl: float) -> list[dict[str, Any]]:
         tab = []

@@ -49,6 +49,14 @@ alpha (y E_x - x E_y)`).
 region; useful for PCFs, whose cladding and jacket modes crowd the spectrum (and, with twist, are
 shifted by `j alpha` across the core modes).
 
+## With a PML
+`geometry.twist` and `geometry.pml` (rectangular or circular) combine as
+`Composite(Helicoidal, PML)`: the stretch is the inner map, i.e. the absorber is defined in the
+twisted frame (Fujisawa et al., JLT 35, 2894 (2017)), and the twist Jacobian is evaluated at the
+complex-stretched coordinates (`PML.map`). Check (`test_twist_with_circular_pml_leaky_mode`): a
+leaky fibre (core in a low-index gap inside a higher-index jacket, circular PML) keeps its exact
+`Re beta = beta_0 + j alpha` shift under twist, and `Im beta` changes by < 1e-5 relative.
+
 ## Validation (`validation/twisted_fibre.py`, results in `validation/twisted_fibre_results.md`)
 1. **Centred step-index fibre, exact**: `beta(alpha) = beta_0 + j alpha` for HE11, TE01, TM01, HE21
    (also with the axis off the origin) to 4e-5 alpha for HE11 and 1e-4 alpha for HE21, the floor set by
@@ -67,6 +75,8 @@ shifted by `j alpha` across the core modes).
 * Anisotropic media. A crystal whose axes co-rotate with the twist is also helically invariant
   (the rotation still cancels), so it would need only a frame option; a crystal fixed in the lab is
   not, and needs a different (Floquet) treatment.
-* Leakage and OAM-resonance loss: needs the PML, which composes as `Composite(Helicoidal, PML)`
-  (stretch defined in the twisted frame, Fujisawa et al. JLT 2017).
+* OAM-resonance loss of the twisted PCF with a PML (now possible, see below; not yet run).
+* Group index of lossy twisted modes uses the right eigenvector only (the left-eigenvector shortcut of
+  the PML solver assumes no transverse-longitudinal coupling, which the twist metric introduces), so
+  `n_g` of strongly leaky twisted modes is approximate.
 * Lab-frame Bloch harmonic decomposition of a helical mode beyond its dominant `j`.

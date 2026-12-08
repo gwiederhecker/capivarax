@@ -1,0 +1,26 @@
+name: anti-resonant capillary (single thin silica ring), rectangular PML
+# Air core radius 10 um, wall 0.5 um, n = 1.45 (non-dispersive so the exact multilayer
+# solution in capivarax.analytic applies). lambda = 1.55 um lies in the first anti-resonance
+# window (resonances at 2 t sqrt(n^2 - 1) / m = 1.05, 0.52 um), so the core modes are leaky
+# with ~0.5 dB/cm loss. Exact HE11: n_eff = 0.99831542 + 1.5563e-5 i.
+materials:
+  define:
+    glass: {optical: {type: isotropic, n: 1.45}}
+    air: {optical: {type: isotropic, n: 1.0}}
+geometry:
+  domain: {shape: rectangle, center: [0, 0], width: 32, height: 32, material: air}
+  regions:
+    - {name: ring, shape: circle, center: [0, 0], radius: 10.5, material: glass,
+       mesh_size: 0.12, edge_mesh_size: 0.12, edge_distance: 1.0}
+    - {name: core, shape: circle, center: [0, 0], radius: 10.0, material: air}
+  pml: {thickness: 3.0, order: 2, reflection: 1.0e-8}   # n_transverse: auto (grazing radiation)
+  symmetry: {x: pec, y: pmc}   # quarter domain: x-polarised HE11 family
+  mesh: {size: 0.45, order: 2}
+wavelength: 1.55
+solver:
+  num_modes: 4
+  n_target: 0.999          # core modes sit just below n = 1
+  element: {family: N1curl, degree: 2}
+output:
+  directory: out_capillary
+  group_index: true

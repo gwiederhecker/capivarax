@@ -28,7 +28,9 @@ GPL-3.0-or-later.
 * Helically twisted guides in helicoidal coordinates (isotropic media): twisted-frame beta, total
   angular momentum, circular polarisation, lab-frame n_eff; hole-lattice geometry for PCFs (`docs/twist.md`).
 * PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
-* Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric and PML will enter.
+* Rectangular or circular PML (`geometry.pml`) for leaky modes: complex `n_eff` and leakage loss, validated against the exact
+  anti-resonant capillary (`validation/capillary_pml.py`).
+* Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
 ## Install
 Linux or macOS. On Windows, use Docker Desktop or WSL (see `docs/windows.md`); conda-forge has no Windows
@@ -117,7 +119,8 @@ src/capivarax/
   materials/          dispersion models, Material, library loader, importers, data/builtin.yaml
   geometry.py         declarative shapes -> gmsh -> DOLFINx mesh with region tags
   forms.py            UFL blocks K0, K1, K2, M
-  transforms.py       coordinate-transformation hook (identity, stretch; helicoidal/PML next)
+  analytic.py         exact multilayer cylinder modes (capillary / fibre benchmarks)
+  transforms.py       coordinate transforms (identity, stretch, Cartesian and cylindrical PML; helicoidal next)
   solver.py           OpticalModeSolver: PEP and EPS drivers, normalisation, mode properties
   runner.py, cli.py   YAML/JSON driver, results.json, field sampling
   ui/                 browser UI (Panel + Plotly): model.py and plots.py have no GUI dependency

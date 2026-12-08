@@ -127,9 +127,12 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
         shown.add(mat)
     sym = (cfg.get("geometry") or {}).get("symmetry") or {}
     dom = (cfg.get("geometry") or {}).get("domain") or {}
-    if sym and dom.get("shape") == "rectangle":
+    if sym and dom.get("shape") in ("rectangle", "circle"):
         cx, cy = [float(v) for v in dom.get("center", [0.0, 0.0])]
-        w, h = float(dom["width"]), float(dom["height"])
+        if dom["shape"] == "circle":
+            w = h = 2 * float(dom["radius"])
+        else:
+            w, h = float(dom["width"]), float(dom["height"])
         x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
         veil = dict(fillcolor="rgba(255,255,255,0.72)", line=dict(width=0), layer="above")
         if sym.get("x"):
@@ -159,6 +162,50 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
                                text=f"{'↺ right' if a > 0 else '↻ left'}-handed twist, period {abs(2 * np.pi / a) / 1e3:.3g} mm"
                                     " (● axis)", showarrow=False, bgcolor="rgba(255,255,255,0.8)",
                                font=dict(color="#d62728", size=12))
+    pml = (cfg.get("geometry") or {}).get("pml") or {}
+    circ = str(pml.get("shape", "rectangular")).lower() == "circular" if pml else False
+    if pml and circ and pml.get("thickness") and dom.get("shape") in ("rectangle", "circle"):
+        cx, cy = [float(v) for v in (pml.get("center") or dom.get("center", [0.0, 0.0]))]
+        d = float(pml["thickness"])
+        if dom["shape"] == "circle":
+            r_out = float(dom["radius"])
+        else:
+            r_out = min(float(dom["width"]), float(dom["height"])) / 2
+        r0 = float(pml.get("inner_radius") or (r_out - d))
+        r1 = r0 + d if dom["shape"] == "rectangle" else r_out
+        if dom["shape"] == "rectangle":  # layer = everything beyond r0: shade the frame up to the edges
+            w, h = float(dom["width"]), float(dom["height"])
+            dcx, dcy = [float(v) for v in dom.get("center", [0.0, 0.0])]
+            r1 = float(np.hypot(w, h))
+            outer_x = [dcx - w / 2, dcx + w / 2, dcx + w / 2, dcx - w / 2, dcx - w / 2]
+            outer_y = [dcy - h / 2, dcy - h / 2, dcy + h / 2, dcy + h / 2, dcy - h / 2]
+        else:
+            t = np.linspace(0, 2 * np.pi, 181)
+            outer_x, outer_y = list(cx + r1 * np.cos(t)), list(cy + r1 * np.sin(t))
+        t = np.linspace(2 * np.pi, 0, 181)
+        xs = list(outer_x) + [None] + list(cx + r0 * np.cos(t))
+        ys = list(outer_y) + [None] + list(cy + r0 * np.sin(t))
+        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="lines", fillcolor="rgba(120,120,120,0.28)",
+                                 line=dict(width=1, color="rgba(90,90,90,0.6)", dash="dot"), name="PML",
+                                 hovertemplate=f"circular PML r > {r0:g} µm<extra></extra>"))
+    elif pml and dom.get("shape") == "rectangle" and pml.get("thickness"):
+        cx, cy = [float(v) for v in dom.get("center", [0.0, 0.0])]
+        w, h, d = float(dom["width"]), float(dom["height"]), float(pml["thickness"])
+        x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+        sides = pml.get("sides") or ["left", "right", "bottom", "top"]
+        if sym.get("x"):
+            sides = [sd for sd in sides if sd != "left"]
+        if sym.get("y"):
+            sides = [sd for sd in sides if sd != "bottom"]
+        frame = dict(fillcolor="rgba(120,120,120,0.28)", line=dict(width=0), layer="above")
+        boxes = {"left": (x0, x0 + d, y0, y1), "right": (x1 - d, x1, y0, y1),
+                 "bottom": (x0, x1, y0, y0 + d), "top": (x0, x1, y1 - d, y1)}
+        for sd in sides:
+            bx0, bx1, by0, by1 = boxes[sd]
+            fig.add_shape(type="rect", x0=bx0, x1=bx1, y0=by0, y1=by1, **frame)
+        if sides:
+            fig.add_annotation(x=x1 - d / 2 if "right" in sides else x0 + d / 2, y=cy + h / 4, text="PML", textangle=-90,
+                               showarrow=False, font=dict(color="#444", size=11))
     fig.update_xaxes(title="x (µm)")
     fig.update_yaxes(title="y (µm), wafer normal")
     return _layout(fig, cfg.get("name", ""), equal=True, height=height)

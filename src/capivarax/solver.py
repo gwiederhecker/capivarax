@@ -117,9 +117,16 @@ class OpticalModeSolver:
         self.T = fem.functionspace(msh, ("DG", 0, (3, 3)))
         self.eps_fn = fem.Function(self.T, name="eps")
         self.mu_fn = fem.Function(self.T, name="mu")
-        self.dx = ufl.Measure("dx", domain=msh, subdomain_data=bundle.cell_tags)
+        md = {}
+        qd = getattr(self.transform, "quadrature_degree", None)
+        if not self.transform.is_identity():
+            # Rational (inverse-Jacobian) coefficients would make UFL's degree estimate explode.
+            md = {"quadrature_degree": int(qd or 2 * s.degree + 2 * (msh.geometry.cmap.degree - 1) + 2)}
+        self.dx = ufl.Measure("dx", domain=msh, subdomain_data=bundle.cell_tags, metadata=md)
         x = ufl.SpatialCoordinate(msh)
         self._x = x
+        self.transform.setup(msh)
+        self.w_phys = self.transform.physical_weight(x)  # 0 inside a PML: power integrals skip it
         eps_t, mu_t = self.transform.apply(self.eps_fn, self.mu_fn, x)
         self.eps_expr, self.nu_expr = eps_t, ufl.inv(mu_t)
         f = build_forms(self.V, self.eps_expr, self.nu_expr, self.dx)
@@ -145,6 +152,9 @@ class OpticalModeSolver:
 
     def set_wavelength(self, wl: float) -> None:
         """Fill the per-cell tensors for vacuum wavelength ``wl`` (um)."""
+        dom = self.bundle.geometry.domain
+        n_dom = float(np.sqrt(self.region_eps(dom, wl)[0, 0].real)) if dom.material in self.lib else None
+        self.transform.set_wavelength(wl, n_domain=n_dom, n_target=getattr(self, "_n_target_hint", None))
         ct = self.bundle.cell_tags
         dm = self.T.dofmap
         e_arr = self.eps_fn.x.array.reshape(-1, 9)
@@ -264,6 +274,7 @@ class OpticalModeSolver:
         # Default shift just above the largest material index: never exactly on a
         # (TEM-like) eigenvalue, and nearest to the most confined modes.
         n_target = n_target if n_target is not None else self.max_index(wl) * (1 + 1e-3)
+        self._n_target_hint = float(np.real(n_target))
         m = self.assemble(wl)
         A0 = m["K0"].copy()
         A0.axpy(-(k0**2), m["M"])  # M has 0 on constrained rows, K0 has 1
@@ -274,6 +285,7 @@ class OpticalModeSolver:
         pep.setDimensions(nev=nev, ncv=self.settings.ncv or max(2 * nev + 10, 24))
         pep.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
         pep.setTarget(k0 * n_target)
+        self._last_target = k0 * n_target
         pep.setWhichEigenpairs(SLEPc.PEP.Which.TARGET_MAGNITUDE)
         pep.setScale(SLEPc.PEP.Scale.SCALAR)
         self._linear_solver_setup(pep.getST())
@@ -295,6 +307,7 @@ class OpticalModeSolver:
         n_target = n_target if n_target is not None else self.max_index(material_wavelength) * (1 + 1e-3)
         k0_t = beta / n_target
         nev = self._nev(num_modes)
+        self._n_target_hint = float(np.real(n_target))
         big = 1e6 * k0_t**2  # constrained rows -> eigenvalue far from the target
         m = self.assemble(material_wavelength, diag={"K0": big, "K1": 0.0, "K2": 0.0, "M": 1.0})
         A = m["K0"].copy()
@@ -349,6 +362,12 @@ class OpticalModeSolver:
         nmax = self.max_index(wl)
         k0 = 2 * np.pi / wl
         keep = [md for md in modes if md.beta.real > 0 and md.beta.real / k0 <= nmax * (1 + 1e-6)]
+        # Keep the modes nearest the shift (SLEPc may converge more than requested; with a PML
+        # these extra ones are often layer modes of higher Re(n_eff)), then order by Re(n_eff).
+        tgt = getattr(self, "_last_target", None)
+        if tgt is not None:
+            keep.sort(key=lambda md: abs(md.beta - tgt))
+            keep = keep[:num_modes]
         keep.sort(key=lambda md: -md.beta.real)
         if self.settings.select_region is None:
             keep = keep[:num_modes]
@@ -371,7 +390,7 @@ class OpticalModeSolver:
         out = []
         for md in modes:
             E, H = self.fields(md.u, md.beta, md.k0)
-            Sz = 0.5 * ufl.real(E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
+            Sz = 0.5 * self.w_phys * ufl.real(E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
             tot = self._scalar(Sz * self.dx).real
             frac = self._scalar(Sz * self.dx(tag)).real / tot if tot else 0.0
             md.data["selected_power_fraction"] = frac
@@ -451,7 +470,7 @@ class OpticalModeSolver:
         """Scale to unit power flux 0.5 Re int (E x Z0 H*)_z dA = 1 and fix the phase."""
         E, H = self.fields(md.u, md.beta, md.k0)
         Sz = 0.5 * (E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
-        p = self._scalar(Sz * self.dx)
+        p = self._scalar(self.w_phys * Sz * self.dx)
         if abs(p) > 0:
             md.u.x.array[:] /= np.sqrt(abs(p.real)) if p.real != 0 else np.sqrt(abs(p))
         # Phase: make the largest-magnitude dof real positive.
@@ -468,13 +487,14 @@ class OpticalModeSolver:
         """Scalar mode data for structured output."""
         Ec, Hc = self.fields(md.u, md.beta, md.k0)
         dx = self.dx
-        Sz = 0.5 * ufl.real(Ec[0] * ufl.conj(Hc[1]) - Ec[1] * ufl.conj(Hc[0]))
+        w = self.w_phys  # integrals over the physical region only (PML excluded)
+        Sz = 0.5 * w * ufl.real(Ec[0] * ufl.conj(Hc[1]) - Ec[1] * ufl.conj(Hc[0]))
         P_tot = self._scalar(Sz * dx).real
         E, _ = self.fields(md.u, md.beta, md.k0, physical=True)
-        Ex2 = self._scalar(ufl.real(E[0] * ufl.conj(E[0])) * dx).real
-        Ey2 = self._scalar(ufl.real(E[1] * ufl.conj(E[1])) * dx).real
-        Ez2 = self._scalar(ufl.real(E[2] * ufl.conj(E[2])) * dx).real
-        E2 = ufl.real(ufl.inner(E, E))
+        Ex2 = self._scalar(w * ufl.real(E[0] * ufl.conj(E[0])) * dx).real
+        Ey2 = self._scalar(w * ufl.real(E[1] * ufl.conj(E[1])) * dx).real
+        Ez2 = self._scalar(w * ufl.real(E[2] * ufl.conj(E[2])) * dx).real
+        E2 = w * ufl.real(ufl.inner(E, E))
         aeff = (self._scalar(E2 * dx).real ** 2) / self._scalar(E2 * E2 * dx).real
         frac = {}
         for r in self.regions:
@@ -493,6 +513,10 @@ class OpticalModeSolver:
             "effective_area_um2": float(aeff),
             "residual": md.residual,
         }
+        if self.transform.pml_part() is not None:
+            E2all = ufl.real(ufl.inner(E, E))
+            tot = self._scalar(E2all * dx).real
+            out["pml_energy_fraction"] = 1 - self._scalar(w * E2all * dx).real / tot if tot else float("nan")
         out.update(self.polarisation_data(md, E))
         if group_index:
             out["group_index"] = self.group_index(md)
@@ -517,21 +541,22 @@ class OpticalModeSolver:
         """
         if E is None:
             E, _ = self.fields(md.u, md.beta, md.k0, physical=True)
-        xc, yc = getattr(self.transform, "center", (0.0, 0.0))
+        xc, yc = self.transform.center if isinstance(self.transform, Helicoidal) else (0.0, 0.0)
         if isinstance(self.transform, Composite):
             for p in self.transform.parts:
                 if isinstance(p, Helicoidal):
                     xc, yc = p.center
         X, Y = self._x[0] - xc, self._x[1] - yc
         dx = self.dx
-        Et2 = self._scalar(ufl.real(E[0] * ufl.conj(E[0]) + E[1] * ufl.conj(E[1])) * dx).real
-        E2 = self._scalar(ufl.real(ufl.inner(E, E)) * dx).real
-        spin = self._scalar(2 * ufl.imag(ufl.conj(E[0]) * E[1]) * dx).real
+        w = self.w_phys  # physical region only (PML excluded)
+        Et2 = self._scalar(w * ufl.real(E[0] * ufl.conj(E[0]) + E[1] * ufl.conj(E[1])) * dx).real
+        E2 = self._scalar(w * ufl.real(ufl.inner(E, E)) * dx).real
+        spin = self._scalar(w * 2 * ufl.imag(ufl.conj(E[0]) * E[1]) * dx).real
         # orbital: sum_c conj(E_c) (-i)(x d_y - y d_x) E_c
         orb = 0
         for c in range(3):
             orb += ufl.conj(E[c]) * (-1j) * (X * E[c].dx(1) - Y * E[c].dx(0))
-        Lz = self._scalar(orb * dx).real
+        Lz = self._scalar(w * orb * dx).real
         out: dict[str, Any] = {
             "circular_polarisation": spin / Et2 if Et2 > 0 else float("nan"),
             "angular_momentum_jz": (Lz + spin) / E2 if E2 > 0 else float("nan"),
@@ -579,9 +604,34 @@ class OpticalModeSolver:
         Ed = E[0] * E[0] + E[1] * E[1] + E[2] * E[2]  # E.E (complex, no conjugate)
         integrand = (2 * EE * EE + Ed * ufl.conj(Ed)) / 3
         w = self._kerr_weight(md.wavelength)
-        I = self._scalar(w * ufl.real(integrand) * self.dx).real  # (m^2/W) / um^2
+        I = self._scalar(self.w_phys * w * ufl.real(integrand) * self.dx).real  # (m^2/W) / um^2
         gamma = md.k0 * 1e6 * I * 1e12 / 4.0
         return {"gamma_per_W_per_m": gamma}
+
+    def _left_vector(self, u: PETSc.Vec) -> PETSc.Vec:
+        """Vector ``y`` such that ``y^H T(beta) = 0`` (as used by PETSc ``dot``).
+
+        Lossless media: ``y = u`` (T Hermitian).  With a PML (complex symmetric tensors, no
+        transverse-longitudinal coupling) ``T(beta)^T = T(-beta)`` and ``S T(beta) S = T(-beta)``
+        with ``S`` flipping the sign of ``e_z``, so the left eigenvector is ``conj(S u)``.
+        """
+        if self.transform.name != "pml" or self._has_tz_coupling():
+            return u
+        if not hasattr(self, "_ez_dofs"):
+            _, self._ez_dofs = self.V.sub(1).collapse()
+        y = u.copy()
+        arr = y.getArray()
+        arr[np.asarray(self._ez_dofs)[np.asarray(self._ez_dofs) < arr.size]] *= -1
+        y.setArray(np.conj(arr))
+        return y
+
+    def _has_tz_coupling(self) -> bool:
+        wl = self._wl_assembled or 1.55
+        for r in self.regions:
+            for T in (self.region_eps(r, wl), self.region_mu(r)):
+                if np.abs(T[:2, 2]).max() > 1e-12 * np.abs(T).max() or np.abs(T[2, :2]).max() > 1e-12 * np.abs(T).max():
+                    return True
+        return False
 
     def group_index(self, md: Mode, rel_step: float = 1e-4) -> float:
         """n_g = 1 / (dk0/dbeta) from the Hellmann-Feynman relation, including material dispersion.
@@ -594,9 +644,11 @@ class OpticalModeSolver:
         u = md.u.x.petsc_vec
         tmp = u.duplicate()
 
+        left = self._left_vector(u)
+
         def quad(A):
             A.mult(u, tmp)
-            return tmp.dot(u)  # u^H A u  (PETSc dot conjugates the 2nd arg: y^H x)
+            return tmp.dot(left)  # left^H A u  (PETSc dot conjugates the 2nd arg: y^H x)
 
         num_b = quad(m["K1"]) + 2 * md.beta * quad(m["K2"])
         M0 = quad(m["M"])

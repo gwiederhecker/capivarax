@@ -1,0 +1,25 @@
+name: anti-resonant capillary (single thin silica ring), circular PML
+# Same capillary as capillary_arf.yaml (exact HE11 n_eff = 0.99831542 + 1.5563e-5 i), in a
+# circular domain whose outer 3 um annulus is a radial PML. The quarter-disk symmetry keeps the
+# x-polarised HE11 family; a circular domain is clipped to a quarter disk.
+materials:
+  define:
+    glass: {optical: {type: isotropic, n: 1.45}}
+    air: {optical: {type: isotropic, n: 1.0}}
+geometry:
+  domain: {shape: circle, center: [0, 0], radius: 16, material: air}
+  regions:
+    - {name: ring, shape: circle, center: [0, 0], radius: 10.5, material: glass,
+       mesh_size: 0.12, edge_mesh_size: 0.12, edge_distance: 1.0}
+    - {name: core, shape: circle, center: [0, 0], radius: 10.0, material: air}
+  pml: {shape: circular, thickness: 3.0, order: 2, reflection: 1.0e-8}   # n_transverse: auto
+  symmetry: {x: pec, y: pmc}
+  mesh: {size: 0.45, order: 2}
+wavelength: 1.55
+solver:
+  num_modes: 4
+  n_target: 0.999
+  element: {family: N1curl, degree: 2}
+output:
+  directory: out_capillary_circular
+  group_index: true
