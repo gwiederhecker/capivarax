@@ -94,18 +94,34 @@ else
   conda env create -n "$ENV_NAME" -f "$DIR/environment.yml"
 fi
 conda activate "$ENV_NAME"
-pip install --no-deps --no-build-isolation -e "$DIR" -q
+ENV_PREFIX="$CONDA_PREFIX"
+PY="$ENV_PREFIX/bin/python"
+if [[ ! -x "$PY" ]]; then
+  echo "environment '$ENV_NAME' has no python at $PY" >&2; exit 1
+fi
+# Some conda configurations do not add pip to new environments; never fall back to a system pip.
+if ! "$PY" -m pip --version >/dev/null 2>&1; then
+  say "Adding pip to the environment"
+  conda install -y -n "$ENV_NAME" -c conda-forge pip setuptools
+fi
+"$PY" -m pip install --no-deps --no-build-isolation -e "$DIR" -q
 
 # ---------------------------------------------------------------- check
 say "Checking the install"
-python - <<'PY'
+( cd / && "$PY" - <<'PY'
 import dolfinx, petsc4py, slepc4py, gmsh, panel, plotly
 from petsc4py import PETSc
 import numpy as np
 assert np.issubdtype(PETSc.ScalarType, np.complexfloating), "PETSc is not the complex build"
-import capivarax.solver, capivarax.ui.app  # noqa: F401
+import capivarax, capivarax.solver, capivarax.ui.app  # noqa: F401
+print(f"  capivarax from {capivarax.__file__}")
 print(f"  DOLFINx {dolfinx.__version__}, PETSc complex, gmsh {gmsh.__version__}, Panel {panel.__version__}: OK")
 PY
+)
+[[ -x "$ENV_PREFIX/bin/capivarax" ]] || { echo "the capivarax command was not installed into $ENV_PREFIX/bin" >&2; exit 1; }
+# Remember which environment to use, so the launcher never depends on PATH or conda init.
+mkdir -p "$HOME/.config/capivarax"
+echo "$ENV_PREFIX" > "$HOME/.config/capivarax/env_prefix"
 chmod +x "$DIR/scripts/capivarax-ui" 2>/dev/null || true
 
 # Under WSL, put a double-clickable launcher on the Windows desktop (best effort).

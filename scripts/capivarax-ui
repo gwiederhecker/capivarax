@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Start the capivarax browser UI (Linux or WSL).  Usage: capivarax-ui [--workspace DIR] [--port N]
 # Opens the browser itself: on WSL the Windows default browser, on Linux xdg-open.
+# Uses the environment recorded by install_linux.sh (~/.config/capivarax/env_prefix); does not need
+# `conda activate` or the capivarax command on PATH.
 set -euo pipefail
 WORKSPACE="$HOME/capivarax-runs"
 PORT=5006
@@ -12,13 +14,32 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-for d in "$HOME/miniforge3" "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/mambaforge"; do
-  if [[ -f "$d/etc/profile.d/conda.sh" ]]; then source "$d/etc/profile.d/conda.sh"; break; fi
-done
-if ! command -v conda >/dev/null 2>&1; then
-  echo "conda not found; run scripts/install_linux.sh first" >&2; exit 1
+
+PREFIX=""
+if [[ -z "${CAPIVARAX_ENV:-}" && -f "$HOME/.config/capivarax/env_prefix" ]]; then
+  PREFIX="$(cat "$HOME/.config/capivarax/env_prefix")"
 fi
-conda activate "$ENV_NAME"
+if [[ -z "$PREFIX" || ! -x "$PREFIX/bin/python" ]]; then
+  # Fall back to looking the environment up by name in the usual conda installs.
+  for base in "$HOME/miniforge3" "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/mambaforge" "/opt/conda"; do
+    if [[ -x "$base/envs/$ENV_NAME/bin/python" ]]; then PREFIX="$base/envs/$ENV_NAME"; break; fi
+  done
+fi
+if [[ -z "$PREFIX" ]] && command -v conda >/dev/null 2>&1; then
+  PREFIX="$(conda env list | awk -v n="$ENV_NAME" '$1 == n {print $NF}')"
+fi
+if [[ -z "$PREFIX" || ! -x "$PREFIX/bin/python" ]]; then
+  echo "conda environment '$ENV_NAME' not found; run scripts/install_linux.sh first" >&2; exit 1
+fi
+PY="$PREFIX/bin/python"
+if ! (cd / && "$PY" -c "import capivarax.ui.app") 2>/dev/null; then
+  echo "capivarax is not installed in $PREFIX. Repair with:" >&2
+  echo "  bash ~/capivarax/scripts/install_linux.sh" >&2
+  exit 1
+fi
+# The solver subprocesses use sys.executable, so PATH only matters for MPI/gmsh helpers.
+export PATH="$PREFIX/bin:$PATH"
+
 mkdir -p "$WORKSPACE"
 URL="http://localhost:$PORT"
 (
@@ -29,4 +50,5 @@ URL="http://localhost:$PORT"
     xdg-open "$URL" >/dev/null 2>&1 || true
   fi
 ) &
-exec capivarax ui --workspace "$WORKSPACE" --port "$PORT" --no-browser
+echo "capivarax UI at $URL (environment $PREFIX); Ctrl+C to stop"
+exec "$PY" -m capivarax.cli ui --workspace "$WORKSPACE" --port "$PORT" --no-browser
