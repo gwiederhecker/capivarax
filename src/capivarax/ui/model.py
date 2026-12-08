@@ -377,6 +377,10 @@ class Results:
         if self.symmetry:
             add("Symmetry", ", ".join(f"plane ⟂ {a}: {k.upper()}" for a, k in self.symmetry["planes"].items())
                 + f" (1/{self.symmetry['factor']} of the domain solved)")
+        if sv.get("pml"):
+            pm = sv["pml"]
+            add("PML", f"{pm.get('thickness_um')} µm, order {pm.get('order')}, R = {pm.get('reflection'):.0e}, "
+                f"sides {', '.join(pm.get('sides', []))}, sigma0 = {pm.get('sigma0') or 0:.3g}")
         add("Tolerance", sv.get("tolerance"), "{:.0e}")
         add("Shift n_target", sv.get("n_target") if sv.get("n_target") is not None else ("1.001 × max index" if sv else None))
         times = [s["solve_time_s"] for s in self.solves if "solve_time_s" in s]

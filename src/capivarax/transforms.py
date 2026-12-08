@@ -22,17 +22,34 @@ Implemented now:
   in the tests to validate the transformation machinery on a straight guide
   and the building block for a Cartesian PML.
 
-Planned (not implemented): ``Helicoidal(alpha)``, ``CartesianPML``,
-``CylindricalPML`` and their composition (Fujisawa et al., JLT 35, 2894 (2017)).
+* :class:`CartesianPML`: rectangular perfectly matched layer (complex coordinate
+  stretch ``s_x(x)``, ``s_y(y)`` in an outer frame of the rectangular domain).
+* :class:`CylindricalPML`: circular (radial) perfectly matched layer, an annulus
+  ``r > r_0`` with complex radial stretch (circular or rectangular domain).
+
+Both define ``map(x)`` (the complex-stretched transverse coordinates), so they can be
+the inner part of a composite with a twist.
+
+Planned (not implemented): ``Helicoidal(alpha)`` and its
+composition (Fujisawa et al., JLT 35, 2894 (2017)).
+
+Transforms may define ``setup(mesh)`` (called once by the solver) and
+``set_wavelength(wl)`` (called before every assembly), and
+``physical_weight(x)``, a UFL indicator of the physical (non-PML) region used to
+restrict power integrals in the post-processing.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import ufl
 
-__all__ = ["CoordinateTransform", "Identity", "DiagonalStretch", "make_transform"]
+__all__ = ["CoordinateTransform", "Identity", "DiagonalStretch", "CartesianPML", "CylindricalPML", "make_transform",
+           "make_pml", "PML_SIDES"]
+
+PML_SIDES = ("left", "right", "bottom", "top")
 
 
 class CoordinateTransform:
@@ -45,6 +62,19 @@ class CoordinateTransform:
 
     def is_identity(self) -> bool:
         return False
+
+    def setup(self, mesh) -> None:
+        """Called once by the solver with the DOLFINx mesh."""
+
+    def set_wavelength(self, wl: float, **context) -> None:
+        """Called before each assembly with the vacuum wavelength (um).
+
+        ``context`` may hold ``n_domain`` (real index of the domain material) and ``n_target``
+        (the eigenvalue shift as an effective index)."""
+
+    def physical_weight(self, x):
+        """UFL weight (1 in the physical region, 0 in absorbing layers) for post-processing integrals."""
+        return 1.0
 
     def apply(self, eps, mu, x):
         """Return transformed ``(eps, mu)`` UFL tensors."""
@@ -73,6 +103,239 @@ class DiagonalStretch(CoordinateTransform):
 
     def jacobian(self, x):
         return ufl.as_matrix(((self.sx, 0, 0), (0, self.sy, 0), (0, 0, 1)))
+
+
+class CartesianPML(CoordinateTransform):
+    r"""Rectangular PML: complex stretch in an outer frame of a rectangular domain.
+
+    With fields ``~ exp(i(beta z - omega t))`` an outgoing wave ``exp(i k x)`` is damped by the map
+    ``x = x_1 + int_{x_1}^{xi} s_x``, ``s_x = 1 + i sigma_0 ((xi - x_1)/d)^m`` beyond the inner
+    edge ``x_1`` (``d`` the layer thickness, ``m`` the profile order); ``J = diag(s_x, s_y, 1)``.
+    The strength follows from the target normal-incidence round-trip reflection ``R`` of a wave
+    with transverse wavenumber ``k0 n_t`` (reflection off the PEC wall behind the layer):
+
+    .. math:: R = \exp(-2 k_0 n_t \sigma_0 d / (m + 1)), \qquad
+              \sigma_0 = (m + 1) \ln(1/R) / (2 k_0 n_t d),
+
+    so ``sigma_0`` is recomputed at every wavelength.  Alternatively ``strength`` fixes
+    ``sigma_0`` (the maximum of ``Im s``) directly.  Corners stretch in both directions.
+
+    Leaky modes radiate at grazing incidence: the radiation reaching the layer has transverse
+    wavenumber ``k_t = k0 sqrt(n_b^2 - n_eff^2)``, much smaller than ``k0 n_b`` when ``n_eff`` is
+    close to ``n_b`` (anti-resonant fibres: ``k_t / k0 ~ 0.06``).  The attenuation in the layer
+    scales with ``k_t``, so by default (``n_transverse: auto``) ``sigma_0`` uses
+    ``n_t = sqrt(n_b^2 - n_target^2)`` (floored at ``0.05 n_b``) when the eigenvalue shift
+    ``n_target`` is below ``n_b``, and ``n_t = n_b`` otherwise (guided modes, evanescent in the
+    layer).  ``n_b`` defaults to the real index of the domain material.  Using ``k0 n_b`` instead
+    leaves the layer ~17x too weak for an anti-resonant capillary and gives a 60% error in the
+    leakage loss (see validation/capillary_pml.py).
+    The PML is part of the computational domain: ``inner`` is the physical box, and the mesh is
+    cut along its edges (see :mod:`capivarax.geometry`).
+    """
+
+    name = "pml"
+
+    def __init__(self, outer, thickness: float, order: int = 2, reflection: float = 1e-8,
+                 sides=PML_SIDES, n_background: float | None = None, strength: float | None = None,
+                 quadrature_degree: int | None = None, n_transverse: float | str | None = "auto"):
+        self.quadrature_degree = quadrature_degree
+        self.outer = tuple(map(float, outer))  # x0, y0, x1, y1
+        self.d = float(thickness)
+        self.order = int(order)
+        self.reflection = float(reflection)
+        self.sides = tuple(sides)
+        bad = set(self.sides) - set(PML_SIDES)
+        if bad:
+            raise ValueError(f"unknown PML sides {bad}; use {PML_SIDES}")
+        self.n_b = None if n_background in (None, "auto") else float(n_background)
+        self.n_transverse = None if n_transverse in (None, "auto") else float(n_transverse)
+        self.n_t_used = None
+        self.strength = None if strength is None else float(strength)
+        x0, y0, x1, y1 = self.outer
+        d = self.d
+        self.inner = (x0 + d * ("left" in self.sides), y0 + d * ("bottom" in self.sides),
+                      x1 - d * ("right" in self.sides), y1 - d * ("top" in self.sides))
+        if not (self.inner[0] < self.inner[2] and self.inner[1] < self.inner[3]):
+            raise ValueError("PML thicker than the domain")
+        self._s0 = None
+        self.sigma0 = self.strength
+
+    def transverse_index(self, n_domain: float | None = None, n_target: float | None = None) -> float:
+        if self.n_transverse is not None:
+            return self.n_transverse
+        nb = self.n_b if self.n_b is not None else (n_domain if n_domain is not None else 1.0)
+        if n_target is not None and n_target < nb:
+            return max(np.sqrt(nb**2 - n_target**2), 0.05 * nb)
+        return nb
+
+    def sigma_for(self, wl: float, n_domain: float | None = None, n_target: float | None = None) -> float:
+        if self.strength is not None:
+            return self.strength
+        k0 = 2 * np.pi / wl
+        self.n_t_used = self.transverse_index(n_domain, n_target)
+        return (self.order + 1) * np.log(1 / self.reflection) / (2 * k0 * self.n_t_used * self.d)
+
+    def setup(self, mesh) -> None:
+        from dolfinx import fem
+        from petsc4py import PETSc
+
+        self._s0 = fem.Constant(mesh, PETSc.ScalarType(self.sigma0 or 0.0))
+
+    def set_wavelength(self, wl: float, n_domain: float | None = None, n_target: float | None = None, **_) -> None:
+        self.sigma0 = self.sigma_for(wl, n_domain, n_target)
+        if self._s0 is not None:
+            self._s0.value = self.sigma0
+
+    def _profile(self, xi, lo, hi, lo_on, hi_on):
+        p = 0
+        if hi_on:
+            p = p + (ufl.max_value(xi - hi, 0) / self.d) ** self.order
+        if lo_on:
+            p = p + (ufl.max_value(lo - xi, 0) / self.d) ** self.order
+        return p
+
+    def jacobian(self, x):
+        if self._s0 is None:
+            raise RuntimeError("CartesianPML.setup(mesh) must be called before use")
+        xi0, eta0, xi1, eta1 = self.inner
+        px = self._profile(x[0], xi0, xi1, "left" in self.sides, "right" in self.sides)
+        py = self._profile(x[1], eta0, eta1, "bottom" in self.sides, "top" in self.sides)
+        sx = 1 + 1j * self._s0 * px
+        sy = 1 + 1j * self._s0 * py
+        return ufl.as_matrix(((sx, 0, 0), (0, sy, 0), (0, 0, 1)))
+
+    def _integral(self, xi, lo, hi, lo_on, hi_on):
+        """int_0^xi of the profile, so that the stretched coordinate is xi + i sigma0 * this."""
+        q, m1 = 0, self.order + 1
+        if hi_on:
+            q = q + self.d / m1 * (ufl.max_value(xi - hi, 0) / self.d) ** m1
+        if lo_on:
+            q = q - self.d / m1 * (ufl.max_value(lo - xi, 0) / self.d) ** m1
+        return q
+
+    def map(self, x):
+        """Complex-stretched transverse coordinates ``x~(xi)`` (for a composite with a twist)."""
+        xi0, eta0, xi1, eta1 = self.inner
+        qx = self._integral(x[0], xi0, xi1, "left" in self.sides, "right" in self.sides)
+        qy = self._integral(x[1], eta0, eta1, "bottom" in self.sides, "top" in self.sides)
+        return ufl.as_vector((x[0] + 1j * self._s0 * qx, x[1] + 1j * self._s0 * qy))
+
+    def physical_weight(self, x):
+        xi0, eta0, xi1, eta1 = self.inner
+        tol = 1e-9 * max(xi1 - xi0, eta1 - eta0)
+        inside = ufl.And(ufl.And(ufl.ge(x[0], xi0 - tol), ufl.le(x[0], xi1 + tol)),
+                         ufl.And(ufl.ge(x[1], eta0 - tol), ufl.le(x[1], eta1 + tol)))
+        return ufl.conditional(inside, 1.0, 0.0)
+
+    def describe(self) -> dict:
+        return {"type": "cartesian_pml", "shape": "rectangular", "thickness_um": self.d, "order": self.order,
+                "reflection": self.reflection, "sides": list(self.sides), "n_background": self.n_b,
+                "n_transverse": self.n_transverse if self.n_transverse is not None else "auto",
+                "n_transverse_used": self.n_t_used, "sigma0": self.sigma0, "inner_box_um": list(self.inner)}
+
+
+class CylindricalPML(CartesianPML):
+    r"""Circular PML: complex radial stretch in the annulus ``r_0 < r`` about ``center``.
+
+    ``r~ = r + i sigma_0 int_{r_0}^{r} ((r' - r_0)/d)^m dr'``, ``x~ = c + (x - c) r~/r``, so
+
+    .. math:: J = s_r\, \hat r \hat r^T + (\tilde r / r)\, \hat\phi \hat\phi^T + \hat z \hat z^T,
+              \qquad s_r = 1 + i \sigma_0 ((r - r_0)/d)^m.
+
+    The radiation of a round structure meets the layer at normal incidence in the transverse
+    plane everywhere, unlike the rectangular frame (oblique at the corners), and a circular domain
+    wastes no area in the corners.  ``sigma_0`` follows the same rule as :class:`CartesianPML`
+    (target reflection, ``n_transverse: auto`` for grazing leaky radiation).  With a circular
+    domain of radius ``R`` the layer is ``R - d < r < R``; with a rectangular domain
+    ``r_0 = min(w, h)/2 - d`` by default and the corners beyond ``r_0 + d`` keep a growing
+    profile (stronger absorption, still reflectionless in the continuum).
+    """
+
+    def __init__(self, center, inner_radius: float, thickness: float, order: int = 2, reflection: float = 1e-8,
+                 n_background: float | None = None, strength: float | None = None,
+                 quadrature_degree: int | None = None, n_transverse: float | str | None = "auto"):
+        self.quadrature_degree = quadrature_degree
+        self.center = tuple(map(float, center))
+        self.r0 = float(inner_radius)
+        self.d = float(thickness)
+        if self.r0 <= 0:
+            raise ValueError("PML thicker than the domain (inner radius <= 0)")
+        self.order = int(order)
+        self.reflection = float(reflection)
+        self.sides = ()
+        self.n_b = None if n_background in (None, "auto") else float(n_background)
+        self.n_transverse = None if n_transverse in (None, "auto") else float(n_transverse)
+        self.n_t_used = None
+        self.strength = None if strength is None else float(strength)
+        self._s0 = None
+        self.sigma0 = self.strength
+
+    def _polar(self, x):
+        dx, dy = x[0] - self.center[0], x[1] - self.center[1]
+        r = ufl.real(ufl.sqrt(dx * dx + dy * dy))  # real: UFL treats sqrt as complex in complex mode
+        rs = ufl.max_value(r, 1e-12 * self.r0)  # the centre lies inside r0, where J = I anyway
+        rho = ufl.max_value(r - self.r0, 0) / self.d
+        return dx, dy, rs, rho
+
+    def _ratio(self, rs, rho):
+        """r~/r."""
+        return 1 + 1j * self._s0 * self.d / (self.order + 1) * rho ** (self.order + 1) / rs
+
+    def jacobian(self, x):
+        if self._s0 is None:
+            raise RuntimeError("CylindricalPML.setup(mesh) must be called before use")
+        dx, dy, rs, rho = self._polar(x)
+        sr = 1 + 1j * self._s0 * rho**self.order
+        t = self._ratio(rs, rho)
+        nx, ny = dx / rs, dy / rs
+        return ufl.as_matrix(((sr * nx * nx + t * ny * ny, (sr - t) * nx * ny, 0),
+                              ((sr - t) * nx * ny, sr * ny * ny + t * nx * nx, 0),
+                              (0, 0, 1)))
+
+    def map(self, x):
+        dx, dy, rs, rho = self._polar(x)
+        t = self._ratio(rs, rho)
+        return ufl.as_vector((self.center[0] + dx * t, self.center[1] + dy * t))
+
+    def physical_weight(self, x):
+        dx, dy = x[0] - self.center[0], x[1] - self.center[1]
+        return ufl.conditional(ufl.le(dx * dx + dy * dy, (self.r0 * (1 + 1e-9)) ** 2), 1.0, 0.0)
+
+    def describe(self) -> dict:
+        return {"type": "cylindrical_pml", "shape": "circular", "thickness_um": self.d, "order": self.order,
+                "reflection": self.reflection, "center_um": list(self.center), "inner_radius_um": self.r0,
+                "n_background": self.n_b,
+                "n_transverse": self.n_transverse if self.n_transverse is not None else "auto",
+                "n_transverse_used": self.n_t_used, "sigma0": self.sigma0}
+
+
+def make_pml(spec: dict | None, outer, domain_shape: dict | None = None) -> CartesianPML | None:
+    """Build the PML of a ``geometry.pml`` block.
+
+    ``outer`` is the domain bounding box ``(x0, y0, x1, y1)``; ``domain_shape`` the domain's shape
+    dict (needed for a circular PML in a circular domain).
+    """
+    if not spec:
+        return None
+    common = dict(order=int(spec.get("order", 2)), reflection=float(spec.get("reflection", 1e-8)),
+                  n_background=spec.get("n_background"), strength=spec.get("strength"),
+                  quadrature_degree=spec.get("quadrature_degree"), n_transverse=spec.get("n_transverse", "auto"))
+    d = float(spec["thickness"])
+    shape = str(spec.get("shape", "rectangular")).lower()
+    if shape == "rectangular":
+        return CartesianPML(outer, d, sides=spec.get("sides", PML_SIDES), **common)
+    if shape != "circular":
+        raise ValueError(f"geometry.pml.shape must be rectangular or circular, got {shape!r}")
+    x0, y0, x1, y1 = map(float, outer)
+    ds = domain_shape or {}
+    center = spec.get("center") or ds.get("center") or [(x0 + x1) / 2, (y0 + y1) / 2]
+    r0 = spec.get("inner_radius")
+    if r0 is None:
+        if ds.get("shape") == "circle":
+            r0 = float(ds["radius"]) - d
+        else:
+            r0 = min(x1 - x0, y1 - y0) / 2 - d
+    return CylindricalPML(center, float(r0), d, **common)
 
 
 def make_transform(spec: dict | None) -> CoordinateTransform:

@@ -75,7 +75,10 @@ def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> Optica
     bundle = build_mesh(geom, comm=comm)
     scfg = cfg.get("solver", {}) or {}
     settings = SolverSettings.from_dict(scfg)
-    transform = make_transform(scfg.get("transform"))
+    transform = geom.pml_transform()
+    if transform is not None and scfg.get("transform"):
+        raise ValueError("geometry.pml and solver.transform cannot be combined yet")
+    transform = transform or make_transform(scfg.get("transform"))
     return OpticalModeSolver(bundle, lib, settings, transform)
 
 
@@ -185,6 +188,15 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         },
         "solves": [],
     }
+    if solver.transform.name == "pml":
+        wl_ref = _wavelengths(cfg)[0] if cfg.get("wavelength", cfg.get("wavelengths")) is not None else None
+        if wl_ref is not None:
+            solver.transform.set_wavelength(wl_ref)
+        results["solver"]["pml"] = solver.transform.describe()
+        results["solver"]["pml"]["note"] = (
+            "Complex eigenvalues: Im(n_eff) and loss_dB_per_cm include leakage. Power, effective area, "
+            "fractions and gamma are integrated over the physical region (inner box) only; sigma0 is "
+            "recomputed at each wavelength from the target reflection.")
 
     def region_table(wl: float) -> list[dict[str, Any]]:
         tab = []
