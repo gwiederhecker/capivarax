@@ -75,6 +75,27 @@
               "type": "integer"
             }
           }
+        },
+        "symmetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Solve half or a quarter of a mirror-symmetric cross-section: a PEC or PMC wall on the plane through the domain centre normal to x and/or y (keeps x >= x_c, y >= y_c). Needs a rectangular domain.",
+          "properties": {
+            "x": {
+              "enum": [
+                "pec",
+                "pmc",
+                null
+              ]
+            },
+            "y": {
+              "enum": [
+                "pec",
+                "pmc",
+                null
+              ]
+            }
+          }
         }
       }
     },

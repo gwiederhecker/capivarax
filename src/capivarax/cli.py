@@ -1,4 +1,4 @@
-"""Command line: ``capivarax run input.yaml``, ``mesh``, ``materials``, ``orient``, ``ui``."""
+"""Command line: ``capivarax run input.yaml``, ``mesh``, ``batch``, ``materials``, ``orient``, ``ui``."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("input")
     me.add_argument("--out", default="mesh.npz")
     me.add_argument("--msh", default=None, help="also write the gmsh .msh file")
+    ba = sub.add_parser("batch", help="run every unfinished point of a parameter-sweep directory (sweep.json)")
+    ba.add_argument("directory")
     u = sub.add_parser("ui", help="start the browser user interface (needs panel and plotly)")
     u.add_argument("--workspace", default=".", help="directory where runs are stored and searched")
     u.add_argument("--port", type=int, default=5006)
@@ -50,12 +52,19 @@ def main(argv: list[str] | None = None) -> int:
         from .geometry import Geometry, build_mesh, mesh_arrays
         from .runner import load_input
 
+        from .symmetry import apply_symmetry
+
         cfg, _ = load_input(args.input)
+        cfg, _ = apply_symmetry(cfg)
         bundle = build_mesh(Geometry.from_dict(cfg["geometry"]), msh_file=args.msh)
         arr = mesh_arrays(bundle)
         np.savez_compressed(args.out, **arr)
         print(f"wrote {args.out}: {len(arr['triangles'])} triangles, {len(arr['points'])} vertices")
         return 0
+    if args.cmd == "batch":
+        from .ui.sweeps import run_batch
+
+        return run_batch(args.directory)
     if args.cmd == "ui":
         from .ui.app import serve
 

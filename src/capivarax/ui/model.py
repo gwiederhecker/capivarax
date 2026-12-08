@@ -328,9 +328,66 @@ class Results:
         return rows
 
     def field_file(self, solve: int, mode: int) -> str | None:
+        """Sampled-field file of a table row (``solve`` is the row's wavelength index in dispersion runs)."""
+        if not self.solves and self.is_dispersion_run():
+            files = self.dispersion.get("field_files") or []
+            return os.path.join(self.dir, files[solve]) if solve < len(files) else None
         md = self._mode(solve, mode)
         fn = md.get("field_file") if md else None
         return os.path.join(self.dir, fn) if fn else None
+
+    @property
+    def symmetry(self) -> dict[str, Any] | None:
+        s = self.data.get("symmetry")
+        return s if isinstance(s, dict) and s.get("planes") else None
+
+    def fields(self, solve: int, mode: int, unfold: bool = True) -> dict[str, np.ndarray] | None:
+        """Sampled fields of a row, mirrored onto the full cross-section for symmetry-reduced solves."""
+        ff = self.field_file(solve, mode)
+        if not ff or not os.path.exists(ff):
+            return None
+        f = load_fields(ff)
+        if unfold and self.symmetry:
+            from ..symmetry import unfold as _unfold
+
+            f = _unfold(f, self.symmetry)
+        return f
+
+    def info_rows(self) -> list[tuple[str, str]]:
+        """Label/value pairs describing the discretisation and the eigen-solve."""
+        m, sv = self.data.get("mesh", {}), self.data.get("solver", {})
+        el = m.get("element", {})
+        rows: list[tuple[str, str]] = []
+
+        def add(label: str, val: Any, fmt: str = "{}") -> None:
+            if val is not None and val != "":
+                rows.append((label, fmt.format(val)))
+
+        add("Element", f"{el.get('family', '?')} degree {el.get('degree', '?')} × Lagrange" if el else None)
+        add("Triangles", m.get("num_cells"), "{:,}")
+        add("Vertices", m.get("num_vertices"), "{:,}")
+        add("Geometric order", m.get("geometric_order"))
+        add("Degrees of freedom", m.get("num_dofs"), "{:,}")
+        add("  transverse e_t (Nedelec)", m.get("num_dofs_transverse"), "{:,}")
+        add("  longitudinal e_z (Lagrange)", m.get("num_dofs_longitudinal"), "{:,}")
+        add("  constrained by walls", m.get("num_constrained_dofs"), "{:,}")
+        add("Eigenproblem", sv.get("eigenproblem"))
+        if sv.get("boundary"):
+            add("Boundary", ", ".join(f"{k}: {v.upper()}" for k, v in sv["boundary"].items()))
+        if self.symmetry:
+            add("Symmetry", ", ".join(f"plane ⟂ {a}: {k.upper()}" for a, k in self.symmetry["planes"].items())
+                + f" (1/{self.symmetry['factor']} of the domain solved)")
+        add("Tolerance", sv.get("tolerance"), "{:.0e}")
+        add("Shift n_target", sv.get("n_target") if sv.get("n_target") is not None else ("1.001 × max index" if sv else None))
+        times = [s["solve_time_s"] for s in self.solves if "solve_time_s" in s]
+        if times:
+            add("Eigen-solve time", f"{np.mean(times):.2f} s per wavelength")
+        add("Total time", self.data.get("elapsed_s"), "{:.1f} s")
+        res = [md.get("residual") for s in self.solves for md in s.get("modes", []) if md.get("residual") is not None]
+        if res:
+            add("Largest residual", max(res), "{:.1e}")
+        add("capivarax version", self.data.get("code_version"))
+        return rows
 
     def _mode(self, solve: int, mode: int) -> dict[str, Any] | None:
         try:
@@ -423,6 +480,24 @@ class Results:
 
     def is_dispersion_run(self) -> bool:
         return bool(self.dispersion and self.dispersion.get("table"))
+
+
+def dof_estimate(num_vertices: int, num_cells: int, family: str = "N1curl", degree: int = 2,
+                 holes: int = 0) -> dict[str, int]:
+    """DOF counts of the mixed space on a triangulation (Euler: edges = V + T - 1 + holes).
+
+    N1curl degree k: k per edge + k(k-1) per cell, with Lagrange k.  N2curl degree k: (k+1) per
+    edge + (k+1)(k-1) per cell, with Lagrange k+1.  Counts are before boundary conditions.
+    """
+    V, T = int(num_vertices), int(num_cells)
+    E = V + T - 1 + holes
+    k = int(degree)
+    if family == "N2curl":
+        ned, p = (k + 1) * E + (k + 1) * (k - 1) * T, k + 1
+    else:
+        ned, p = k * E + k * (k - 1) * T, k
+    lag = V + (p - 1) * E + (p - 1) * (p - 2) // 2 * T
+    return {"edges": E, "transverse": ned, "longitudinal": lag, "total": ned + lag}
 
 
 def load_fields(path: str) -> dict[str, np.ndarray]:

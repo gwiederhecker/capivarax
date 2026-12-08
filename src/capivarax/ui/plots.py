@@ -37,9 +37,23 @@ def label(key: str) -> str:
     return LABELS.get(key, key)
 
 
+FONT = "Inter, 'Segoe UI', system-ui, -apple-system, Helvetica, Arial, sans-serif"
+GRID = "#e9ecf1"
+INK = "#1f2d3d"
+
+
 def _layout(fig: go.Figure, title: str = "", equal: bool = False, height: int = 520) -> go.Figure:
-    fig.update_layout(title=title, template="plotly_white", height=height, margin=dict(l=60, r=20, t=50, b=50),
-                      legend=dict(orientation="v", x=1.02, y=1))
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14, color=INK), x=0.01, xanchor="left"),
+        template="plotly_white", height=height, margin=dict(l=64, r=16, t=44 if title else 16, b=48),
+        font=dict(family=FONT, size=12, color=INK), paper_bgcolor="white", plot_bgcolor="white",
+        legend=dict(orientation="v", x=1.02, y=1, font=dict(size=11), bgcolor="rgba(255,255,255,0.7)"),
+        hoverlabel=dict(font=dict(family=FONT, size=12)), colorway=PALETTE,
+    )
+    fig.update_xaxes(showline=True, linecolor="#b8c0cc", mirror=True, ticks="outside", tickcolor="#b8c0cc",
+                     gridcolor=GRID, zeroline=False)
+    fig.update_yaxes(showline=True, linecolor="#b8c0cc", mirror=True, ticks="outside", tickcolor="#b8c0cc",
+                     gridcolor=GRID, zeroline=False)
     if equal:
         fig.update_yaxes(scaleanchor="x", scaleratio=1)
     return fig
@@ -77,7 +91,7 @@ def material_colors(names: list[str]) -> dict[str, str]:
     return out
 
 
-def geometry_figure(cfg: dict[str, Any], highlight: str | None = None) -> go.Figure:
+def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: int = 460) -> go.Figure:
     """Regions drawn in input order (later regions on top, as the mesher resolves overlaps)."""
     from .model import region_list
 
@@ -99,9 +113,26 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None) -> go.Fig
             hovertemplate=f"{r['name']}<br>{mat}<br>orientation: {r.get('orientation', '-')}<extra></extra>",
         ))
         shown.add(mat)
+    sym = (cfg.get("geometry") or {}).get("symmetry") or {}
+    dom = (cfg.get("geometry") or {}).get("domain") or {}
+    if sym and dom.get("shape") == "rectangle":
+        cx, cy = [float(v) for v in dom.get("center", [0.0, 0.0])]
+        w, h = float(dom["width"]), float(dom["height"])
+        x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+        veil = dict(fillcolor="rgba(255,255,255,0.72)", line=dict(width=0), layer="above")
+        if sym.get("x"):
+            fig.add_shape(type="rect", x0=x0, x1=cx, y0=y0, y1=y1, **veil)
+            fig.add_shape(type="line", x0=cx, x1=cx, y0=y0, y1=y1, line=dict(color="#d62728", width=2, dash="dash"))
+            fig.add_annotation(x=cx, y=y1, text=f"{str(sym['x']).upper()} wall", showarrow=False, yshift=10,
+                               font=dict(color="#d62728", size=11))
+        if sym.get("y"):
+            fig.add_shape(type="rect", x0=cx if sym.get("x") else x0, x1=x1, y0=y0, y1=cy, **veil)
+            fig.add_shape(type="line", x0=x0, x1=x1, y0=cy, y1=cy, line=dict(color="#d62728", width=2, dash="dash"))
+            fig.add_annotation(x=x1, y=cy, text=f"{str(sym['y']).upper()} wall", showarrow=False, xshift=-34, yshift=9,
+                               font=dict(color="#d62728", size=11))
     fig.update_xaxes(title="x (µm)")
     fig.update_yaxes(title="y (µm), wafer normal")
-    return _layout(fig, cfg.get("name", ""), equal=True)
+    return _layout(fig, cfg.get("name", ""), equal=True, height=height)
 
 
 # ----------------------------------------------------------------------------- mesh
@@ -204,6 +235,156 @@ def field_components_figure(f: dict[str, np.ndarray], title: str = "") -> go.Fig
         fig.update_yaxes(scaleanchor=f"x{i + 1}" if i else "x", row=1, col=i + 1)
     fig.update_layout(title=title, template="plotly_white", height=330, margin=dict(l=40, r=10, t=60, b=30))
     return fig
+
+
+COLORMAPS = ["Inferno", "Viridis", "Magma", "Turbo", "Cividis", "Greys", "Hot", "RdBu_r", "PuOr", "Twilight"]
+
+
+def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title: str = "", cmap: str | None = None,
+                 scale: str = "linear", zmin: float | None = None, zmax: float | None = None, symmetric: bool = False,
+                 normalise: bool = False, db_floor: float = -40.0, smooth: bool = False, outlines: bool = True,
+                 arrows: bool = False, arrow_stride: int = 8, window: tuple | None = None,
+                 cut_x: float | None = None, cut_y: float | None = None, height: int = 560) -> go.Figure:
+    """A real 2D map on the sampled grid with full control of the colour scale.
+
+    ``scale``: ``linear`` or ``dB`` (10 log10 of |z| relative to its peak, floored at ``db_floor``).
+    ``symmetric`` centres the range on zero; ``zmin``/``zmax`` override the automatic range;
+    ``normalise`` divides by the peak of |z|.  ``window = (x0, x1, y0, y1)`` sets the view.
+    """
+    z = np.real(np.asarray(z)).astype(float)
+    peak = np.nanmax(np.abs(z)) if np.isfinite(z).any() else 0.0
+    signed = np.nanmin(z) < -1e-12 * (peak or 1.0) if peak else False
+    if scale == "dB":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = 10 * np.log10(np.abs(z) / (peak or 1.0))
+        z = np.maximum(z, db_floor)
+        label = f"{label} (dB re peak)"
+        lo, hi, signed = db_floor, 0.0, False
+    else:
+        if normalise and peak:
+            z = z / peak
+            label = f"{label} / peak"
+            peak = 1.0
+        if symmetric or (signed and zmin is None and zmax is None):
+            lo, hi = -peak, peak
+        else:
+            lo, hi = (float(np.nanmin(z)), float(np.nanmax(z))) if peak else (0.0, 1.0)
+    if zmin is not None:
+        lo = float(zmin)
+    if zmax is not None:
+        hi = float(zmax)
+    if cmap is None or cmap == "auto":
+        cmap = "RdBu_r" if (signed or symmetric) and scale != "dB" else "Inferno"
+    dark = cmap in ("Inferno", "Magma", "Viridis", "Turbo", "Cividis", "Hot", "Twilight")
+    fig = go.Figure(go.Heatmap(
+        x=f["x"], y=f["y"], z=z, colorscale=cmap, zmin=lo, zmax=hi, zsmooth="best" if smooth else False,
+        colorbar=dict(title=dict(text=label, side="right"), thickness=14, len=0.9, outlinewidth=0),
+        hovertemplate="x = %{x:.4f} µm<br>y = %{y:.4f} µm<br>%{z:.5g}<extra></extra>"))
+    if outlines and "region_tag" in f:
+        xs, ys = _region_edges(f)
+        if len(xs):
+            fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", hoverinfo="skip", showlegend=False,
+                                       line=dict(color="rgba(255,255,255,0.85)" if dark else "rgba(0,0,0,0.7)", width=1)))
+    if arrows:
+        xs, ys = _arrow_segments(f, arrow_stride)
+        fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", line=dict(color="#39d5ff" if dark else "#0b6", width=1.2),
+                                   name="E<sub>t</sub>", hoverinfo="skip", showlegend=False))
+    for val, axis in ((cut_x, "x"), (cut_y, "y")):
+        if val is not None:
+            kw = dict(line=dict(color="#7CFC00" if dark else "#d62728", width=1, dash="dot"))
+            fig.add_vline(x=val, **kw) if axis == "x" else fig.add_hline(y=val, **kw)
+    x0, x1, y0, y1 = f["x"][0], f["x"][-1], f["y"][0], f["y"][-1]
+    if window:
+        wx0, wx1, wy0, wy1 = window
+        x0, x1 = (wx0 if wx0 is not None else x0), (wx1 if wx1 is not None else x1)
+        y0, y1 = (wy0 if wy0 is not None else y0), (wy1 if wy1 is not None else y1)
+    fig.update_xaxes(title="x (µm)", range=[x0, x1], constrain="domain")
+    fig.update_yaxes(title="y (µm)", range=[y0, y1], constrain="domain")
+    return _layout(fig, title, equal=True, height=height)
+
+
+def _arrow_segments(f: dict[str, np.ndarray], stride: int = 8) -> tuple[list, list]:
+    """Line segments (NaN separated) for arrows of the phase-aligned transverse E field."""
+    s = max(int(stride), 1)
+    X, Y = np.meshgrid(f["x"][::s], f["y"][::s])
+    # One phase for both transverse components (taken where |Et| peaks), so the arrows show E_t's real shape.
+    Ex, Ey = np.nan_to_num(f["Ex"]), np.nan_to_num(f["Ey"])
+    k = np.argmax(np.abs(Ex) ** 2 + np.abs(Ey) ** 2)
+    ref = Ex.ravel()[k] if abs(Ex.ravel()[k]) >= abs(Ey.ravel()[k]) else Ey.ravel()[k]
+    ph = np.conj(ref) / abs(ref) if abs(ref) > 0 else 1.0
+    U, V = np.real(f["Ex"][::s, ::s] * ph), np.real(f["Ey"][::s, ::s] * ph)
+    mag = np.nanmax(np.hypot(U, V)) or 1.0
+    L = 0.9 * s * (f["x"][1] - f["x"][0]) / mag
+    xs, ys = [], []
+    for x0, y0, u, v in zip(X.ravel(), Y.ravel(), U.ravel(), V.ravel()):
+        if not np.isfinite(u) or np.hypot(u, v) < 0.05 * mag:
+            continue
+        x1, y1 = x0 + L * u, y0 + L * v
+        ang = np.arctan2(v, u)
+        h = 0.3 * L * np.hypot(u, v)
+        xs += [x0, x1, np.nan, x1, x1 - h * np.cos(ang - 0.4), np.nan, x1, x1 - h * np.cos(ang + 0.4), np.nan]
+        ys += [y0, y1, np.nan, y1, y1 - h * np.sin(ang - 0.4), np.nan, y1, y1 - h * np.sin(ang + 0.4), np.nan]
+    return xs, ys
+
+
+def cuts_figure(f: dict[str, np.ndarray], z: np.ndarray, cut_x: float | None, cut_y: float | None, label: str = "",
+                height: int = 280) -> go.Figure:
+    """Line cuts of a map: along x at y = cut_y and along y at x = cut_x (nearest grid line)."""
+    from plotly.subplots import make_subplots
+
+    z = np.real(np.asarray(z)).astype(float)
+    fig = make_subplots(rows=1, cols=2, horizontal_spacing=0.09)
+    if cut_y is not None:
+        j = int(np.argmin(np.abs(f["y"] - cut_y)))
+        fig.add_trace(go.Scatter(x=f["x"], y=z[j, :], mode="lines", line=dict(color=PALETTE[0], width=2),
+                                 name=f"y = {f['y'][j]:.4g} µm"), row=1, col=1)
+        _mark_interfaces(fig, f["x"], f.get("region_tag")[j, :] if "region_tag" in f else None, 1)
+    if cut_x is not None:
+        i = int(np.argmin(np.abs(f["x"] - cut_x)))
+        fig.add_trace(go.Scatter(x=f["y"], y=z[:, i], mode="lines", line=dict(color=PALETTE[1], width=2),
+                                 name=f"x = {f['x'][i]:.4g} µm"), row=1, col=2)
+        _mark_interfaces(fig, f["y"], f.get("region_tag")[:, i] if "region_tag" in f else None, 2)
+    fig.update_xaxes(title="x (µm)", row=1, col=1)
+    fig.update_xaxes(title="y (µm)", row=1, col=2)
+    fig.update_yaxes(title=label, row=1, col=1)
+    _layout(fig, "", height=height)
+    fig.update_layout(legend=dict(orientation="h", x=0, y=1.14), margin=dict(t=34))
+    return fig
+
+
+def _mark_interfaces(fig: go.Figure, coord: np.ndarray, tags: np.ndarray | None, col: int) -> None:
+    if tags is None:
+        return
+    for k in np.nonzero(tags[1:] != tags[:-1])[0][:40]:
+        fig.add_vline(x=0.5 * (coord[k] + coord[k + 1]), line=dict(color="#aab2bd", width=1, dash="dot"), row=1, col=col)
+
+
+def sweep_figure(rows: list[dict[str, Any]], x: str, y: str, by: str | None = None, title: str = "",
+                 height: int = 520) -> go.Figure:
+    """Curves of ``y`` against ``x`` from a long table, one curve per value of ``by``."""
+    fig = go.Figure()
+    groups: dict[Any, list[tuple[float, float]]] = {}
+    for r in rows:
+        if r.get(x) is None or r.get(y) is None:
+            continue
+        groups.setdefault(r.get(by) if by else "", []).append((float(r[x]), float(r[y])))
+    keys = sorted(groups, key=lambda k: (isinstance(k, str), k))
+    many = len(keys) > 10
+    for i, k in enumerate(keys):
+        pts = sorted(groups[k])
+        if many:  # sequential colours for a family of curves
+            t = i / max(len(keys) - 1, 1)
+            color = f"hsl({int(255 - 215 * t)}, 70%, {int(38 + 14 * t)}%)"
+        else:
+            color = PALETTE[i % len(PALETTE)]
+        name = "" if not by else (f"{label(by)} = {k:g}" if isinstance(k, (int, float)) else str(k))
+        fig.add_trace(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines+markers", name=name,
+                                 line=dict(color=color, width=2), marker=dict(size=5), showlegend=bool(by)))
+    if y in ("beta2_ps2_per_km", "D_ps_per_nm_km", "beta3_ps3_per_km", "beta4_ps4_per_km"):
+        fig.add_hline(y=0, line=dict(color="grey", width=1, dash="dot"))
+    fig.update_xaxes(title=label(x))
+    fig.update_yaxes(title=label(y))
+    return _layout(fig, title, height=height)
 
 
 # ----------------------------------------------------------------------------- dispersion

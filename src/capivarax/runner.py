@@ -44,6 +44,7 @@ from . import __version__
 from .dispersion import dispersion_table, resonator_dispersion, wavelength_grid
 from .geometry import Geometry, build_mesh
 from .materials import Material, MaterialLibrary, load_library
+from .symmetry import apply_symmetry, check_tensors
 from .solver import Mode, OpticalModeSolver, SolverSettings
 from .transforms import make_transform
 
@@ -68,6 +69,7 @@ def _library(cfg: dict[str, Any], base_dir: str) -> MaterialLibrary:
 
 
 def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> OpticalModeSolver:
+    cfg, _ = apply_symmetry(cfg)
     lib = _library(cfg, base_dir)
     geom = Geometry.from_dict(cfg["geometry"])
     bundle = build_mesh(geom, comm=comm)
@@ -75,6 +77,11 @@ def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> Optica
     settings = SolverSettings.from_dict(scfg)
     transform = make_transform(scfg.get("transform"))
     return OpticalModeSolver(bundle, lib, settings, transform)
+
+
+def _sub_dofs(V, i: int) -> int:
+    Vi, _ = V.sub(i).collapse()
+    return int(Vi.dofmap.index_map.size_global * Vi.dofmap.index_map_bs)
 
 
 def _wavelengths(cfg: dict[str, Any]) -> list[float]:
@@ -126,7 +133,14 @@ def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int) -> dict
 def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = False) -> dict[str, Any]:
     cfg, base_dir = load_input(path_or_dict)
     t0 = time.time()
+    cfg_full = cfg                      # as given (kept in the results)
+    cfg, sym = apply_symmetry(cfg)      # reduced domain + wall conditions, if geometry.symmetry is set
     solver = build_problem(cfg, base_dir)
+    if sym:
+        wl0 = _wavelengths(cfg)[0] if cfg.get("wavelength", cfg.get("wavelengths")) is not None else float(
+            (cfg.get("solver") or {}).get("material_wavelength", 1.55))
+        check_tensors(sym["planes"], {r.name: solver.region_eps(r, wl0) for r in solver.regions})
+        check_tensors(sym["planes"], {r.name: solver.region_mu(r) for r in solver.regions})
     scfg = cfg.get("solver", {}) or {}
     ocfg = cfg.get("output", {}) or {}
     driver = scfg.get("driver", "fixed_wavelength")
@@ -143,11 +157,26 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         "format": "capivarax-results/1",
         "code_version": __version__,
         "name": cfg.get("name", ""),
-        "input": cfg,
+        "input": cfg_full,
         "mesh": {
             "num_cells": int(msh.topology.index_map(2).size_global),
+            "num_vertices": int(msh.topology.index_map(0).size_global),
+            "geometric_order": int(msh.geometry.cmap.degree),
             "num_dofs": int(solver.V.dofmap.index_map.size_global * solver.V.dofmap.index_map_bs),
+            "num_dofs_transverse": _sub_dofs(solver.V, 0),      # Nedelec space for e_t
+            "num_dofs_longitudinal": _sub_dofs(solver.V, 1),    # Lagrange space for e_z
+            "num_constrained_dofs": int(sum(len(bc.dof_indices()[0]) for bc in solver.bcs)),
             "element": {"family": solver.settings.element_family, "degree": solver.settings.degree},
+        },
+        "solver": {
+            "driver": driver,
+            "eigenproblem": ("quadratic in beta (SLEPc PEP), shift-and-invert" if driver == "fixed_wavelength"
+                             else "generalised Hermitian in k0^2 (SLEPc EPS), shift-and-invert"),
+            "boundary": dict(solver.settings.boundary),
+            "tolerance": solver.settings.tol,
+            "num_modes_requested": num_modes,
+            "n_target": n_target,
+            "mpi_processes": int(msh.comm.size),
         },
         "conventions": {
             "frame": "x, y transverse (mesh); z propagation; fields ~ exp(i(beta z - omega t))",
@@ -171,11 +200,13 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
 
     dcfg = cfg.get("dispersion")
     if dcfg is not None and driver == "fixed_wavelength":
-        results["dispersion"] = _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose)
+        results["dispersion"] = _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, grid)
     elif driver == "fixed_wavelength":
         for wl in _wavelengths(cfg):
+            t_solve = time.time()
             modes = solver.solve_wavelength(wl, num_modes, n_target)
-            entry = {"driver": driver, "wavelength_um": wl, "regions": region_table(wl), "modes": []}
+            entry = {"driver": driver, "wavelength_um": wl, "regions": region_table(wl), "modes": [],
+                     "solve_time_s": time.time() - t_solve}
             for md in modes:
                 entry["modes"].append(solver.mode_properties(md, group_index=want_ng))
                 if outdir and grid:
@@ -203,6 +234,11 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
     else:
         raise ValueError(f"unknown driver {driver!r}")
 
+    if sym:
+        _rescale_to_full(results, sym["factor"])
+        results["symmetry"] = {**sym, "note": (
+            f"1/{sym['factor']} of the cross-section was solved. Fields are normalised to unit power on the "
+            "computed part; effective_area_um2 and gamma_per_W_per_m are rescaled to the full guide.")}
     results["elapsed_s"] = time.time() - t0
     if outdir and msh.comm.rank == 0:
         with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
@@ -210,7 +246,25 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
     return _jsonable(results)
 
 
-def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose) -> dict[str, Any]:
+def _rescale_to_full(results: dict[str, Any], factor: int) -> None:
+    """Refer the power-normalised scalars of a symmetry-reduced solve to the full cross-section.
+
+    With unit power on 1/f of the guide, A_eff = (int |E|^2)^2 / int |E|^4 is f times smaller and
+    gamma (~ int |E|^4 / P^2) f times larger than for the full mode.
+    """
+    def fix(d: dict[str, Any]) -> None:
+        for key, mul in (("effective_area_um2", float(factor)), ("gamma_per_W_per_m", 1.0 / factor)):
+            if d.get(key) is not None:
+                d[key] = (np.asarray(d[key], float) * mul).tolist() if isinstance(d[key], (list, np.ndarray)) else d[key] * mul
+
+    for s in results.get("solves", []):
+        for md in s.get("modes", []):
+            fix(md)
+    if isinstance(results.get("dispersion"), dict):
+        fix(results["dispersion"].get("table", {}))
+
+
+def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, grid=None) -> dict[str, Any]:
     wls = _wavelengths(cfg)
     if len(wls) < 3:
         raise ValueError("dispersion needs a wavelength sweep: wavelength: {start, stop, step}")
@@ -239,6 +293,15 @@ def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose) -> 
             tab, float(rcfg.get("pump_wavelength_um", wls[len(wls) // 2])),
             radius_um=rcfg.get("radius_um"), fsr_GHz=rcfg.get("fsr_GHz"),
             length_um=rcfg.get("length_um"), mu_max=int(rcfg.get("mu_max", 100)))
+    if outdir and grid:
+        # Sampled fields of the tracked mode at every wavelength, listed in table order.
+        files = []
+        for i in order:
+            md = track[i]
+            fn = f"fields_wl{md.wavelength:.6g}_tracked.npz"
+            np.savez_compressed(os.path.join(outdir, fn), **sample_fields(solver, md, int(grid[0]), int(grid[1])))
+            files.append(fn)
+        out["field_files"] = files
     if outdir and solver.mesh.comm.rank == 0:
         keys = list(tab)
         arr = np.column_stack([np.asarray(tab[k], float) for k in keys])

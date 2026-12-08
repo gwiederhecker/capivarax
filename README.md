@@ -79,16 +79,19 @@ output: {directory: out, fields: {grid: [201, 126]}}
 capivarax ui                              # opens http://localhost:5006, runs stored under ./runs
 capivarax ui --workspace ~/sims           # another workspace
 ```
-Six tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, editable
-region table), **Materials & orientation** (per-region crystal orientation with R, eps_crystal,
-eps_lab and a 3D view of the crystal axes in the lab frame), **Mesh** (gmsh mesh by region, size and
-quality statistics), **Run & sweep** (single wavelength or sweeps uniform in wavelength or frequency,
-tracked-mode dispersion runs, solver settings), **Modes** (mode table; |E|, |E|^2, Sz and every E/H
-component on the sampled grid, with transverse-field arrows) and **Dispersion** (n_eff, n_g,
-beta2, D, gamma ... versus wavelength or frequency; D_int for resonators; CSV export). The UI only
-edits the input file and calls `capivarax mesh` / `capivarax run` in a subprocess, so a run started
-from the browser is the same as one from the shell; its `input.yaml` is kept next to its results.
-See `docs/ui.md` for server deployment.
+Seven tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, region
+table, PEC/PMC symmetry planes to solve half or a quarter of the domain), **Materials &
+orientation** (per-region crystal cut, typed rotation or Euler angles, with R, eps_crystal, eps_lab
+and a 3D view of the crystal axes), **Mesh** (gmsh mesh, quality statistics, finite-element unknown
+counts), **Run & sweeps** (wavelength sweeps, tracked-mode dispersion, and nested sweeps of any
+numeric input such as a crystal angle or a width), **Modes** (solver and DOF information, mode
+table, field viewer for any expression of the field components of one or two modes with full
+control of colour scale, window and line cuts), **Dispersion** (n_eff, n_g, beta2, D, gamma ...
+versus wavelength or frequency; D_int for resonators; CSV) and **Sweeps** (any quantity against any
+swept parameter). The UI only edits the input file and calls `capivarax mesh`, `run` or `batch` in
+a subprocess, so a run started from the browser is the same as one from the shell; its `input.yaml`
+is kept next to its results.
+See `docs/ui.md` for symmetry, sweeps, the field viewer and server deployment.
 
 Python:
 ```python

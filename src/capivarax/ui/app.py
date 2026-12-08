@@ -1,4 +1,4 @@
-"""Panel application: structure, materials and orientation, mesh, run and sweep, modes, dispersion.
+"""Panel application: structure, materials and orientation, mesh, runs and sweeps, modes, dispersion.
 
 Launch with ``capivarax ui [--workspace DIR]``.  For a server deployment either
 ``capivarax ui --address 0.0.0.0 --allow-websocket-origin host:port --no-browser`` or
@@ -6,15 +6,19 @@ Launch with ``capivarax ui [--workspace DIR]``.  For a server deployment either
 
 Everything heavy runs in a subprocess through the ``capivarax`` CLI, so the server stays
 responsive, a run can be cancelled, and a run from the UI is exactly a run from the shell
-(its ``input.yaml`` is kept in the run directory).
+(its ``input.yaml`` is kept in the run directory).  The UI holds no physics: it edits the
+input, starts ``capivarax mesh | run | batch`` and reads the files they write.
 """
 
 from __future__ import annotations
 
 import copy
+import html
 import io
 import json
 import os
+import re
+import time
 from typing import Any
 
 import numpy as np
@@ -23,9 +27,11 @@ import panel as pn
 import yaml
 from bokeh.models.widgets.tables import NumberFormatter
 
-from ..rotations import orientation_matrix
+from ..symmetry import check_tensors
+from . import expr as X
 from . import model as M
 from . import plots as P
+from . import sweeps as S
 
 # Columns with a fixed width but content-driven height are intended; silence Bokeh's W-1005 about them.
 from bokeh.core.validation import silence  # noqa: E402
@@ -34,6 +40,56 @@ from bokeh.core.validation.warnings import FIXED_SIZING_MODE  # noqa: E402
 silence(FIXED_SIZING_MODE, True)
 
 pn.extension("plotly", "tabulator", "codeeditor", sizing_mode="stretch_width")
+
+# ----------------------------------------------------------------------------- look
+NAVY, ACCENT, MUTED, LINE = "#16324f", "#2a6fbb", "#6b7a8c", "#e3e7ee"
+RAW_CSS = f"""
+body, #main, .main-content {{ background: #f3f5f8 !important; }}
+#header {{ box-shadow: none !important; }}
+.cx-title {{ font: 600 0.72rem/1.2 {P.FONT}; letter-spacing: .08em; text-transform: uppercase; color: {MUTED};
+             margin: 0 0 4px 0; }}
+.cx-note {{ font: 400 0.84rem/1.45 {P.FONT}; color: {MUTED}; }}
+.cx-note code, .cx-kv code {{ background: #eef1f5; padding: 0 4px; border-radius: 4px; font-size: 0.92em; }}
+.cx-tiles {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+.cx-tile {{ background: #fff; border: 1px solid {LINE}; border-radius: 10px; padding: 8px 14px; min-width: 116px; }}
+.cx-tile .v {{ font: 600 1.22rem/1.25 {P.FONT}; color: {NAVY}; font-variant-numeric: tabular-nums; }}
+.cx-tile .l {{ font: 500 0.70rem/1.2 {P.FONT}; color: {MUTED}; letter-spacing: .02em; }}
+.cx-kv {{ border-collapse: collapse; width: 100%; font: 400 0.86rem/1.5 {P.FONT}; }}
+.cx-kv td {{ padding: 2px 0; border-bottom: 1px solid #f0f2f5; vertical-align: top; }}
+.cx-kv td:first-child {{ color: {MUTED}; padding-right: 14px; white-space: pre-wrap; }}
+.cx-kv td:last-child {{ color: {P.INK}; text-align: right; font-variant-numeric: tabular-nums;
+                         overflow-wrap: anywhere; }}
+.cx-ok {{ color: #1a7f4b; font-weight: 600; }} .cx-bad {{ color: #b54708; font-weight: 600; }}
+.cx-side h4 {{ font: 600 0.72rem/1.2 {P.FONT}; letter-spacing: .08em; text-transform: uppercase; color: {MUTED};
+               margin: 14px 0 4px 0; }}
+"""
+if RAW_CSS not in pn.config.raw_css:
+    pn.config.raw_css.append(RAW_CSS)
+
+CARD = {"background": "#ffffff", "border": f"1px solid {LINE}", "border-radius": "10px", "padding": "10px 14px 8px 14px",
+        "box-shadow": "0 1px 2px rgba(22,50,79,0.05)"}
+
+
+def card(title: str, *objs: Any, **kw: Any) -> pn.Column:
+    kw.setdefault("margin", (0, 12, 12, 0))
+    head = [pn.pane.HTML(f"<div class='cx-title'>{html.escape(title)}</div>", margin=(0, 0, 2, 0))] if title else []
+    return pn.Column(*head, *objs, styles=CARD, **kw)
+
+
+def note(text: str, **kw: Any) -> pn.pane.HTML:
+    return pn.pane.HTML(f"<div class='cx-note'>{text}</div>", **kw)
+
+
+def tiles_html(items: list[tuple[str, str]]) -> str:
+    return "<div class='cx-tiles'>" + "".join(
+        f"<div class='cx-tile'><div class='v'>{html.escape(str(v))}</div><div class='l'>{html.escape(k)}</div></div>"
+        for k, v in items) + "</div>"
+
+
+def kv_html(rows: list[tuple[str, str]]) -> str:
+    return "<table class='cx-kv'>" + "".join(
+        f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>" for k, v in rows) + "</table>"
+
 
 def _num_format(col: str) -> str:
     if col in ("neff", "group_index"):
@@ -46,8 +102,23 @@ def _num_format(col: str) -> str:
     return "0.0000"
 
 
-FIELD_PARTS = {"|E|^2": None, "|E|": None, "|Et|": None, "Sz": None}
 SPACINGS = {"uniform in wavelength": "wavelength", "uniform in frequency": "frequency"}
+FIELD_PRESETS: dict[str, str | None] = {
+    "|E|²": "E2", "|E|": "sqrt(E2)", "|Eₜ|": "sqrt(abs(Ex)**2 + abs(Ey)**2)", "S_z (Poynting)": "Sz",
+    "Ex": "Ex", "Ey": "Ey", "Ez": "Ez", "Hx": "Hx", "Hy": "Hy", "Hz": "Hz", "|H|²": "H2",
+    "|Ex|² + |Ey|²": "abs(Ex)**2 + abs(Ey)**2", "|Ez|² / |E|²": "abs(Ez)**2 / E2",
+    "overlap density A·B: Re(Eₐ × H_b*)_z": "0.5*real(Ex*conj(Hy_b) - Ey*conj(Hx_b))",
+    "beat pattern |Eₐ + E_b|²": "abs(Ex+Ex_b)**2 + abs(Ey+Ey_b)**2 + abs(Ez+Ez_b)**2",
+    "custom expression": None,
+}
+PART_OPTIONS = {"real, phase-aligned": "aligned", "abs": "abs", "real": "real", "imag": "imag", "phase": "phase"}
+PART_FUN = {"abs": np.abs, "aligned": M.phase_aligned, "real": np.real, "imag": np.imag, "phase": np.angle}
+WALLS_X = {"none (full width)": "", "PEC wall: Ex even, Ey odd (quasi-TE0)": "pec",
+           "PMC wall: Ey even, Ex odd (quasi-TM0)": "pmc"}
+WALLS_Y = {"none (full height)": "", "PEC wall: Ey even, Ex odd": "pec", "PMC wall: Ex even, Ey odd": "pmc"}
+EULER_SEQS = ["ZXZ", "ZYZ", "XYZ", "ZYX", "YXZ", "zxz", "zyz", "xyz", "zyx"]
+N_LEVELS = 3
+_trapz = getattr(np, "trapezoid", None) or np.trapz  # NumPy 2 renamed trapz
 
 
 def _fmt_matrix(A: np.ndarray, digits: int = 6) -> str:
@@ -78,6 +149,11 @@ def _examples(workspace: str) -> dict[str, str]:
     return out
 
 
+def _parse_values(text: str) -> list[float] | None:
+    vals = [v for v in re.split(r"[,;\s]+", (text or "").strip()) if v]
+    return [float(v) for v in vals] if vals else None
+
+
 class App:
     def __init__(self, workspace: str = "."):
         self.workspace = os.path.abspath(workspace)
@@ -85,20 +161,28 @@ class App:
         self.cfg: dict[str, Any] = M.parse_input(M.DEFAULT_INPUT)
         self.lib = None
         self.results: M.Results | None = None
+        self.sweep: S.SweepResults | None = None
+        self.sweep_rows: list[dict[str, Any]] = []
         self.job: M.Job | None = None
         self.job_dir: str | None = None
         self.mesh_job: M.Job | None = None
         self.mesh_path: str | None = None
+        self.mesh_counts: tuple[int, int] | None = None
+        self.problems: list[str] = []
         self._syncing = False
+        self.tabs: pn.Tabs | None = None
         self.examples = _examples(self.workspace)
+        self.status = pn.pane.HTML("", css_classes=["cx-side"])
         self._build_structure()
         self._build_orientation()
         self._build_mesh()
         self._build_run()
         self._build_modes()
         self._build_dispersion()
+        self._build_sweeps()
         self._set_cfg(self.cfg, source="init")
         self._refresh_results_list()
+        self._refresh_sweep_list()
 
     # ================================================================== state sync
     def _set_cfg(self, cfg: dict[str, Any], source: str) -> None:
@@ -114,6 +198,11 @@ class App:
                 g = cfg.get("geometry", {}).get("mesh", {}) or {}
                 self.mesh_size.value = float(g.get("size", 0.1))
                 self.mesh_order.value = int(g.get("order", 1))
+            pars = {S.param_label(p): p for p in S.numeric_paths(cfg)}
+            for lv in self.ps_levels:
+                cur = lv["par"].value
+                lv["par"].options = pars
+                lv["par"].value = cur if cur in pars.values() else (next(iter(pars.values())) if pars else None)
         finally:
             self._syncing = False
         try:
@@ -128,8 +217,11 @@ class App:
             for r in M.region_list(cfg):
                 if r.get("material") not in self.lib:
                     problems.append(f"region {r['name']}: material {r.get('material')!r} is not in the library")
-        self.messages.object = ("**Input problems**\n\n" + "\n".join(f"* {p}" for p in problems)) if problems else "Input is valid."
-        self.messages.alert_type = "warning" if problems else "success"
+        sym_problems = self._symmetry_problems(cfg)
+        self.problems = problems
+        allp = problems + sym_problems
+        self.messages.object = ("**Check the input**\n\n" + "\n".join(f"* {p}" for p in allp)) if allp else "Input is valid."
+        self.messages.alert_type = "warning" if allp else "success"
         self._refresh_geometry()
         self._refresh_region_table()
         names = [r["name"] for r in M.region_list(cfg)]
@@ -140,36 +232,133 @@ class App:
         elif names:
             self.or_region.value = next((r["name"] for r in M.region_list(cfg) if r.get("orientation")), names[-1])
         self._refresh_orientation()
-        self.sweep_preview.object = self._sweep_text(cfg)
+        self.sweep_preview.object = f"<div class='cx-note'>{self._sweep_text(cfg)}</div>"
+        self._refresh_sweep_summary()
+        self._refresh_dof_estimate()
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        cfg = self.cfg
+        g = cfg.get("geometry", {}) or {}
+        s = cfg.get("solver", {}) or {}
+        el = s.get("element", {}) or {}
+        sym = {k: v for k, v in (g.get("symmetry") or {}).items() if v}
+        wls = M.wavelengths_of(cfg)
+        ok = not self.problems
+        rows: list[tuple[str, str]] = [
+            ("Regions", str(len(M.region_list(cfg)))),
+            ("Domain solved", {0: "full", 1: "half", 2: "quarter"}[len(sym)]
+             + (" (" + ", ".join(f"{k}: {v.upper()}" for k, v in sym.items()) + ")" if sym else "")),
+            ("Element", f"{el.get('family', 'N1curl')} {el.get('degree', 2)}"),
+            ("Wavelengths", f"{wls[0]:g} µm" if len(wls) == 1 else (f"{len(wls)}: {min(wls):g} to {max(wls):g} µm" if wls else "-")),
+        ]
+        if "dispersion" in cfg:
+            rows.append(("Dispersion", "tracked mode"))
+        levels = self._levels(quiet=True)
+        if levels:
+            rows.append(("Parameter sweep", " × ".join(str(len(S.level_values(lv))) for lv in levels) + " points"))
+        if self.mesh_counts:
+            est = M.dof_estimate(*self.mesh_counts, el.get("family", "N1curl"), int(el.get("degree", 2)))
+            rows += [("Mesh", f"{self.mesh_counts[1]:,} triangles"), ("DOFs (estimate)", f"{est['total']:,}")]
+        txt = (f"<h4>Input</h4><div><b>{html.escape(str(cfg.get('name') or 'unnamed'))}</b> · "
+               f"<span class='{'cx-ok' if ok else 'cx-bad'}'>{'valid' if ok else 'needs attention'}</span></div>"
+               + kv_html(rows))
+        j = self.job
+        if j is not None:
+            state = "running" if j.running else ("finished" if j.ok else "failed or cancelled")
+            txt += f"<h4>Last job</h4>" + kv_html([("State", state), ("Kind", "parameter sweep" if j.kind == "batch" else "run"),
+                                                  ("Directory", os.path.basename(self.job_dir or ""))])
+        r = self.results
+        if r is not None:
+            m = r.data.get("mesh", {})
+            rr = [("Name", r.name)]
+            if m.get("num_dofs"):
+                rr.append(("DOFs", f"{m['num_dofs']:,}"))
+            if "elapsed_s" in r.data:
+                rr.append(("Time", f"{r.data['elapsed_s']:.1f} s"))
+            txt += "<h4>Loaded results</h4>" + kv_html(rr)
+        txt += (f"<h4>Workspace</h4><div class='cx-note'><code>{html.escape(self.workspace)}</code><br>Every run keeps its "
+                "<code>input.yaml</code> under <code>runs/</code> and can be repeated with <code>capivarax run</code>.</div>")
+        self.status.object = txt
 
     # ================================================================== 1 structure
     def _build_structure(self) -> None:
-        self.editor = pn.widgets.CodeEditor(value="", language="yaml", theme="chrome", height=620,
+        self.editor = pn.widgets.CodeEditor(value="", language="yaml", theme="chrome", height=640,
                                             sizing_mode="stretch_width")
         self.editor.param.watch(self._on_editor, "value")
-        self.file_in = pn.widgets.FileInput(accept=".yaml,.yml,.json", multiple=False, width=260)
+        self.file_in = pn.widgets.FileInput(accept=".yaml,.yml,.json", multiple=False, width=250)
         self.file_in.param.watch(self._on_file, "value")
-        self.example = pn.widgets.Select(name="Example", options=list(self.examples), width=260)
-        load_ex = pn.widgets.Button(name="Load example", button_type="primary", button_style="outline", width=120)
+        self.example = pn.widgets.Select(name="Example", options=list(self.examples), width=300)
+        load_ex = pn.widgets.Button(name="Load example", button_type="primary", button_style="outline", width=130,
+                                    align="end")
         load_ex.on_click(lambda e: self._load_text(self.examples[self.example.value]))
         self.download = pn.widgets.FileDownload(callback=self._download_input, filename="input.yaml",
                                                 label="Save input (YAML)", button_type="primary", width=200)
-        self.messages = pn.pane.Alert("", alert_type="success")
-        self.geom_pane = pn.pane.Plotly(height=520)
-        self.region_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, height=230, layout="fit_data_stretch",
-                                                 selectable=1)
+        self.messages = pn.pane.Alert("", alert_type="success", margin=(0, 12, 10, 0))
+        self.geom_pane = pn.pane.Plotly(height=440)
+        self.sym_x = pn.widgets.Select(name="Mirror plane x = x_c (vertical)", options=WALLS_X, value="", width=330)
+        self.sym_y = pn.widgets.Select(name="Mirror plane y = y_c (horizontal)", options=WALLS_Y, value="", width=330)
+        self.sym_note = note("")
+        self.region_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, height=210, layout="fit_data_stretch",
+                                                 selectable=1, theme="simple")
         self.region_table.on_edit(self._on_region_edit)
         self.region_table.param.watch(self._on_region_select, "selection")
-        help_md = pn.pane.Markdown(
-            "Edit the input on the left (same YAML as `capivarax run`). The forms in the other tabs write into it. "
-            "In the table, *material*, *mesh_size* and *edge_mesh_size* are editable; orientation is set in "
-            "**Materials & orientation**. Later regions override earlier ones where they overlap.",
-            styles={"font-size": "0.9em"})
         self.tab_structure = pn.Row(
-            pn.Column(pn.Row(self.file_in, self.download), pn.Row(self.example, load_ex), self.editor, width=560,
-                      sizing_mode="fixed"),
-            pn.Column(self.messages, self.geom_pane, help_md, self.region_table),
+            card("Input file", pn.Row(self.example, load_ex), pn.Row(self.file_in, self.download), self.editor,
+                 note("Same YAML as <code>capivarax run</code>. The forms in the other tabs write into it."),
+                 width=580, sizing_mode="fixed"),
+            pn.Column(
+                self.messages,
+                card("Cross-section", self.geom_pane),
+                card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note),
+                card("Regions", self.region_table,
+                     note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
+                          "orientation</b>. Later regions override earlier ones where they overlap."))),
         )
+
+    def _symmetry_problems(self, cfg: dict[str, Any]) -> list[str]:
+        """Warnings for a requested symmetry reduction (geometry and tensors); also fills the note."""
+        g = cfg.get("geometry", {}) or {}
+        planes = {k: v for k, v in (g.get("symmetry") or {}).items() if v}
+        if not planes:
+            self.sym_note.object = ("<div class='cx-note'>Solve only half or a quarter of a mirror-symmetric guide: a PEC or "
+                                    "PMC wall on the mirror plane selects the mode family and cuts the unknowns by 2 or 4. "
+                                    "The plane passes through the centre of the domain.</div>")
+            return []
+        out: list[str] = []
+        dom = g.get("domain", {}) or {}
+        if dom.get("shape") != "rectangle":
+            out.append("symmetry: the domain must be a rectangle")
+        c = [float(v) for v in dom.get("center", [0.0, 0.0])]
+        regs = M.region_list(cfg)
+        for r in regs[1:]:
+            try:
+                xy = P.shape_outline(r)
+            except Exception:  # noqa: BLE001
+                continue
+            for ax, i in (("x", 0), ("y", 1)):
+                if ax in planes:
+                    mid, cen = 0.5 * (xy[:, i].min() + xy[:, i].max()), xy[:-1, i].mean()
+                    scale = max(np.ptp(xy[:, i]), 1e-12)
+                    if abs(mid - c[i]) > 1e-6 * scale or abs(cen - c[i]) > 1e-3 * scale:
+                        out.append(f"symmetry {ax}: region {r['name']} does not look mirror-symmetric about "
+                                   f"{ax} = {c[i]:g}")
+        wls = M.wavelengths_of(cfg)
+        if self.lib is not None and wls:
+            for r in regs:
+                try:
+                    T = self.lib[r["material"]].eps_lab(wls[0], r.get("orientation"))
+                    check_tensors(planes, {r["name"]: T})
+                except ValueError as e:
+                    out.append(str(e))
+                except Exception:  # noqa: BLE001
+                    pass
+        frac = {1: "half", 2: "a quarter"}[len(planes)]
+        self.sym_note.object = (
+            f"<div class='cx-note'>Solving <b>{frac}</b> of the domain (the unshaded part of the plot). Only modes with the "
+            "selected parity are found; run again with the other wall type for the other family. Effective area and γ are "
+            "reported for the full guide, and fields are mirrored back for display.</div>")
+        return out
 
     def _on_editor(self, event) -> None:
         if self._syncing:
@@ -206,7 +395,7 @@ class App:
 
     def _refresh_geometry(self) -> None:
         try:
-            self.geom_pane.object = P.geometry_figure(self.cfg, highlight=self.or_region.value if hasattr(self, "or_region") else None)
+            self.geom_pane.object = P.geometry_figure(self.cfg, highlight=self.or_region.value, height=440)
         except Exception as e:  # noqa: BLE001
             self.messages.object += f"\n\nGeometry preview: {e}"
 
@@ -244,48 +433,68 @@ class App:
     def _on_region_select(self, event) -> None:
         if self._syncing or not event.new:
             return
-        name = self.region_table.value.iloc[event.new[0]]["name"]
-        self.or_region.value = name
+        self.or_region.value = self.region_table.value.iloc[event.new[0]]["name"]
 
     # ================================================================== 2 materials & orientation
     def _build_orientation(self) -> None:
-        self.or_region = pn.widgets.Select(name="Region", options=[], width=220)
-        self.or_material = pn.widgets.Select(name="Material", options=[], width=220)
-        self.or_preset = pn.widgets.Select(name="Base orientation", options=["identity"], width=220)
-        self.or_axis = pn.widgets.RadioButtonGroup(name="then rotate about lab axis", options=["x", "y", "z"], value="y",
-                                                   button_type="primary", button_style="outline", width=150)
-        self.or_angle = pn.widgets.FloatSlider(name="by angle (deg, right-hand rule)", start=-180, end=180, step=0.5,
-                                               value=0.0, width=320)
+        self.or_region = pn.widgets.Select(name="Region", options=[], width=170)
+        self.or_material = pn.widgets.Select(name="Material", options=[], width=170)
+        self.or_mode = pn.widgets.RadioButtonGroup(options=["Cut + rotation", "Euler angles", "Any spec"],
+                                                   value="Cut + rotation", button_type="primary", button_style="outline")
+        self.or_preset = pn.widgets.Select(name="Crystal cut (base orientation)", options=["identity"], width=352)
+        self.or_axis = pn.widgets.RadioButtonGroup(options=["x", "y", "z"], value="y", button_type="primary",
+                                                   button_style="outline", width=150)
+        self.or_angle = pn.widgets.EditableFloatSlider(name="Angle (deg, right-hand rule): type it or drag", start=-180,
+                                                       end=180, step=0.1, value=0.0, width=352, format="0.0[000]")
+        self.or_axis_lbl = note("Then rotate about the lab axis", margin=(6, 10, 0, 10))
+        self.or_eseq = pn.widgets.Select(name="Sequence (upper case intrinsic, lower extrinsic)", options=EULER_SEQS,
+                                         value="ZXZ", width=352)
+        self.or_e = [pn.widgets.FloatInput(name=f"Angle {i + 1} (deg)", value=0.0, step=1.0, width=110) for i in range(3)]
+        self.or_euler_row = pn.Row(*self.or_e)
         self.or_custom = pn.widgets.TextAreaInput(
-            name="Or any orientation spec (YAML: named, euler, axis_angle, lab_axes, crystal_axes, matrix, numbat, sequence)",
-            height=110, placeholder="{euler: {seq: ZXZ, angles_deg: [0, 30, 0]}}")
-        self.or_use_custom = pn.widgets.Checkbox(name="use the spec above instead of base + rotation", value=False)
-        self.or_wl = pn.widgets.FloatInput(name="Wavelength (µm) for ε", value=1.55, step=0.01, width=180)
-        self.or_apply = pn.widgets.Button(name="Apply to region", button_type="primary", width=160)
+            name="Orientation spec (YAML): named, euler, axis_angle, lab_axes, crystal_axes, matrix, numbat, sequence",
+            height=120, placeholder="{crystal_axes: {Z: [1, 0, 0], X: [0, 0, 1]}}")
+        self.or_wl = pn.widgets.FloatInput(name="Wavelength for ε (µm)", value=1.55, step=0.01, width=170)
+        self.or_apply = pn.widgets.Button(name="Apply to region", button_type="primary", width=170)
         self.or_apply.on_click(self._apply_orientation)
+        self.or_sweep = pn.widgets.Button(name="Sweep this angle…", button_type="primary", button_style="outline", width=170)
+        self.or_sweep.on_click(self._sweep_this_angle)
         self.or_spec_md = pn.pane.Markdown("")
         self.or_mats_md = pn.pane.Markdown("")
-        self.or_axes = pn.pane.Plotly(height=460)
-        self.or_index = pn.pane.Plotly(height=360)
-        self.or_ref_md = pn.pane.Markdown("", styles={"font-size": "0.85em"})
+        self.or_axes = pn.pane.Plotly(height=430)
+        self.or_index = pn.pane.Plotly(height=340)
+        self.or_ref_md = note("")
         self.or_region.param.watch(self._on_or_region, "value")
-        for w in (self.or_material, self.or_preset, self.or_axis, self.or_angle, self.or_custom, self.or_use_custom, self.or_wl):
+        for w in (self.or_material, self.or_mode, self.or_preset, self.or_axis, self.or_angle, self.or_eseq, *self.or_e,
+                  self.or_custom, self.or_wl):
             w.param.watch(lambda e: self._refresh_orientation(from_widgets=True), "value")
-        conv = pn.pane.Markdown(
-            "**Frame**: x, y transverse (y = wafer normal), z = propagation. "
-            "R is active: its columns are the crystal axes X, Y, Z in lab coordinates, ε<sub>lab</sub> = R ε<sub>crystal</sub> Rᵀ. "
-            "A sequence applies its steps in order about the fixed lab axes (R = Rₙ…R₁). "
-            "Here the extra rotation is applied after the base orientation.",
-            styles={"font-size": "0.85em"})
+        conv = note(
+            "<b>Frame</b>: x, y transverse (y = wafer normal), z = propagation. R is active: its columns are the crystal axes "
+            "X, Y, Z in lab coordinates and ε<sub>lab</sub> = R ε<sub>crystal</sub> Rᵀ. Sequences compose about the fixed lab "
+            "axes (R = Rₙ…R₁); the extra rotation is applied after the cut. The preview is live; <b>Apply</b> writes it to the "
+            "input.")
         self.tab_orientation = pn.Row(
-            pn.Column(self.or_region, self.or_material, self.or_preset, pn.pane.Markdown("then rotate about lab axis"),
-                      self.or_axis, self.or_angle, self.or_custom, self.or_use_custom, self.or_wl, self.or_apply, conv,
-                      width=380, sizing_mode="fixed"),
-            pn.Column(pn.Row(self.or_axes, pn.Column(self.or_spec_md, self.or_mats_md)), self.or_index, self.or_ref_md),
+            pn.Column(
+                card("Region", pn.Row(self.or_region, self.or_material), margin=(0, 12, 12, 0)),
+                card("Crystal orientation", self.or_mode, self.or_preset, self.or_axis_lbl, self.or_axis, self.or_angle,
+                     self.or_eseq, self.or_euler_row, self.or_custom, pn.Row(self.or_apply, self.or_sweep), conv),
+                width=410, sizing_mode="fixed"),
+            pn.Column(
+                pn.Row(card("Crystal axes in the lab frame", self.or_axes),
+                       card("Tensors", self.or_wl, self.or_spec_md, self.or_mats_md)),
+                card("Principal indices", self.or_index, self.or_ref_md)),
         )
 
     def _region(self, name: str) -> dict[str, Any] | None:
         return next((r for r in M.region_list(self.cfg) if r["name"] == name), None)
+
+    def _or_visibility(self) -> None:
+        m = self.or_mode.value
+        for w in (self.or_preset, self.or_axis_lbl, self.or_axis, self.or_angle):
+            w.visible = m == "Cut + rotation"
+        self.or_eseq.visible = self.or_euler_row.visible = m == "Euler angles"
+        self.or_custom.visible = m == "Any spec"
+        self.or_sweep.disabled = m != "Cut + rotation"
 
     def _on_or_region(self, event) -> None:
         r = self._region(event.new) if event.new else None
@@ -300,20 +509,29 @@ class App:
             self._presets_for(self.or_material.value)
             ori = r.get("orientation")
             self.or_angle.value = 0.0
-            self.or_use_custom.value = False
             self.or_custom.value = ""
-            if ori is None or (isinstance(ori, str) and ori in self.or_preset.options):
-                self.or_preset.value = ori or "identity"
-            elif (isinstance(ori, dict) and list(ori) == ["sequence"] and len(ori["sequence"]) == 2
-                  and isinstance(ori["sequence"][0], str) and ori["sequence"][0] in self.or_preset.options
-                  and isinstance(ori["sequence"][1], dict) and "axis_angle" in ori["sequence"][1]
-                  and ori["sequence"][1]["axis_angle"].get("axis") in ("x", "y", "z")):
-                self.or_preset.value = ori["sequence"][0]
-                self.or_axis.value = ori["sequence"][1]["axis_angle"]["axis"]
-                self.or_angle.value = float(ori["sequence"][1]["axis_angle"]["angle_deg"])
+            self.or_mode.value = "Cut + rotation"
+            base, ang, axis = ori, None, None
+            for ax in "xyz":
+                b, a = S._rotation_step(ori, ax)
+                if a is not None:
+                    base, ang, axis = b, a, ax
+                    break
+            if base is None or (isinstance(base, str) and base in self.or_preset.options):
+                self.or_preset.value = base or "identity"
+                if ang is not None:
+                    self.or_axis.value, self.or_angle.value = axis, float(ang)
+            elif isinstance(ori, dict) and list(ori) == ["euler"] and len(ori["euler"].get("angles_deg", [])) == 3:
+                self.or_mode.value = "Euler angles"
+                seq = str(ori["euler"].get("seq", "ZXZ"))
+                if seq not in self.or_eseq.options:
+                    self.or_eseq.options = [*self.or_eseq.options, seq]
+                self.or_eseq.value = seq
+                for w, v in zip(self.or_e, ori["euler"]["angles_deg"]):
+                    w.value = float(v)
             else:
                 self.or_custom.value = yaml.safe_dump(ori, default_flow_style=True).strip()
-                self.or_use_custom.value = True
+                self.or_mode.value = "Any spec"
             wls = M.wavelengths_of(self.cfg)
             if wls:
                 self.or_wl.value = wls[len(wls) // 2]
@@ -331,26 +549,30 @@ class App:
             self.or_preset.value = "identity"
 
     def _spec_from_widgets(self) -> Any:
-        if self.or_use_custom.value and self.or_custom.value.strip():
-            return yaml.safe_load(self.or_custom.value)
+        m = self.or_mode.value
+        if m == "Any spec":
+            return yaml.safe_load(self.or_custom.value) if self.or_custom.value.strip() else None
+        if m == "Euler angles":
+            return {"euler": {"seq": self.or_eseq.value, "angles_deg": [float(w.value or 0.0) for w in self.or_e]}}
         base = None if self.or_preset.value == "identity" else self.or_preset.value
-        if abs(self.or_angle.value) < 1e-12:
+        ang = float(self.or_angle.value or 0.0)
+        if abs(ang) < 1e-12:
             return base
-        rot = {"axis_angle": {"axis": self.or_axis.value, "angle_deg": float(self.or_angle.value)}}
-        return {"sequence": [base or "identity", rot]}
+        return {"sequence": [base or "identity", {"axis_angle": {"axis": self.or_axis.value, "angle_deg": ang}}]}
 
     def _refresh_orientation(self, from_widgets: bool = False) -> None:
-        if self._syncing or not hasattr(self, "or_region"):
+        if self._syncing:
             return
         if not from_widgets and self.or_region.value:
-            # cfg changed elsewhere: reload the widgets from the region
-            self._on_or_region(type("E", (), {"new": self.or_region.value})())
+            self._on_or_region(type("E", (), {"new": self.or_region.value})())  # cfg changed elsewhere: reload widgets
             return
+        self._or_visibility()
         mat_name = self.or_material.value
         if self.lib is None or mat_name not in self.lib:
             self.or_spec_md.object = "Pick a material from the library."
             return
-        if mat_name and self.or_preset.options and self.or_preset.value not in (["identity"] + list(self.lib[mat_name].orientations)):
+        if self.or_preset.value not in (["identity"] + list(self.lib[mat_name].orientations)) or \
+                len(self.or_preset.options) != 1 + len(self.lib[mat_name].orientations):
             self._presets_for(mat_name)
         mat = self.lib[mat_name]
         try:
@@ -369,7 +591,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             eps_txt = f"ε at {wl:g} µm: {e}"
         spec_txt = yaml.safe_dump({"orientation": spec}, default_flow_style=None, sort_keys=False).strip()
-        self.or_spec_md.object = (f"**Spec written to the input**\n```yaml\n{spec_txt}\n```\n**R** (columns = crystal X, Y, Z in lab):\n"
+        self.or_spec_md.object = (f"**Spec**\n```yaml\n{spec_txt}\n```\n**R** (columns = crystal X, Y, Z in lab):\n"
                                   f"{_fmt_matrix(R)}")
         self.or_mats_md.object = eps_txt
         self.or_axes.object = P.axes_figure(R, f"{self.or_region.value}: {mat_name}")
@@ -384,7 +606,9 @@ class App:
         except Exception:  # noqa: BLE001
             pass
         refs = "; ".join(mat.references) if mat.references else "-"
-        self.or_ref_md.object = f"*{mat.description}* · class: {mat.crystal_class or '-'} · source: {mat.source or '-'} · refs: {refs}"
+        self.or_ref_md.object = (f"<div class='cx-note'><i>{html.escape(str(mat.description))}</i> · class: "
+                                 f"{mat.crystal_class or '-'} · source: {html.escape(str(mat.source or '-'))} · refs: "
+                                 f"{html.escape(refs)}</div>")
 
     def _apply_orientation(self, event=None) -> None:
         name = self.or_region.value
@@ -397,24 +621,46 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.or_spec_md.object = f"**Not applied**: {e}"
             return
-        cfg = M.set_region(self.cfg, name, material=self.or_material.value, orientation=spec)
-        self._set_cfg(cfg, source="orientation")
+        self._set_cfg(M.set_region(self.cfg, name, material=self.or_material.value, orientation=spec), source="orientation")
+
+    def _sweep_this_angle(self, event=None) -> None:
+        """Set sweep level 1 to the rotation of this region about the chosen lab axis and open the run tab."""
+        name = self.or_region.value
+        if not name:
+            return
+        base = None if self.or_preset.value == "identity" else self.or_preset.value
+        self._set_cfg(M.set_region(self.cfg, name, material=self.or_material.value, orientation=base), source="orientation")
+        path = f"@rotate/{name}/{self.or_axis.value}"
+        lv = self.ps_levels[0]
+        if path in lv["par"].options.values():
+            lv["par"].value = path
+            lv["a"].value, lv["b"].value, lv["n"].value, lv["vals"].value = 0.0, 90.0, 10, ""
+            lv["on"].value = True
+        if self.tabs is not None:
+            self.tabs.active = 3
 
     # ================================================================== 3 mesh
     def _build_mesh(self) -> None:
-        self.mesh_size = pn.widgets.FloatInput(name="Global max element size (µm)", value=0.25, step=0.01, start=1e-4, width=220)
-        self.mesh_order = pn.widgets.Select(name="Geometric order (2 = curved cells)", options=[1, 2, 3], value=1, width=220)
+        self.mesh_size = pn.widgets.FloatInput(name="Global max element size (µm)", value=0.25, step=0.01, start=1e-4, width=230)
+        self.mesh_order = pn.widgets.Select(name="Geometric order (2 = curved cells)", options=[1, 2, 3], value=1, width=230)
         for w in (self.mesh_size, self.mesh_order):
             w.param.watch(self._on_mesh_settings, "value")
-        self.mesh_btn = pn.widgets.Button(name="Generate mesh", button_type="primary", width=160)
+        self.mesh_btn = pn.widgets.Button(name="Generate mesh", button_type="primary", width=230)
         self.mesh_btn.on_click(self._start_mesh)
-        self.mesh_status = pn.pane.Markdown("Mesh not generated yet. Per-region sizes are in the **Structure** table.")
-        self.mesh_pane = pn.pane.Plotly(height=620)
-        self.mesh_stats = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, disabled=True, height=200,
-                                               layout="fit_data_stretch")
-        self.tab_mesh = pn.Row(pn.Column(self.mesh_size, self.mesh_order, self.mesh_btn, self.mesh_status, width=300,
-                                         sizing_mode="fixed"),
-                               pn.Column(self.mesh_pane, self.mesh_stats))
+        self.mesh_status = pn.pane.Markdown("Mesh not generated yet.")
+        self.mesh_tiles = pn.pane.HTML("")
+        self.dof_html = pn.pane.HTML("")
+        self.mesh_pane = pn.pane.Plotly(height=600)
+        self.mesh_stats = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, disabled=True, height=190,
+                                               layout="fit_data_stretch", theme="simple")
+        self.tab_mesh = pn.Row(
+            pn.Column(
+                card("Mesh settings", self.mesh_size, self.mesh_order, self.mesh_btn, self.mesh_status,
+                     note("Per-region and per-edge sizes are in the <b>Structure</b> table. With symmetry planes only the "
+                          "reduced domain is meshed.")),
+                card("Finite-element unknowns", self.dof_html),
+                width=330, sizing_mode="fixed"),
+            pn.Column(self.mesh_tiles, card("Mesh", self.mesh_pane), card("Per region", self.mesh_stats)))
 
     def _on_mesh_settings(self, event) -> None:
         if self._syncing:
@@ -446,7 +692,10 @@ class App:
         if not j.ok or not os.path.exists(self.mesh_path):
             self.mesh_status.object = "**Meshing failed**\n```\n" + "\n".join(j.log[-30:]) + "\n```"
             return
-        m = M.load_mesh(self.mesh_path)
+        self._show_mesh(M.load_mesh(self.mesh_path))
+        self.mesh_status.object = j.log[-1] if j.log else "Done."
+
+    def _show_mesh(self, m: dict[str, np.ndarray]) -> None:
         self.mesh_pane.object = P.mesh_figure(m)
         p, t, tags = m["points"], m["triangles"], m["cell_tags"]
         u, v = p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]]
@@ -462,10 +711,35 @@ class App:
                          "min_edge_um": float(e[s].min()), "max_edge_um": float(e[s].max()),
                          "min_quality": float(quality[s].min())})
         self.mesh_stats.value = pd.DataFrame(rows)
-        self.mesh_status.object = (f"{len(t)} triangles, {len(np.unique(t))} vertices. Quality = 4√3·area/Σedge² "
-                                   f"(1 = equilateral), worst {quality.min():.3f}.\n\n" + (j.log[-1] if j.log else ""))
+        nv = int(len(np.unique(t)))
+        self.mesh_counts = (nv, int(len(t)))
+        self.mesh_tiles.object = tiles_html([
+            ("Triangles", f"{len(t):,}"), ("Vertices", f"{nv:,}"), ("Edges", f"{nv + len(t) - 1:,}"),
+            ("Smallest edge (µm)", f"{e.min():.3g}"), ("Largest edge (µm)", f"{e.max():.3g}"),
+            ("Worst quality", f"{quality.min():.3f}"), ("Mean quality", f"{quality.mean():.3f}")])
+        self._refresh_dof_estimate()
+        self._refresh_status()
 
-    # ================================================================== 4 run & sweep
+    def _refresh_dof_estimate(self) -> None:
+        el = (self.cfg.get("solver", {}) or {}).get("element", {}) or {}
+        fam, deg = el.get("family", "N1curl"), int(el.get("degree", 2))
+        lag = deg + 1 if fam == "N2curl" else deg
+        head = f"<div class='cx-note'>Mixed space: <b>{fam}</b> degree {deg} for e<sub>t</sub> × Lagrange degree {lag} for e<sub>z</sub>."
+        if not self.mesh_counts:
+            self.dof_html.object = head + " Generate the mesh to count the unknowns.</div>"
+            return
+        d = M.dof_estimate(*self.mesh_counts, fam, deg)
+        rows = [("Transverse e_t (edge elements)", f"{d['transverse']:,}"), ("Longitudinal e_z (nodal)", f"{d['longitudinal']:,}"),
+                ("Total", f"{d['total']:,}")]
+        alt = []
+        for f2, k2 in (("N1curl", 1), ("N1curl", 2), ("N1curl", 3), ("N2curl", 1), ("N2curl", 2)):
+            if (f2, k2) != (fam, deg):
+                alt.append((f"  {f2} degree {k2}", f"{M.dof_estimate(*self.mesh_counts, f2, k2)['total']:,}"))
+        self.dof_html.object = (head + " Counts for the last generated mesh, before wall conditions; the quadratic "
+                                "eigenproblem in β is solved on this space.</div>" + kv_html(rows)
+                                + "<div class='cx-note' style='margin-top:8px'>Same mesh, other elements:</div>" + kv_html(alt))
+
+    # ================================================================== 4 run & sweeps
     def _build_run(self) -> None:
         self.sw_mode = pn.widgets.RadioButtonGroup(options=["single wavelength", "sweep"], value="single wavelength",
                                                    button_type="primary", button_style="outline")
@@ -475,48 +749,76 @@ class App:
         self.sw_n = pn.widgets.IntInput(name="Points", value=11, start=2, end=2001, width=100)
         self.sw_spacing = pn.widgets.Select(name="Spacing", options=list(SPACINGS), width=200)
         self.sw_disp = pn.widgets.Checkbox(name="Track one mode and compute dispersion (β₂…β₄, D, γ)", value=False)
-        self.sw_track = pn.widgets.IntInput(name="Mode to track (index at first point)", value=0, start=0, width=200)
+        self.sw_track = pn.widgets.IntInput(name="Mode to track", value=0, start=0, width=120)
         self.sw_cand = pn.widgets.IntInput(name="Candidates per point", value=4, start=1, width=150)
-        self.sw_ring = pn.widgets.FloatInput(name="Ring radius (µm), 0 = no resonator", value=0.0, start=0.0, step=1.0, width=220)
-        self.sw_pump = pn.widgets.FloatInput(name="Pump wavelength (µm)", value=None, step=0.01, width=180)
-        self.sw_mumax = pn.widgets.IntInput(name="µ max", value=100, start=1, width=100)
+        self.sw_ring = pn.widgets.FloatInput(name="Ring radius (µm), 0 = none", value=0.0, start=0.0, step=1.0, width=180)
+        self.sw_pump = pn.widgets.FloatInput(name="Pump wavelength (µm)", value=None, step=0.01, width=160)
+        self.sw_mumax = pn.widgets.IntInput(name="µ max", value=100, start=1, width=90)
         self.so_modes = pn.widgets.IntInput(name="Modes per wavelength", value=4, start=1, end=200, width=150)
-        self.so_family = pn.widgets.Select(name="Element", options=["N1curl", "N2curl"], width=120)
-        self.so_degree = pn.widgets.IntSlider(name="Degree", start=1, end=4, value=2, width=180)
+        self.so_family = pn.widgets.Select(name="Element", options=["N1curl", "N2curl"], width=110)
+        self.so_degree = pn.widgets.IntSlider(name="Degree", start=1, end=4, value=2, width=130)
         self.so_target = pn.widgets.FloatInput(name="n target (blank = max index)", value=None, step=0.01, width=200)
         self.so_bc = pn.widgets.Select(name="Outer boundary", options=["pec", "pmc"], width=120)
         self.so_ng = pn.widgets.Checkbox(name="Group index per mode", value=True)
-        self.so_fields = pn.widgets.Checkbox(name="Save sampled fields", value=True)
+        self.so_fields = pn.widgets.Checkbox(name="Save sampled fields (every wavelength and every sweep point)", value=True)
         self.so_nx = pn.widgets.IntInput(name="Field grid nx", value=161, start=2, width=110)
         self.so_ny = pn.widgets.IntInput(name="ny", value=101, start=2, width=110)
         self._form_widgets = [self.sw_mode, self.sw_wl, self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing, self.sw_disp,
                               self.sw_track, self.sw_cand, self.sw_ring, self.sw_pump, self.sw_mumax, self.so_modes,
                               self.so_family, self.so_degree, self.so_target, self.so_bc, self.so_ng, self.so_fields,
-                              self.so_nx, self.so_ny]
+                              self.so_nx, self.so_ny, self.sym_x, self.sym_y]
         for w in self._form_widgets:
             w.param.watch(self._on_forms, "value")
-        self.sweep_preview = pn.pane.Markdown("")
-        self.sw_disp_head = pn.pane.Markdown("### Dispersion (tracked mode)")
-        self.sw_disp_note = pn.pane.Markdown(
-            "Dispersion runs need a uniform-in-wavelength sweep; derivatives and D<sub>int</sub> are "
-            "computed by the solver. Fields are not saved in dispersion runs.", styles={"font-size": "0.85em"})
-        self.run_btn = pn.widgets.Button(name="Run", button_type="success", width=120)
+        self.sweep_preview = pn.pane.HTML("")
+        self.sw_disp_note = note("Dispersion runs need a sweep uniform in wavelength; derivatives and D<sub>int</sub> are "
+                                 "computed by the solver. With fields enabled, the tracked mode is saved at every wavelength.")
+        # cascaded parameter sweeps: up to N_LEVELS nested loops over any numeric input
+        self.ps_levels: list[dict[str, Any]] = []
+        level_rows = []
+        for i in range(N_LEVELS):
+            lv = {
+                "on": pn.widgets.Checkbox(name=("Sweep a parameter" if i == 0 else f"Nested level {i + 1}"), value=False,
+                                          width=140, align="end"),
+                "par": pn.widgets.Select(name="Parameter" + (" (outer loop)" if i == 0 else " (inner loop)"), options={},
+                                         width=250),
+                "a": pn.widgets.FloatInput(name="From", value=0.0, width=80),
+                "b": pn.widgets.FloatInput(name="To", value=90.0, width=80),
+                "n": pn.widgets.IntInput(name="Points", value=7, start=1, end=10000, width=70),
+                "vals": pn.widgets.TextInput(name="or explicit values", placeholder="0, 15, 30", width=115),
+            }
+            for w in lv.values():
+                w.param.watch(self._on_levels, "value")
+            lv["par"].param.watch(lambda e, lv=lv: self._level_defaults(lv), "value")
+            self.ps_levels.append(lv)
+            level_rows.append(pn.Row(lv["on"], lv["par"], lv["a"], lv["b"], lv["n"], lv["vals"]))
+        self.ps_summary = pn.pane.HTML("")
+        self.run_btn = pn.widgets.Button(name="Run", button_type="success", width=140, height=40)
         self.run_btn.on_click(self._start_run)
-        self.cancel_btn = pn.widgets.Button(name="Cancel", button_type="danger", width=120, disabled=True)
+        self.cancel_btn = pn.widgets.Button(name="Cancel", button_type="danger", button_style="outline", width=110,
+                                            height=40, disabled=True)
         self.cancel_btn.on_click(lambda e: self.job and self.job.cancel())
+        self.run_progress = pn.indicators.Progress(value=0, max=100, active=False, bar_color="primary", height=10,
+                                                   visible=False)
         self.run_status = pn.pane.Markdown("Idle.")
-        self.run_log = pn.pane.Markdown("", styles={"font-size": "0.85em", "overflow-y": "auto"}, height=360)
-        sweep_box = pn.Column(
-            "### Wavelengths", self.sw_mode, self.sw_wl,
-            pn.Row(self.sw_start, self.sw_stop, self.sw_n), self.sw_spacing, self.sweep_preview,
-            self.sw_disp_head, self.sw_disp, pn.Row(self.sw_track, self.sw_cand),
-            pn.Row(self.sw_ring, self.sw_pump, self.sw_mumax),
-            self.sw_disp_note, width=520, sizing_mode="fixed")
-        solver_box = pn.Column(
-            "### Solver", pn.Row(self.so_modes, self.so_target), pn.Row(self.so_family, self.so_degree, self.so_bc),
-            self.so_ng, pn.Row(self.so_fields, self.so_nx, self.so_ny),
-            "### Run", pn.Row(self.run_btn, self.cancel_btn), self.run_status, self.run_log)
-        self.tab_run = pn.Row(sweep_box, solver_box)
+        self.run_log = pn.pane.Markdown("", styles={"font-size": "0.82em", "overflow-y": "auto"}, height=330)
+        left = pn.Column(
+            card("Wavelength", self.sw_mode, self.sw_wl, pn.Row(self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing),
+                 self.sweep_preview, self.sw_disp, pn.Row(self.sw_track, self.sw_cand),
+                 pn.Row(self.sw_ring, self.sw_pump, self.sw_mumax), self.sw_disp_note),
+            card("Parameter sweeps (cascaded)", *level_rows, self.ps_summary,
+                 note("Any number in the input can be swept: crystal rotation angles, widths, heights, positions, mesh "
+                      "sizes, wavelength. Levels are nested loops (level 1 outermost), and every point runs with the "
+                      "wavelength settings above, so a point can itself be a wavelength sweep or a dispersion run. Results "
+                      "are explored in the <b>Sweeps</b> tab; a stopped sweep resumes with "
+                      "<code>capivarax batch &lt;dir&gt;</code>.")),
+        )
+        right = pn.Column(
+            card("Solver", pn.Row(self.so_modes, self.so_target), pn.Row(self.so_family, self.so_degree, self.so_bc),
+                 note("Symmetry walls are set in <b>Structure</b>; unknown counts are in <b>Mesh</b>.")),
+            card("Output", self.so_ng, self.so_fields, pn.Row(self.so_nx, self.so_ny)),
+            card("Run", pn.Row(self.run_btn, self.cancel_btn), self.run_progress, self.run_status, self.run_log),
+            width=470, sizing_mode="fixed")
+        self.tab_run = pn.Row(left, right)
 
     def _sweep_text(self, cfg: dict[str, Any]) -> str:
         wls = M.wavelengths_of(cfg)
@@ -566,12 +868,16 @@ class App:
         self.so_fields.value = bool(g)
         if g:
             self.so_nx.value, self.so_ny.value = int(g[0]), int(g[1])
+        sym = (cfg.get("geometry", {}) or {}).get("symmetry") or {}
+        sx, sy = str(sym.get("x") or "").lower(), str(sym.get("y") or "").lower()
+        self.sym_x.value = sx if sx in ("pec", "pmc") else ""
+        self.sym_y.value = sy if sy in ("pec", "pmc") else ""
         self._update_form_visibility()
 
     def _update_form_visibility(self) -> None:
         sweep = self.sw_mode.value == "sweep"
         self.sw_wl.visible = not sweep
-        for w in (self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing, self.sw_disp, self.sw_disp_head, self.sw_disp_note):
+        for w in (self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing, self.sw_disp, self.sw_disp_note):
             w.visible = sweep
         disp = sweep and self.sw_disp.value
         for w in (self.sw_track, self.sw_cand, self.sw_ring, self.sw_pump, self.sw_mumax):
@@ -579,6 +885,7 @@ class App:
         if disp:
             self.sw_spacing.value = "uniform in wavelength"
         self.sw_spacing.disabled = disp
+        self.so_nx.disabled = self.so_ny.disabled = not self.so_fields.value
 
     def _on_forms(self, event) -> None:
         if self._syncing:
@@ -629,7 +936,82 @@ class App:
             o["fields"] = {"grid": [int(self.so_nx.value), int(self.so_ny.value)]}
         else:
             o.pop("fields", None)
+        g = cfg.setdefault("geometry", {})
+        sym = {k: v for k, v in (("x", self.sym_x.value), ("y", self.sym_y.value)) if v}
+        if sym:
+            g["symmetry"] = sym
+        else:
+            g.pop("symmetry", None)
         self._set_cfg(cfg, source="forms")
+
+    # ---- cascaded sweeps
+    def _level_defaults(self, lv: dict[str, Any]) -> None:
+        """When a parameter is picked, propose a range around its present value."""
+        if self._syncing or not lv["par"].value:
+            return
+        p = lv["par"].value
+        v = S.get_param(self.cfg, p)
+        if p.startswith("@rotate/"):
+            lv["a"].value, lv["b"].value = 0.0, 90.0
+        elif v is not None and v != 0:
+            lv["a"].value, lv["b"].value = float(f"{0.8 * v:.6g}"), float(f"{1.2 * v:.6g}")
+
+    def _levels(self, quiet: bool = False) -> list[dict[str, Any]]:
+        out = []
+        for lv in getattr(self, "ps_levels", []):
+            if not lv["on"].value or not lv["par"].value:
+                continue
+            try:
+                vals = _parse_values(lv["vals"].value)
+            except ValueError:
+                if quiet:
+                    continue
+                raise ValueError(f"explicit values of {S.param_label(lv['par'].value)}: use numbers separated by commas")
+            if vals is not None:
+                out.append({"path": lv["par"].value, "values": vals})
+            else:
+                out.append({"path": lv["par"].value, "start": float(lv["a"].value), "stop": float(lv["b"].value),
+                            "num": int(lv["n"].value)})
+        return out
+
+    def _on_levels(self, event=None) -> None:
+        if self._syncing:
+            return
+        self._refresh_sweep_summary()
+        self._refresh_status()
+
+    def _refresh_sweep_summary(self) -> None:
+        for lv in self.ps_levels:
+            for k in ("par", "a", "b", "n", "vals"):
+                lv[k].disabled = not lv["on"].value
+        try:
+            levels = self._levels()
+        except ValueError as e:
+            self.ps_summary.object = f"<div class='cx-note cx-bad'>{html.escape(str(e))}</div>"
+            return
+        if not levels:
+            self.ps_summary.object = "<div class='cx-note'>No parameter sweep: <b>Run</b> does a single run.</div>"
+            self.run_btn.name = "Run"
+            return
+        counts = [len(S.level_values(lv)) for lv in levels]
+        total = int(np.prod(counts))
+        nwl = len(M.wavelengths_of(self.cfg))
+        parts = []
+        for lv, c in zip(levels, counts):
+            v = S.level_values(lv)
+            now = S.get_param(self.cfg, lv["path"])
+            parts.append(f"<b>{html.escape(S.param_label(lv['path']))}</b>: {c} values, {min(v):g} to {max(v):g}"
+                         + (f" (now {now:g})" if now is not None else ""))
+        dup = len({lv["path"] for lv in levels}) < len(levels)
+        txt = ("<div class='cx-note'>" + "<br>".join(parts) + f"<br><b>{' × '.join(map(str, counts))} = {total} points</b>, "
+               f"each with {nwl} wavelength{'s' if nwl != 1 else ''}"
+               + (" (tracked dispersion)" if "dispersion" in self.cfg else "") + f": {total * nwl} eigen-solves.")
+        if dup:
+            txt += " <span class='cx-bad'>The same parameter is used in two levels.</span>"
+        if total > 500:
+            txt += " <span class='cx-bad'>That is a large sweep.</span>"
+        self.ps_summary.object = txt + "</div>"
+        self.run_btn.name = f"Run sweep ({total})"
 
     def _start_run(self, event=None) -> None:
         if self.job and self.job.running:
@@ -638,66 +1020,159 @@ class App:
         if problems and not ("dispersion" in self.cfg and all("dispersion" in p or "wavelength" in p for p in problems)):
             self.run_status.object = "**Fix the input first:**\n" + "\n".join(f"* {p}" for p in problems)
             return
-        self.job, self.job_dir = M.start_run(self.workspace, self.cfg)
+        try:
+            levels = self._levels()
+            if levels:
+                self.job_dir = S.write_sweep(self.workspace, self.cfg, levels)
+                self.job = M.Job(["batch", self.job_dir], self.job_dir, "batch").start()
+            else:
+                self.job, self.job_dir = M.start_run(self.workspace, self.cfg)
+        except Exception as e:  # noqa: BLE001
+            self.run_status.object = f"**Could not start:** {e}"
+            return
         self.run_btn.disabled, self.cancel_btn.disabled = True, False
-        self.run_status.object = f"Running in `{self.job_dir}`"
+        self.run_progress.visible, self.run_progress.active = True, True
+        self.run_progress.value = -1 if self.job.kind == "run" else 0
+        self.run_status.object = f"Running in `{os.path.relpath(self.job_dir, self.workspace)}`"
+        self._refresh_status()
         self._run_cb = pn.state.add_periodic_callback(self._poll_run, period=500)
 
     def _poll_run(self) -> None:
-        import time
-
         j = self.job
         if j is None:
             return
         self.run_log.object = "```\n" + "\n".join(j.log[-200:]) + "\n```"
+        rel = os.path.relpath(self.job_dir, self.workspace)
         if j.running:
-            self.run_status.object = f"Running in `{self.job_dir}` ({time.time() - j.started:.0f} s)"
+            prog = ""
+            if j.kind == "batch":
+                for line in reversed(j.log):
+                    mt = re.match(r"\[(\d+)/(\d+)\]", line)
+                    if mt:
+                        i, n = int(mt.group(1)), int(mt.group(2))
+                        self.run_progress.value = int(100 * (i - 1) / n)
+                        prog = f", point {i} of {n}"
+                        break
+            self.run_status.object = f"Running in `{rel}` ({time.time() - j.started:.0f} s{prog})"
             return
         self._run_cb.stop()
         self.run_btn.disabled, self.cancel_btn.disabled = False, True
-        res = os.path.join(self.job_dir, "out", "results.json")
-        if j.ok and os.path.exists(res):
-            self.run_status.object = f"Finished in {time.time() - j.started:.0f} s. Results loaded in **Modes** and **Dispersion**."
-            self._refresh_results_list(select=res)
+        self.run_progress.active = False
+        self.run_progress.value = 100 if j.ok else 0
+        self.run_progress.visible = False
+        if j.kind == "batch":
+            if os.path.exists(os.path.join(self.job_dir, "sweep.json")):
+                self._refresh_results_list()
+                self._refresh_sweep_list(select=self.job_dir)
+                st = self.sweep.status() if self.sweep else {}
+                self.run_status.object = (
+                    f"Sweep {'finished' if j.ok else 'stopped'} after {time.time() - j.started:.0f} s: "
+                    f"{st.get('done', 0)} of {st.get('points', 0)} points done"
+                    + (f", {st['failed']} failed" if st.get("failed") else "") + ". Open the **Sweeps** tab.")
         else:
-            self.run_status.object = f"**Run failed or was cancelled** (exit code {j.returncode}). Log below."
+            res = os.path.join(self.job_dir, "out", "results.json")
+            if j.ok and os.path.exists(res):
+                self.run_status.object = (f"Finished in {time.time() - j.started:.0f} s. Results are loaded in **Modes** "
+                                          "and **Dispersion**.")
+                self._refresh_results_list(select=res)
+            else:
+                self.run_status.object = f"**Run failed or was cancelled** (exit code {j.returncode}). Log below."
+        self._refresh_status()
 
     # ================================================================== 5 modes
     def _build_modes(self) -> None:
-        self.res_select = pn.widgets.Select(name="Results in workspace", options={}, width=520)
+        self.res_select = pn.widgets.Select(name="Results in the workspace (newest first)", options={}, width=560)
         self.res_select.param.watch(lambda e: e.new and self._load_results(e.new), "value")
-        refresh = pn.widgets.Button(name="Refresh", width=90)
+        refresh = pn.widgets.Button(name="Refresh", width=90, align="end")
         refresh.on_click(lambda e: self._refresh_results_list())
-        self.res_path = pn.widgets.TextInput(name="Or a path to results.json (or its directory)", width=520)
-        load = pn.widgets.Button(name="Load", width=90, button_type="primary")
+        self.res_path = pn.widgets.TextInput(name="or a path to results.json / its directory", width=380)
+        load = pn.widgets.Button(name="Load", width=80, button_type="primary", align="end")
         load.on_click(lambda e: self._load_results(self.res_path.value.strip()))
-        self.res_upload = pn.widgets.FileInput(accept=".json", multiple=False, width=260)
+        self.res_upload = pn.widgets.FileInput(accept=".json", multiple=False, width=230, align="end")
         self.res_upload.param.watch(self._on_res_upload, "value")
         self.res_summary = pn.pane.Markdown("No results loaded.")
-        self.mode_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, disabled=True, selectable=1, height=300,
-                                               layout="fit_data_stretch", pagination=None)
-        self.mode_table.param.watch(self._on_mode_select, "selection")
-        self.f_quantity = pn.widgets.Select(name="Quantity", options=M.FIELD_QUANTITIES, value="|E|^2", width=140)
-        self.f_part = pn.widgets.Select(name="Part", options={"abs": "abs", "real, phase-aligned": "aligned", "real": "real",
-                                                              "imag": "imag", "phase": "phase"}, value="abs", width=170)
-        self.f_arrows = pn.widgets.Checkbox(name="Eₜ arrows", value=False)
-        self.f_stride = pn.widgets.IntInput(name="arrow spacing", value=8, start=1, width=110)
-        self.f_outline = pn.widgets.Checkbox(name="region outlines", value=True)
-        for w in (self.f_quantity, self.f_part, self.f_arrows, self.f_stride, self.f_outline):
+        self.res_tiles = pn.pane.HTML("")
+        self.res_info = pn.pane.HTML("")
+        self.mode_tiles = pn.pane.HTML("")
+        self.mode_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, disabled=True, selectable=1, height=290,
+                                               layout="fit_data_stretch", pagination=None, theme="simple")
+        self.mode_table.param.watch(lambda e: self._on_mode_select(), "selection")
+        # ---- field viewer controls
+        self.f_preset = pn.widgets.Select(name="Quantity", options=list(FIELD_PRESETS), value="|E|²", width=300)
+        self.f_expr = pn.widgets.TextInput(name="Expression (edit freely)", value="E2", width=300)
+        self.f_part = pn.widgets.Select(name="Part of a complex result", options=PART_OPTIONS, value="aligned", width=300)
+        self.f_modeb = pn.widgets.Select(name="Second mode B (fields with suffix _b)", options={"none": -1}, value=-1,
+                                         width=300)
+        self.f_cmap = pn.widgets.Select(name="Colour map", options=["auto", *P.COLORMAPS], value="auto", width=140)
+        self.f_scale = pn.widgets.RadioButtonGroup(options=["linear", "dB"], value="linear", button_type="primary",
+                                                   button_style="outline", width=140, align="end")
+        self.f_min = pn.widgets.FloatInput(name="Scale min", value=None, width=95, placeholder="auto")
+        self.f_max = pn.widgets.FloatInput(name="Scale max", value=None, width=95, placeholder="auto")
+        self.f_floor = pn.widgets.FloatInput(name="dB floor", value=-40.0, step=5, end=-1, width=95)
+        self.f_sym = pn.widgets.Checkbox(name="symmetric about 0", value=False, width=140)
+        self.f_norm = pn.widgets.Checkbox(name="normalise to peak", value=False, width=140)
+        self.f_smooth = pn.widgets.Checkbox(name="interpolate", value=False, width=140)
+        self.f_outline = pn.widgets.Checkbox(name="region outlines", value=True, width=140)
+        self.f_arrows = pn.widgets.Checkbox(name="Eₜ arrows", value=False, width=140)
+        self.f_stride = pn.widgets.IntInput(name="Arrow spacing", value=8, start=1, width=95)
+        self.f_unfold = pn.widgets.Checkbox(name="mirror to full section", value=True, width=160)
+        self.f_win = [pn.widgets.FloatInput(name=n, value=None, width=68, placeholder="auto")
+                      for n in ("x min", "x max", "y min", "y max")]
+        self.f_cuts = pn.widgets.Checkbox(name="line cuts", value=True, width=140)
+        self.f_cx = pn.widgets.FloatInput(name="Cut at x (µm)", value=None, width=140, placeholder="peak")
+        self.f_cy = pn.widgets.FloatInput(name="Cut at y (µm)", value=None, width=140, placeholder="peak")
+        self.f_comp = pn.widgets.Checkbox(name="all six components", value=True, width=160)
+        self.f_preset.param.watch(self._on_preset, "value")
+        self.f_expr.param.watch(self._on_expr, "value")
+        for w in (self.f_part, self.f_modeb, self.f_cmap, self.f_scale, self.f_min, self.f_max, self.f_floor, self.f_sym,
+                  self.f_norm, self.f_smooth, self.f_outline, self.f_arrows, self.f_stride, self.f_unfold, *self.f_win,
+                  self.f_cuts, self.f_cx, self.f_cy, self.f_comp):
             w.param.watch(lambda e: self._show_field(), "value")
         self.field_pane = pn.pane.Plotly(height=560)
+        self.cuts_pane = pn.pane.Plotly(height=280)
         self.comp_pane = pn.pane.Plotly(height=330)
-        self.field_msg = pn.pane.Markdown("")
+        self.field_msg = pn.pane.Alert("", alert_type="light", visible=False, margin=(0, 0, 6, 0))
+        self.field_stats = pn.pane.HTML("")
         self.region_eps = pn.pane.Markdown("", styles={"font-size": "0.85em"})
+        fn_help = note("Names: <code>Ex Ey Ez Hx Hy Hz</code> (complex, H as Z₀H), <code>E2</code>, <code>H2</code>, "
+                       "<code>Sz</code>, <code>x</code>, <code>y</code>; the same with <code>_b</code> for mode B. "
+                       "Operators <code>+ - * / **</code>; functions <code>abs real imag conj angle sqrt exp log log10 sin "
+                       "cos arctan2 maximum minimum sign</code>. Example: <code>abs(Ex)**2 - abs(Ey)**2</code>, "
+                       "<code>real(Ex*conj(Ex_b))</code>.")
+        controls = pn.Column(
+            card("What to plot", self.f_preset, self.f_expr, self.f_part, self.f_modeb, fn_help),
+            card("Colour scale", pn.Row(self.f_cmap, self.f_scale), pn.Row(self.f_min, self.f_max, self.f_floor),
+                 pn.Row(self.f_sym, self.f_norm)),
+            card("View", pn.Row(*self.f_win), pn.Row(self.f_outline, self.f_smooth), pn.Row(self.f_arrows, self.f_stride),
+                 pn.Row(self.f_unfold, self.f_comp), self.f_cuts, pn.Row(self.f_cx, self.f_cy)),
+            width=350, sizing_mode="fixed")
         self.tab_modes = pn.Column(
-            pn.Row(self.res_select, refresh), pn.Row(self.res_path, load, pn.Column("or upload results.json", self.res_upload)),
-            self.res_summary, self.mode_table,
-            pn.Row(self.f_quantity, self.f_part, self.f_arrows, self.f_stride, self.f_outline),
-            self.field_msg, self.field_pane, self.comp_pane, self.region_eps)
+            card("Results", pn.Row(self.res_select, refresh), pn.Row(self.res_path, load, self.res_upload), self.res_summary),
+            self.res_tiles,
+            pn.Row(card("Modes (click a row)", self.mode_table),
+                   card("Discretisation and solver", self.res_info, width=400, sizing_mode="fixed")),
+            self.mode_tiles,
+            pn.Row(controls,
+                   pn.Column(card("Field", self.field_msg, self.field_pane, self.field_stats),
+                             card("Line cuts", self.cuts_pane), card("Components", self.comp_pane),
+                             card("Region tensors of this solve", self.region_eps))))
 
     def _refresh_results_list(self, select: str | None = None) -> None:
         paths = M.find_results(self.workspace)
-        opts = {os.path.relpath(p, self.workspace): p for p in paths}
+        labels: dict[str, str] = {}
+        for sd in S.find_sweeps(self.workspace):
+            try:
+                sw = S.SweepResults(sd)
+            except Exception:  # noqa: BLE001
+                continue
+            for pt in sw.meta["points"]:
+                labels[sw.point_results(pt["index"])] = (
+                    f"{os.path.basename(sd)} · point {pt['index']}: "
+                    + ", ".join(f"{lab} = {v:g}" for lab, v in zip(sw.labels, pt["values"])))
+        opts = {}
+        for p in paths:
+            d = os.path.dirname(p)
+            opts[labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)] = p
         self.res_select.options = opts
         if select:
             self.res_select.value = select
@@ -727,73 +1202,193 @@ class App:
             return
         r = self.results
         self.res_summary.object = r.summary() + f"\n\n`{r.path}`"
+        m = r.data.get("mesh", {})
+        el = m.get("element", {})
+        tl = []
+        if m.get("num_dofs"):
+            tl.append(("Degrees of freedom", f"{m['num_dofs']:,}"))
+        if m.get("num_cells"):
+            tl.append(("Triangles", f"{m['num_cells']:,}"))
+        if el:
+            tl.append(("Element", f"{el.get('family', '')} {el.get('degree', '')}"))
+        if r.symmetry:
+            tl.append(("Domain solved", f"1/{r.symmetry['factor']}"))
         df = pd.DataFrame(r.mode_rows())
+        tl.append(("Modes", str(len(df))))
+        if "elapsed_s" in r.data:
+            tl.append(("Run time", f"{r.data['elapsed_s']:.1f} s"))
+        self.res_tiles.object = tiles_html(tl)
+        self.res_info.object = kv_html(r.info_rows()) if r.info_rows() else "<div class='cx-note'>No solver information.</div>"
         first = [c for c in ("solve", "mode", "wavelength_um", "neff", "neff_imag", "group_index", "te_fraction",
                              "loss_dB_per_cm", "effective_area_um2", "beta2_ps2_per_km", "D_ps_per_nm_km") if c in df]
         drop = [c for c in df.columns if c in ("field_file",)]
         df = df[first + [c for c in df.columns if c not in first and c not in drop]]
-        self.mode_table.value = df
-        self.mode_table.formatters = {c: NumberFormatter(format=_num_format(c)) for c in df.columns if df[c].dtype.kind == "f"}
-        self.mode_table.selection = [0] if len(df) else []
-        self._show_field()
+        self._syncing = True
+        try:
+            self.mode_table.value = df
+            self.mode_table.formatters = {c: NumberFormatter(format=_num_format(c)) for c in df.columns if df[c].dtype.kind == "f"}
+            opts = {"none": -1}
+            for i, row in df.iterrows():
+                opts[f"λ = {row.get('wavelength_um', float('nan')):g} µm, mode {int(row['mode'])}, "
+                     f"n_eff = {row.get('neff', float('nan')):.5f}"] = int(i)
+            self.f_modeb.options = opts
+            self.f_modeb.value = -1
+            self.f_unfold.disabled = r.symmetry is None
+            self.mode_table.selection = [0] if len(df) else []
+        finally:
+            self._syncing = False
+        self._on_mode_select()
         self._update_dispersion()
+        self._refresh_status()
 
-    def _on_mode_select(self, event) -> None:
+    def _on_mode_select(self) -> None:
+        if self._syncing:
+            return
+        r = self.results
+        if r is None or not self.mode_table.selection:
+            self.mode_tiles.object = ""
+            return
+        row = self.mode_table.value.iloc[self.mode_table.selection[0]]
+
+        def val(k: str) -> float | None:
+            v = row.get(k)
+            return float(v) if v is not None and isinstance(v, (int, float, np.floating)) and np.isfinite(v) else None
+
+        tl = [("Mode", f"{int(row['mode'])} at {row.get('wavelength_um', float('nan')):g} µm")]
+        for k, lab, fmt in (("neff", "n_eff", "{:.6f}"), ("group_index", "n_g", "{:.5f}"),
+                            ("te_fraction", "TE fraction", "{:.3f}"), ("effective_area_um2", "A_eff (µm²)", "{:.4g}"),
+                            ("loss_dB_per_cm", "Loss (dB/cm)", "{:.3g}"), ("beta2_ps2_per_km", "β₂ (ps²/km)", "{:.4g}"),
+                            ("D_ps_per_nm_km", "D (ps/nm/km)", "{:.4g}"), ("gamma_per_W_per_m", "γ (1/W/m)", "{:.4g}"),
+                            ("residual", "Residual", "{:.1e}")):
+            if val(k) is not None:
+                tl.append((lab, fmt.format(val(k))))
+        self.mode_tiles.object = tiles_html(tl)
         self._show_field()
+
+    def _on_preset(self, event) -> None:
+        e = FIELD_PRESETS.get(event.new)
+        if e is not None and self.f_expr.value != e:
+            self.f_expr.value = e  # triggers _on_expr
+
+    def _on_expr(self, event) -> None:
+        match = next((k for k, v in FIELD_PRESETS.items() if v == event.new.strip()), "custom expression")
+        if self.f_preset.value != match:
+            self._syncing = True
+            try:
+                self.f_preset.value = match
+            finally:
+                self._syncing = False
+        self._show_field()
+
+    def _field_error(self, msg: str, kind: str = "warning") -> None:
+        self.field_msg.object, self.field_msg.alert_type, self.field_msg.visible = msg, kind, True
 
     def _show_field(self) -> None:
         r = self.results
-        if r is None or not self.mode_table.selection:
+        if self._syncing or r is None or not self.mode_table.selection:
             return
-        row = self.mode_table.value.iloc[self.mode_table.selection[0]]
+        df = self.mode_table.value
+        row = df.iloc[self.mode_table.selection[0]]
         si, mi = int(row["solve"]), int(row["mode"])
-        self.f_part.disabled = self.f_quantity.value in FIELD_PARTS
         regs = r.regions(si) if r.solves else []
         if regs:
             lines = []
             for g in regs:
                 e = np.asarray(g["eps_lab_real"]) + 1j * np.asarray(g["eps_lab_imag"])
+                off = np.abs(e - np.diag(np.diag(e))).max()
                 lines.append(f"**{g['name']}** ({g['material']}, orientation {g.get('orientation') or 'identity'}): "
                              f"diag ε<sub>lab</sub> = {', '.join(f'{v.real:.5f}' for v in np.diag(e))}"
-                             + (f", off-diag max {np.abs(e - np.diag(np.diag(e))).max():.2e}" if np.abs(e - np.diag(np.diag(e))).max() > 1e-12 else ""))
+                             + (f", off-diagonal max {off:.2e}" if off > 1e-12 else ""))
             self.region_eps.object = "\n\n".join(lines)
-        ff = r.field_file(si, mi)
-        if not ff or not os.path.exists(ff):
-            self.field_msg.object = ("No sampled fields for this mode (enable *Save sampled fields* before running; "
-                                     "dispersion runs do not save fields).")
-            self.field_pane.object = None
-            self.comp_pane.object = None
+        unfold = bool(self.f_unfold.value)
+        f = r.fields(si, mi, unfold=unfold)
+        if f is None:
+            self._field_error("No sampled fields for this mode. Enable *Save sampled fields* before running.", "light")
+            self.field_pane.object = self.cuts_pane.object = self.comp_pane.object = None
+            self.field_pane.visible = self.cuts_pane.visible = self.comp_pane.visible = False
+            self.field_stats.object = ""
             return
-        f = M.load_fields(ff)
-        wl = row.get("wavelength_um", np.nan)
-        title = f"mode {mi} at {wl:g} µm: n_eff = {row.get('neff', np.nan):.6f}"
-        if "group_index" in row and np.isfinite(row["group_index"]):
-            title += f", n_g = {row['group_index']:.5f}"
-        if "te_fraction" in row:
-            title += f", TE fraction {row['te_fraction']:.3f}"
-        self.field_msg.object = ""
-        self.field_pane.object = P.field_figure(f, self.f_quantity.value, self.f_part.value, title, arrows=self.f_arrows.value,
-                                                outlines=self.f_outline.value, arrow_stride=self.f_stride.value)
-        self.comp_pane.object = P.field_components_figure(f)
+        fb = None
+        if self.f_modeb.value is not None and self.f_modeb.value >= 0 and self.f_modeb.value < len(df):
+            rb = df.iloc[self.f_modeb.value]
+            fb = r.fields(int(rb["solve"]), int(rb["mode"]), unfold=unfold)
+        expression = (self.f_expr.value or "").strip() or "E2"
+        try:
+            z = X.evaluate(expression, f, fb)
+        except X.ExpressionError as e:
+            self._field_error(f"**Expression**: {e}")
+            return
+        except Exception as e:  # noqa: BLE001
+            self._field_error(f"**Expression**: {type(e).__name__}: {e}")
+            return
+        self.field_msg.visible = False
+        self.field_pane.visible = True
+        is_complex = np.iscomplexobj(z) and np.abs(np.imag(z)).max() > 1e-14 * max(np.abs(z).max(), 1e-300)
+        self.f_part.disabled = not is_complex
+        label = expression if len(expression) <= 28 else expression[:25] + "…"
+        if is_complex:
+            part = self.f_part.value
+            z = PART_FUN[part](z)
+            label = {"aligned": "Re", "abs": "abs", "real": "Re", "imag": "Im", "phase": "arg"}[part] + f"({label})"
+        z = np.real(z).astype(float)
+        title = f"mode {mi} at {row.get('wavelength_um', float('nan')):g} µm, n_eff = {row.get('neff', float('nan')):.6f}"
+        win = tuple(w.value for w in self.f_win)
+        zz = np.where(np.isfinite(z), z, 0.0)
+        j, i = np.unravel_index(np.argmax(np.abs(zz)), zz.shape)
+        cx = self.f_cx.value if self.f_cx.value is not None else float(f["x"][i])
+        cy = self.f_cy.value if self.f_cy.value is not None else float(f["y"][j])
+        cuts = bool(self.f_cuts.value)
+        cmap = None if self.f_cmap.value == "auto" else self.f_cmap.value
+        if cmap is None and is_complex and self.f_part.value == "phase":
+            cmap = "Twilight"
+        self.f_floor.disabled = self.f_scale.value != "dB"
+        self.f_sym.disabled = self.f_norm.disabled = self.f_scale.value == "dB"
+        try:
+            self.field_pane.object = P.image_figure(
+                f, z, label=label, title=title, cmap=cmap, scale=self.f_scale.value, zmin=self.f_min.value,
+                zmax=self.f_max.value, symmetric=bool(self.f_sym.value), normalise=bool(self.f_norm.value),
+                db_floor=float(self.f_floor.value or -40.0), smooth=bool(self.f_smooth.value),
+                outlines=bool(self.f_outline.value), arrows=bool(self.f_arrows.value),
+                arrow_stride=int(self.f_stride.value or 8), window=win if any(v is not None for v in win) else None,
+                cut_x=cx if cuts else None, cut_y=cy if cuts else None)
+        except Exception as e:  # noqa: BLE001
+            self._field_error(f"**Plot**: {type(e).__name__}: {e}")
+            return
+        self.cuts_pane.visible = cuts
+        if cuts:
+            self.cuts_pane.object = P.cuts_figure(f, z, cx, cy, label=label)
+        self.comp_pane.visible = bool(self.f_comp.value)
+        if self.f_comp.value:
+            self.comp_pane.object = P.field_components_figure(f)
+        integral = float(_trapz(_trapz(zz, f["x"], axis=1), f["y"]))
+        self.field_stats.object = kv_html([
+            ("min", f"{np.nanmin(z):.5g}"), ("max", f"{np.nanmax(z):.5g}"),
+            ("peak |value| at (x, y)", f"({f['x'][i]:.4g}, {f['y'][j]:.4g}) µm"),
+            ("∫ value dA over the sampled window (µm² × units)", f"{integral:.6g}"),
+            ("grid", f"{len(f['x'])} × {len(f['y'])}" + (", mirrored from the reduced domain" if r.symmetry and unfold else "")),
+        ])
 
     # ================================================================== 6 dispersion
     def _build_dispersion(self) -> None:
-        self.d_x = pn.widgets.RadioButtonGroup(name="x axis", options={"wavelength": "wavelength_um", "frequency": "frequency_THz"},
-                                               value="wavelength_um", button_type="primary", button_style="outline")
-        self.d_y1 = pn.widgets.Select(name="Left plot", options=["neff"], width=220)
-        self.d_y2 = pn.widgets.Select(name="Right plot", options=["neff"], width=220)
-        self.d_branches = pn.widgets.MultiChoice(name="Modes / branches", options=[], width=500)
+        self.d_x = pn.widgets.RadioButtonGroup(options={"wavelength": "wavelength_um", "frequency": "frequency_THz"},
+                                               value="wavelength_um", button_type="primary", button_style="outline",
+                                               width=220, align="end")
+        self.d_y1 = pn.widgets.Select(name="Left plot", options=["neff"], width=230)
+        self.d_y2 = pn.widgets.Select(name="Right plot", options=["neff"], width=230)
+        self.d_branches = pn.widgets.MultiChoice(name="Modes / branches", options=[], width=520)
         for w in (self.d_x, self.d_y1, self.d_y2, self.d_branches):
             w.param.watch(lambda e: self._plot_dispersion(), "value")
-        self.d_fig1 = pn.pane.Plotly(height=480)
-        self.d_fig2 = pn.pane.Plotly(height=480)
-        self.d_dint = pn.pane.Plotly(height=480, visible=False)
-        self.d_note = pn.pane.Markdown("")
+        self.d_fig1 = pn.pane.Plotly(height=470)
+        self.d_fig2 = pn.pane.Plotly(height=470)
+        self.d_dint = pn.pane.Plotly(height=470)
+        self.d_dint_card = card("Integrated dispersion of the resonator", self.d_dint, visible=False)
+        self.d_note = pn.pane.Markdown("Load results from a wavelength sweep to see dispersion curves.")
         self.d_csv = pn.widgets.FileDownload(callback=self._dispersion_csv, filename="dispersion.csv", label="Download CSV",
-                                             width=160)
+                                             width=160, align="end")
         self.tab_dispersion = pn.Column(
-            pn.Row(self.d_x, self.d_y1, self.d_y2, self.d_csv), self.d_branches, self.d_note,
-            pn.Row(self.d_fig1, self.d_fig2), self.d_dint)
+            card("Curves of the loaded results", pn.Row(self.d_x, self.d_y1, self.d_y2, self.d_csv), self.d_branches,
+                 self.d_note),
+            pn.Row(card("", self.d_fig1), card("", self.d_fig2)), self.d_dint_card)
 
     def _update_dispersion(self) -> None:
         r = self.results
@@ -819,9 +1414,9 @@ class App:
             self.d_note.object = ("Untracked sweep: points are grouped by mode index at each wavelength, which can swap at "
                                   "crossings. Enable *Track one mode and compute dispersion* for β₂, D and γ.")
         else:
-            self.d_note.object = "Single wavelength: run a sweep to see dispersion curves."
+            self.d_note.object = "Single wavelength: run a wavelength sweep to see dispersion curves."
         res = r.resonator()
-        self.d_dint.visible = res is not None
+        self.d_dint_card.visible = res is not None
         if res is not None:
             self.d_dint.object = P.dint_figure(res)
         self._plot_dispersion()
@@ -846,22 +1441,144 @@ class App:
             frames.append(df)
         return io.StringIO(pd.concat(frames).to_csv(index=False) if frames else "")
 
+    # ================================================================== 7 sweeps explorer
+    def _build_sweeps(self) -> None:
+        self.x_select = pn.widgets.Select(name="Parameter sweeps in the workspace (newest first)", options={}, width=520)
+        self.x_select.param.watch(lambda e: e.new and self._load_sweep(e.new), "value")
+        refresh = pn.widgets.Button(name="Refresh", width=90, align="end")
+        refresh.on_click(lambda e: self._refresh_sweep_list(reload=True))
+        self.x_summary = pn.pane.Markdown("No parameter sweep yet. Set one up in **Run & sweeps**.")
+        self.x_x = pn.widgets.Select(name="x axis", options=[], width=250)
+        self.x_y = pn.widgets.Select(name="y axis", options=[], width=250)
+        self.x_by = pn.widgets.Select(name="One curve per", options=["(nothing)"], width=250)
+        self.x_fix = [pn.widgets.Select(name=f"fix {i}", options=["all"], value="all", width=200, visible=False)
+                      for i in range(N_LEVELS + 2)]
+        for w in (self.x_x, self.x_y, self.x_by, *self.x_fix):
+            w.param.watch(lambda e: self._plot_sweep(), "value")
+        self.x_fig = pn.pane.Plotly(height=520)
+        self.x_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, disabled=True, selectable=1, height=330,
+                                            layout="fit_data_stretch", pagination="local", page_size=15, theme="simple")
+        self.x_open = pn.widgets.Button(name="Open selected point in Modes", button_type="primary", width=240)
+        self.x_open.on_click(self._open_sweep_point)
+        self.x_csv = pn.widgets.FileDownload(callback=self._sweep_csv, filename="sweep.csv", label="Download CSV", width=160)
+        self.tab_sweeps = pn.Column(
+            card("Parameter sweep", pn.Row(self.x_select, refresh), self.x_summary),
+            card("Plot", pn.Row(self.x_x, self.x_y, self.x_by), pn.Row(*self.x_fix), self.x_fig),
+            card("Points shown (one row per point, wavelength and mode)", self.x_table, pn.Row(self.x_open, self.x_csv),
+                 note("Fields of any point are saved if <b>Save sampled fields</b> was on: select a row and open it in "
+                      "<b>Modes</b>.")))
+
+    def _refresh_sweep_list(self, select: str | None = None, reload: bool = False) -> None:
+        dirs = S.find_sweeps(self.workspace)
+        self.x_select.options = {os.path.basename(d): d for d in dirs}
+        target = select or (self.x_select.value if self.x_select.value in dirs else (dirs[0] if dirs else None))
+        if target:
+            same = self.x_select.value == target
+            self.x_select.value = target
+            if same or reload or self.sweep is None:
+                self._load_sweep(target)
+
+    def _load_sweep(self, path: str) -> None:
+        try:
+            self.sweep = S.SweepResults(path)
+            self.sweep_rows = self.sweep.rows()
+        except Exception as e:  # noqa: BLE001
+            self.x_summary.object = f"**Could not load** `{path}`: {e}"
+            return
+        sw, rows = self.sweep, self.sweep_rows
+        self.x_summary.object = sw.summary() + f"\n\n`{sw.dir}`"
+        if not rows:
+            self.x_fig.object = None
+            self.x_table.value = pd.DataFrame()
+            return
+        df = pd.DataFrame(rows)
+        num = [c for c in df.columns if df[c].dtype.kind in "fi" and c not in ("point",)]
+        dims = list(sw.labels) + [c for c in ("wavelength_um", "mode") if c in df and df[c].nunique() > 1]
+        self._x_dims = dims
+        self._syncing = True
+        try:
+            xs = dims + [c for c in ("frequency_THz",) if c in df and df[c].nunique() > 1]
+            self.x_x.options = xs
+            self.x_x.value = sw.labels[-1] if df[sw.labels[-1]].nunique() > 1 else xs[0]
+            ys = [c for c in num if c not in sw.labels and c not in ("mode", "wavelength_um", "frequency_THz", "k0_per_um")]
+            self.x_y.options = ys
+            self.x_y.value = "neff" if "neff" in ys else (ys[0] if ys else None)
+            self.x_by.options = ["(nothing)", *dims]
+            others = [d for d in dims if d != self.x_x.value]
+            self.x_by.value = "mode" if "mode" in others else (others[0] if others else "(nothing)")
+            for w in self.x_fix:
+                w.visible = False
+            for w, d in zip(self.x_fix, dims):
+                vals = sorted(df[d].dropna().unique().tolist())
+                w.name = f"{P.label(d)} ="
+                w.options = {"all": "all", **{f"{v:g}": v for v in vals}}
+                w.value = "all"
+        finally:
+            self._syncing = False
+        self._plot_sweep()
+
+    def _sweep_filtered(self) -> pd.DataFrame:
+        df = pd.DataFrame(self.sweep_rows)
+        if df.empty:
+            return df
+        used = {self.x_x.value, self.x_by.value}
+        if self.x_x.value == "frequency_THz":
+            used.add("wavelength_um")
+        for w, d in zip(self.x_fix, getattr(self, "_x_dims", [])):
+            w.visible = d not in used
+            if w.visible and w.value != "all":
+                df = df[np.isclose(df[d].astype(float), float(w.value))]
+        return df
+
+    def _plot_sweep(self) -> None:
+        if self._syncing or self.sweep is None or not self.sweep_rows:
+            return
+        df = self._sweep_filtered()
+        x = self.x_x.value
+        by = None if self.x_by.value in (None, "(nothing)") or self.x_by.value == x else self.x_by.value
+        # every dimension that is neither the x axis nor fixed to one value separates curves
+        skip = {x, "wavelength_um" if x == "frequency_THz" else x}
+        free = [d for d in getattr(self, "_x_dims", []) if d not in skip and d in df and df[d].nunique() > 1]
+        keys = ([by] if by else []) + [d for d in free if d != by]
+        if x and self.x_y.value and not df.empty:
+            rows = df.to_dict("records")
+            if len(keys) == 1:
+                group = keys[0]
+            elif keys:
+                group = "curve"
+                for r in rows:
+                    r["curve"] = ", ".join(f"{P.label(k)} = {r[k]:g}" for k in keys)
+            else:
+                group = None
+            self.x_fig.object = P.sweep_figure(rows, x, self.x_y.value, group, title=self.sweep.name)
+        self.x_table.value = df.reset_index(drop=True)
+        self.x_table.formatters = {c: NumberFormatter(format=_num_format(c)) for c in df.columns
+                                   if df[c].dtype.kind == "f" and c not in self.sweep.labels}
+
+    def _open_sweep_point(self, event=None) -> None:
+        if self.sweep is None or not self.x_table.selection:
+            return
+        row = self.x_table.value.iloc[self.x_table.selection[0]]
+        p = self.sweep.point_results(int(row["point"]))
+        if os.path.exists(p):
+            self._refresh_results_list(select=p)
+            if self.tabs is not None:
+                self.tabs.active = 4
+
+    def _sweep_csv(self):
+        return io.StringIO(self._sweep_filtered().to_csv(index=False) if self.sweep_rows else "")
+
     # ================================================================== layout
     def view(self) -> pn.template.FastListTemplate:
         self.tabs = pn.Tabs(
             ("Structure", self.tab_structure), ("Materials & orientation", self.tab_orientation), ("Mesh", self.tab_mesh),
-            ("Run & sweep", self.tab_run), ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion),
-            dynamic=False)
-        side = pn.Column(
-            pn.pane.Markdown(
-                f"**Workspace**\n\n`{self.workspace}`\n\nRuns are saved under `runs/` with their `input.yaml`, so each "
-                "can be repeated with `capivarax run input.yaml`.\n\n"
-                "**Workflow**: Structure → Materials & orientation → Mesh → Run & sweep → Modes → Dispersion."),
-            width=260)
+            ("Run & sweeps", self.tab_run), ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion),
+            ("Sweeps", self.tab_sweeps), dynamic=False)
         from .. import __version__
 
-        return pn.template.FastListTemplate(title=f"capivarax {__version__}", main=[self.tabs], sidebar=[side],
-                                            sidebar_width=280, accent="#4C78A8", header_background="#2F4858")
+        return pn.template.FastListTemplate(
+            title=f"capivarax {__version__}", main=[self.tabs], sidebar=[self.status], sidebar_width=290,
+            accent=ACCENT, header_background=NAVY, theme_toggle=False, main_layout=None, raw_css=[RAW_CSS])
 
 
 def create_app(workspace: str | None = None):
