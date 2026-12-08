@@ -26,7 +26,7 @@ GPL-3.0-or-later.
 * Wavelength sweeps with mode tracking: n_g, beta_2..beta_4, D, microresonator D1-D3 and exact
   D_int(mu), and the full-vectorial Kerr coefficient gamma from per-material n2 (`docs/dispersion.md`).
 * PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
-* Rectangular PML (`geometry.pml`) for leaky modes: complex `n_eff` and leakage loss, validated against the exact
+* Rectangular or circular PML (`geometry.pml`) for leaky modes: complex `n_eff` and leakage loss, validated against the exact
   anti-resonant capillary (`validation/capillary_pml.py`).
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
@@ -117,7 +117,7 @@ src/capivarax/
   geometry.py         declarative shapes -> gmsh -> DOLFINx mesh with region tags
   forms.py            UFL blocks K0, K1, K2, M
   analytic.py         exact multilayer cylinder modes (capillary / fibre benchmarks)
-  transforms.py       coordinate transforms (identity, stretch, Cartesian PML; helicoidal next)
+  transforms.py       coordinate transforms (identity, stretch, Cartesian and cylindrical PML; helicoidal next)
   solver.py           OpticalModeSolver: PEP and EPS drivers, normalisation, mode properties
   runner.py, cli.py   YAML/JSON driver, results.json, field sampling
   ui/                 browser UI (Panel + Plotly): model.py and plots.py have no GUI dependency

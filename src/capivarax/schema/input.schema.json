@@ -103,7 +103,7 @@
           "required": [
             "thickness"
           ],
-          "description": "Rectangular perfectly matched layer in the outer frame of a rectangular domain (complex stretch; leaky modes get complex n_eff)",
+          "description": "Perfectly matched layer: rectangular frame of a rectangular domain, or circular annulus (circular or rectangular domain); leaky modes get complex n_eff",
           "properties": {
             "thickness": {
               "type": "number",
@@ -145,7 +145,8 @@
                   "top"
                 ]
               },
-              "uniqueItems": true
+              "uniqueItems": true,
+              "description": "Rectangular PML only"
             },
             "quadrature_degree": {
               "type": [
@@ -162,8 +163,41 @@
                 "null"
               ],
               "description": "'auto' (default): sigma0 uses k0 sqrt(n_background^2 - n_target^2) for leaky modes (n_target < n_background), else k0 n_background; or a number"
+            },
+            "shape": {
+              "enum": [
+                "rectangular",
+                "circular"
+              ],
+              "description": "rectangular (default): outer frame; circular: annulus r > inner_radius"
+            },
+            "center": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "Circular PML centre (default: domain centre)"
+            },
+            "inner_radius": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "description": "Circular PML inner radius (default: domain radius - thickness, or min(width, height)/2 - thickness)"
             }
           }
+        },
+        "clip": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "Internal (set by geometry.symmetry on circular domains): keep only the box [x0, y0, x1, y1] of the domain"
         }
       }
     },

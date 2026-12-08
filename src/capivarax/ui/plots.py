@@ -115,9 +115,12 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
         shown.add(mat)
     sym = (cfg.get("geometry") or {}).get("symmetry") or {}
     dom = (cfg.get("geometry") or {}).get("domain") or {}
-    if sym and dom.get("shape") == "rectangle":
+    if sym and dom.get("shape") in ("rectangle", "circle"):
         cx, cy = [float(v) for v in dom.get("center", [0.0, 0.0])]
-        w, h = float(dom["width"]), float(dom["height"])
+        if dom["shape"] == "circle":
+            w = h = 2 * float(dom["radius"])
+        else:
+            w, h = float(dom["width"]), float(dom["height"])
         x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
         veil = dict(fillcolor="rgba(255,255,255,0.72)", line=dict(width=0), layer="above")
         if sym.get("x"):
@@ -131,7 +134,32 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
             fig.add_annotation(x=x1, y=cy, text=f"{str(sym['y']).upper()} wall", showarrow=False, xshift=-34, yshift=9,
                                font=dict(color="#d62728", size=11))
     pml = (cfg.get("geometry") or {}).get("pml") or {}
-    if pml and dom.get("shape") == "rectangle" and pml.get("thickness"):
+    circ = str(pml.get("shape", "rectangular")).lower() == "circular" if pml else False
+    if pml and circ and pml.get("thickness") and dom.get("shape") in ("rectangle", "circle"):
+        cx, cy = [float(v) for v in (pml.get("center") or dom.get("center", [0.0, 0.0]))]
+        d = float(pml["thickness"])
+        if dom["shape"] == "circle":
+            r_out = float(dom["radius"])
+        else:
+            r_out = min(float(dom["width"]), float(dom["height"])) / 2
+        r0 = float(pml.get("inner_radius") or (r_out - d))
+        r1 = r0 + d if dom["shape"] == "rectangle" else r_out
+        if dom["shape"] == "rectangle":  # layer = everything beyond r0: shade the frame up to the edges
+            w, h = float(dom["width"]), float(dom["height"])
+            dcx, dcy = [float(v) for v in dom.get("center", [0.0, 0.0])]
+            r1 = float(np.hypot(w, h))
+            outer_x = [dcx - w / 2, dcx + w / 2, dcx + w / 2, dcx - w / 2, dcx - w / 2]
+            outer_y = [dcy - h / 2, dcy - h / 2, dcy + h / 2, dcy + h / 2, dcy - h / 2]
+        else:
+            t = np.linspace(0, 2 * np.pi, 181)
+            outer_x, outer_y = list(cx + r1 * np.cos(t)), list(cy + r1 * np.sin(t))
+        t = np.linspace(2 * np.pi, 0, 181)
+        xs = list(outer_x) + [None] + list(cx + r0 * np.cos(t))
+        ys = list(outer_y) + [None] + list(cy + r0 * np.sin(t))
+        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="lines", fillcolor="rgba(120,120,120,0.28)",
+                                 line=dict(width=1, color="rgba(90,90,90,0.6)", dash="dot"), name="PML",
+                                 hovertemplate=f"circular PML r > {r0:g} µm<extra></extra>"))
+    elif pml and dom.get("shape") == "rectangle" and pml.get("thickness"):
         cx, cy = [float(v) for v in dom.get("center", [0.0, 0.0])]
         w, h, d = float(dom["width"]), float(dom["height"]), float(pml["thickness"])
         x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2

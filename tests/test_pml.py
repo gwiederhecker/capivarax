@@ -103,3 +103,60 @@ def test_capillary_leakage_vs_exact(tmp_path):
     assert abs(m["loss_dB_per_cm"] - 5.4796) < 0.06
     # group index of the leaky core mode: close to (just above) 1
     assert 1.0 < m["group_index"] < 1.01
+
+
+@pytest.mark.parametrize("shape", ["rectangular", "circular"])
+def test_pml_jacobian_is_gradient_of_map(shape):
+    """J[:2, :2] = d map / d xi everywhere (needed when the PML is the inner map of a composite)."""
+    import ufl
+    from dolfinx import fem, mesh as dmesh
+    from mpi4py import MPI
+
+    from capivarax.transforms import make_pml
+
+    msh = dmesh.create_rectangle(MPI.COMM_WORLD, [[-4, -4], [4, 4]], [24, 24])
+    p = make_pml({"shape": shape, "thickness": 1.5, "order": 2}, (-4, -4, 4, 4),
+                 {"shape": "rectangle", "center": [0, 0], "width": 8, "height": 8})
+    p.setup(msh)
+    p.set_wavelength(1.0, n_domain=1.0, n_target=0.99)
+    x = ufl.SpatialCoordinate(msh)
+    J = p.jacobian(x)
+    G = ufl.grad(p.map(x))
+    diff = sum(abs(J[i, j] - G[i, j]) ** 2 for i in range(2) for j in range(2))
+    err = fem.assemble_scalar(fem.form(ufl.real(diff) * ufl.dx(metadata={"quadrature_degree": 6})))
+    ref = fem.assemble_scalar(fem.form(ufl.real(sum(abs(J[i, j]) ** 2 for i in range(2) for j in range(2)))
+                                       * ufl.dx(metadata={"quadrature_degree": 6})))
+    assert abs(err) < 1e-20 * abs(ref) + 1e-24
+    assert p.sigma0 > 0
+
+
+def test_symmetry_clips_circular_domain():
+    cfg = {"geometry": {"domain": {"shape": "circle", "center": [1, 2], "radius": 5, "material": "air"},
+                        "pml": {"shape": "circular", "thickness": 1.0}, "symmetry": {"x": "pec", "y": "pmc"}}}
+    out, info = apply_symmetry(cfg)
+    g = out["geometry"]
+    assert g["clip"] == [1, 2, 6, 7] and info["factor"] == 4
+    assert g["pml"]["center"] == [1.0, 2.0] and g["pml"]["inner_radius"] == 4.0
+    assert out["solver"]["boundary"] == {"default": "pec", "left": "pec", "bottom": "pmc"}
+
+
+@pytest.mark.slow
+def test_circular_pml_capillary_vs_exact():
+    """Circular PML in a quarter disk: capillary HE11 against the exact multilayer solution."""
+    import yaml
+
+    from capivarax.runner import run
+
+    with open(os.path.join(HERE, "..", "examples", "capillary_arf_circular.yaml")) as fh:
+        cfg = yaml.safe_load(fh)
+    cfg["geometry"]["mesh"]["size"] = 0.6
+    cfg["geometry"]["regions"][0].update(mesh_size=0.18, edge_mesh_size=0.18)
+    cfg["solver"]["n_target"] = 0.9983
+    res = run(cfg, write=False)
+    ex = capillary_modes(1.55, 10.0, 0.5, 1.45)["HE11"]["neff"]
+    m = min(res["solves"][0]["modes"], key=lambda m: abs(complex(*m["neff"]) - ex))
+    ne = complex(*m["neff"])
+    assert abs(ne.real - ex.real) < 1e-6
+    assert abs(ne.imag - ex.imag) / ex.imag < 0.01
+    assert res["solver"]["pml"]["type"] == "cylindrical_pml"
+    assert m["pml_energy_fraction"] < 0.05

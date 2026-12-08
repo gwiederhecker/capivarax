@@ -46,7 +46,9 @@ eigenvalue); for the fixed-beta EPS they carry `1e6 k0_t^2` and `1` (eigenvalue 
 * TE fraction, longitudinal fraction, per-region power fraction, effective area
   `(int |E|^2)^2 / int |E|^4`, loss in dB/cm from `Im beta`.
 
-## Rectangular PML (`geometry.pml`)
+## Perfectly matched layers (`geometry.pml`)
+
+### Rectangular PML (default `shape: rectangular`)
 A Cartesian perfectly matched layer occupies the outer frame (thickness `d`) of a rectangular
 domain, and the mesh is cut along its inner edges. It is the transform `CartesianPML`:
 `J = diag(s_x, s_y, 1)`, `s_x = 1 + i sigma0 ((xi - x_1)/d)^m` beyond the inner edge `x_1`
@@ -82,7 +84,26 @@ geometry:
   converge more than requested, and with a PML the extra ones are layer modes).
 * Symmetry planes never carry a PML; `geometry.symmetry` drops those sides.
 * Rectangular PML around circular structures is fine: see `validation/capillary_pml.py`.
-* Not done: cylindrical PML, combination with a twist, PML under `solver.transform`.
+* Not done: combination with a twist (both PMLs provide `map()`, the complex-stretched transverse
+  coordinates, for a composite with the helicoidal map), PML under `solver.transform`.
+
+### Circular PML (`shape: circular`)
+`CylindricalPML`: radial stretch `r~ = r + i sigma0 int_{r0}^{r} ((r' - r0)/d)^m dr'` about `center`,
+`x~ = c + (x - c) r~/r`, so `J = s_r r^ r^T + (r~/r) phi^ phi^T + z^ z^T` with
+`s_r = 1 + i sigma0 ((r - r0)/d)^m`. Same `sigma0` rule (target reflection, `n_transverse: auto`).
+Radiation from a round structure reaches the layer at normal (transverse) incidence everywhere, and
+a circular domain has no corners to mesh.
+
+```yaml
+geometry:
+  domain: {shape: circle, center: [0, 0], radius: 16, material: air}
+  pml: {shape: circular, thickness: 3.0}        # annulus 13 < r < 16; optional center, inner_radius
+  symmetry: {x: pec, y: pmc}                     # circular domains are clipped to a half/quarter disk
+```
+
+In a rectangular domain the default inner radius is `min(w, h)/2 - d`; beyond `r0 + d` (the corners)
+the profile keeps growing. `geometry.symmetry` on a circular domain keeps the disk and intersects it
+with the half plane or quadrant (internal `geometry.clip`).
 
 ## Extension points (twist, PML)
 `OpticalModeSolver` takes a `CoordinateTransform` whose `jacobian(x)` returns the UFL 3x3 matrix

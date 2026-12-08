@@ -18,7 +18,8 @@ Run everything: `pytest` (about 30 s on 4 cores). `pytest -m "not slow"` runs on
 | examples validate against `schema/input.schema.json` | `test_schema` | valid |
 | exact multilayer cylinder solver (`capivarax.analytic`) vs step-index fibre equations | `test_pml::test_multilayer_reproduces_step_index_fibre` | 1e-12 |
 | guided fibre with a rectangular PML: n_eff unchanged, Im n_eff ~ 0 | `test_pml::test_pml_leaves_guided_mode_real` | 2e-5, < 1e-9 |
-| anti-resonant capillary HE11 (leaky) through YAML/runner, coarse mesh | `test_pml::test_capillary_leakage_vs_exact` | Re 1e-6, loss 1 % |
+| anti-resonant capillary HE11 (leaky) through YAML/runner, coarse mesh, rectangular and circular PML | `test_pml::test_capillary_leakage_vs_exact`, `test_circular_pml_capillary_vs_exact` | Re 1e-6, loss 1 % |
+| PML Jacobian = gradient of its complex map (both shapes) | `test_pml::test_pml_jacobian_is_gradient_of_map` | 1e-20 |
 
 ## Dispersion and nonlinearity
 See `docs/dispersion.md`: silica nanowire vs exact HE11 (n_eff 1e-7, n_g 4e-6, beta_2/beta_3 0.04 %),
@@ -34,6 +35,11 @@ Tables in `validation/capillary_pml_results.md`, plot `validation/capillary_pml.
 * PML thickness: with the default grazing-incidence strength the loss error drops from 2 % (0.5 um)
   to 0.014 % (3 um) and 0.002 % (5 um). The textbook normal-incidence strength (`n_transverse: 1`)
   gives 4-63 % errors at every thickness: the radiation leaves at grazing angle.
+* Circular PML (`shape: circular`, disk of the same outer radius, quarter disk): same picture,
+  0.15 % at 2 um, 0.025 % at 3 um, 0.001 % at 5 um, with about 12 % fewer dofs than the square at the
+  same outer radius. Full domain: HE11, TE01, TM01, HE21 within 7e-8 in Re n_eff and 0.02 % in loss.
+  On this guide it is not more accurate than the rectangular frame (slightly worse below 2 um): the
+  error is set by the grazing radiation, which both handle once `n_transverse: auto` sets sigma0.
 * Profile order 1-3 and target reflection 1e-4 to 1e-12 change the loss by < 0.05 %.
 * Mesh: k=2 converges from 0.04 % (10k dofs) to 0.003 %; k=3 reaches Re 4e-10 and loss 1e-5 relative
   at 45k dofs; k=1 is several % off at practical sizes.

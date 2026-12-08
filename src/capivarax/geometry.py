@@ -14,11 +14,12 @@ Shapes (all lengths in um)::
     {shape: polygon,   points: [[x, y], ...]}
     {shape: trapezoid, center: [x, y], top_width: wt, bottom_width: wb, height: h}  # ridge with sloped walls
 
-An optional ``pml`` block (rectangular domain only) turns the outer frame of the domain into a
-perfectly matched layer (see :class:`capivarax.transforms.CartesianPML`)::
+An optional ``pml`` block turns the outer part of the domain into a perfectly matched layer::
 
-    pml: {thickness: 2.0, order: 2, reflection: 1e-8, sides: [left, right, bottom, top],
-          n_background: 1.0}
+    pml: {thickness: 2.0, order: 2, reflection: 1e-8, sides: [left, right, bottom, top]}   # rectangular frame
+    pml: {shape: circular, thickness: 2.0}      # annulus r > R - d of a circular domain (or r > min(w,h)/2 - d)
+
+(see :class:`capivarax.transforms.CartesianPML` and :class:`~capivarax.transforms.CylindricalPML`).
 
 The mesh is cut along the inner edges of the layer, so regions keep their materials inside the
 PML (a substrate reaching the domain edge continues into the layer, as it should).
@@ -57,6 +58,7 @@ class Geometry:
     mesh_order: int = 1
     algorithm: int = 6
     pml: dict[str, Any] | None = None
+    clip: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1): domain cut to this box (symmetry)
 
     @property
     def all_regions(self) -> list[Region]:
@@ -94,20 +96,35 @@ class Geometry:
         pml = d.get("pml")
         if pml:
             pml = dict(pml)
-            if domain.shape.get("shape") != "rectangle":
-                raise ValueError("geometry.pml needs a rectangular domain")
+            pshape = str(pml.get("shape", "rectangular")).lower()
+            if pshape == "rectangular" and domain.shape.get("shape") != "rectangle":
+                raise ValueError("a rectangular geometry.pml needs a rectangular domain (use shape: circular)")
+            if pshape == "circular" and domain.shape.get("shape") not in ("rectangle", "circle"):
+                raise ValueError("a circular geometry.pml needs a circular or rectangular domain")
             if float(pml.get("thickness", 0)) <= 0:
                 raise ValueError("geometry.pml.thickness must be > 0")
+        clip = d.get("clip")
         return cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)),
-                   pml or None)
+                   pml or None, tuple(map(float, clip)) if clip else None)
 
     def pml_transform(self):
         """The :class:`~capivarax.transforms.CartesianPML` of this geometry, or ``None``."""
         from .transforms import make_pml
 
-        return make_pml(self.pml, self.bounding_box())
+        return make_pml(self.pml, self.full_bounding_box(), self.domain.shape)
 
     def bounding_box(self) -> tuple[float, float, float, float]:
+        b = self._full_box()
+        if self.clip:
+            c = self.clip
+            return (max(b[0], c[0]), max(b[1], c[1]), min(b[2], c[2]), min(b[3], c[3]))
+        return b
+
+    def full_bounding_box(self) -> tuple[float, float, float, float]:
+        """Bounding box of the domain before any symmetry clip."""
+        return self._full_box()
+
+    def _full_box(self) -> tuple[float, float, float, float]:
         s = self.domain.shape
         c = np.asarray(s.get("center", [0.0, 0.0]), float)
         if s["shape"] == "rectangle":
@@ -172,11 +189,19 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
         if comm.rank == 0:
             occ = gmsh.model.occ
             tags = [_add_shape(occ, r.shape) for r in geom.all_regions]
+            if geom.clip:  # symmetry-reduced circular domain: intersect the disk with the kept box
+                cx0, cy0, cx1, cy1 = geom.clip
+                box = occ.addRectangle(cx0, cy0, 0.0, cx1 - cx0, cy1 - cy0)
+                cut, _ = occ.intersect([(2, tags[0])], [(2, box)])
+                tags[0] = cut[0][1]
             nreg = len(tags)
             pml = geom.pml_transform()
-            if pml is not None:  # cut the mesh along the PML's inner edges (owns no cells)
-                xi0, eta0, xi1, eta1 = pml.inner
-                tags.append(occ.addRectangle(xi0, eta0, 0.0, xi1 - xi0, eta1 - eta0))
+            if pml is not None:  # cut the mesh along the PML's inner edge (owns no cells)
+                if hasattr(pml, "r0"):
+                    tags.append(occ.addDisk(pml.center[0], pml.center[1], 0.0, pml.r0, pml.r0))
+                else:
+                    xi0, eta0, xi1, eta1 = pml.inner
+                    tags.append(occ.addRectangle(xi0, eta0, 0.0, xi1 - xi0, eta1 - eta0))
             if len(tags) > 1:
                 _, out_map = occ.fragment([(2, tags[0])], [(2, t) for t in tags[1:]])
             else:
@@ -189,12 +214,13 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
                         owner[t] = idx
             # Pieces outside the domain are dropped.
             dom_pieces = {t for d, t in out_map[0] if d == 2}
-            outside = [(2, t) for t in owner if t not in dom_pieces]
+            every = {t for pieces in out_map for d, t in pieces if d == 2}  # incl. PML-cut pieces
+            outside = [(2, t) for t in every if t not in dom_pieces]
             if outside:
                 gmsh.model.occ.remove(outside, recursive=True)
                 gmsh.model.occ.synchronize()
                 for _, t in outside:
-                    owner.pop(t)
+                    owner.pop(t, None)
             for idx, reg in enumerate(geom.all_regions):
                 surf = [t for t, o in owner.items() if o == idx]
                 if surf:

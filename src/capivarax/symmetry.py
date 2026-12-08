@@ -1,7 +1,8 @@
 """Mirror-symmetry reduction of the computational domain.
 
 ``geometry.symmetry`` asks for only half or a quarter of a mirror-symmetric cross-section to be
-meshed, with a PEC or PMC wall on each symmetry plane::
+meshed, with a PEC or PMC wall on each symmetry plane (rectangular domain: cut in half/quarter;
+circular domain: the disk is clipped to a half or quarter disk)::
 
     geometry:
       domain: {shape: rectangle, center: [0, 0], width: 6, height: 5, material: SiO2}
@@ -64,17 +65,32 @@ def apply_symmetry(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] 
     g = out["geometry"]
     g.pop("symmetry", None)
     dom = g["domain"]
-    if dom.get("shape") != "rectangle":
-        raise ValueError("geometry.symmetry needs a rectangular domain")
+    if dom.get("shape") not in ("rectangle", "circle"):
+        raise ValueError("geometry.symmetry needs a rectangular or circular domain")
     c = [float(v) for v in dom.get("center", [0.0, 0.0])]
-    w, h = float(dom["width"]), float(dom["height"])
-    new_c = list(c)
-    if "x" in planes:
-        new_c[0], w = c[0] + w / 4, w / 2
-    if "y" in planes:
-        new_c[1], h = c[1] + h / 4, h / 2
-    dom["center"], dom["width"], dom["height"] = new_c, w, h
-    if g.get("pml"):  # no absorbing layer on a symmetry plane
+    if dom["shape"] == "circle":
+        # keep the disk, clip it to the half or quadrant x >= x_c, y >= y_c
+        R = float(dom["radius"])
+        w = h = 2 * R
+        g["clip"] = [c[0] if "x" in planes else c[0] - R, c[1] if "y" in planes else c[1] - R, c[0] + R, c[1] + R]
+    else:
+        w, h = float(dom["width"]), float(dom["height"])
+        new_c = list(c)
+        if "x" in planes:
+            new_c[0], w = c[0] + w / 4, w / 2
+        if "y" in planes:
+            new_c[1], h = c[1] + h / 4, h / 2
+        dom["center"], dom["width"], dom["height"] = new_c, w, h
+    if g.get("pml") and str(g["pml"].get("shape", "rectangular")).lower() == "circular":
+        # keep the annulus of the full domain: centre and inner radius from the uncut domain
+        pml = dict(g["pml"])
+        pml.setdefault("center", c)
+        if pml.get("inner_radius") is None:
+            d0 = cfg["geometry"]["domain"]
+            half = float(d0["radius"]) if d0.get("shape") == "circle" else min(float(d0["width"]), float(d0["height"])) / 2
+            pml["inner_radius"] = half - float(pml["thickness"])
+        g["pml"] = pml
+    elif g.get("pml"):  # no absorbing layer on a symmetry plane
         pml = dict(g["pml"])
         sides = [sd for sd in pml.get("sides", ["left", "right", "bottom", "top"])
                  if sd not in [_SIDE[a] for a in planes]]
