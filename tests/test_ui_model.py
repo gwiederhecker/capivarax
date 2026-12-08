@@ -1,0 +1,150 @@
+"""UI data layer (no Panel, no FEM): inputs, sweeps, results parsing, field quantities."""
+
+import json
+
+import numpy as np
+import pytest
+
+from capivarax.ui import model as M
+
+
+def test_default_input_is_valid():
+    cfg = M.parse_input(M.DEFAULT_INPUT)
+    assert M.validate_input(cfg) == []
+    names = [r["name"] for r in M.region_list(cfg)]
+    assert names == ["domain", "box", "slab", "ridge"]
+
+
+def test_set_region_copies_and_edits():
+    cfg = M.parse_input(M.DEFAULT_INPUT)
+    new = M.set_region(cfg, "ridge", orientation={"euler": {"seq": "ZXZ", "angles_deg": [0, 30, 0]}}, mesh_size=None)
+    ridge = M.region_list(new)[-1]
+    assert ridge["orientation"]["euler"]["angles_deg"] == [0, 30, 0]
+    assert "mesh_size" not in ridge
+    assert M.region_list(cfg)[-1]["orientation"] == "x-cut-y-prop"  # original untouched
+    with pytest.raises(KeyError):
+        M.set_region(cfg, "nope", material="Si")
+
+
+def test_sweeps():
+    wl = M.sweep_wavelengths(1.5, 1.6, 5, "wavelength")
+    assert np.allclose(np.diff(wl), 0.025)
+    wf = M.sweep_wavelengths(1.5, 1.6, 5, "frequency")
+    assert np.allclose(np.diff(M.C_UM_THZ / np.array(wf)), np.diff(M.C_UM_THZ / np.array(wf))[0])
+    assert wf[0] == 1.5 and abs(wf[-1] - 1.6) < 1e-9
+    assert M.wavelengths_of({"wavelength": {"start": 1.5, "stop": 1.6, "step": 0.05}}) == [1.5, 1.55, 1.6]
+    assert M.wavelengths_of({"wavelength": 1.55}) == [1.55]
+
+
+def _mode(i, wl, neff, ng):
+    return {"index": i, "wavelength_um": wl, "neff": [neff, 1e-9], "group_index": ng, "te_fraction": 0.9,
+            "power_fraction": {"core": 0.8}, "beta_per_um": [2 * np.pi / wl * neff, 0]}
+
+
+def test_results_plain_sweep(tmp_path):
+    solves = [{"driver": "fixed_wavelength", "wavelength_um": wl, "modes": [_mode(0, wl, 2.5 - wl / 10, 4.2),
+                                                                           _mode(1, wl, 1.8 - wl / 10, 3.9)]}
+              for wl in (1.6, 1.5, 1.55)]
+    p = tmp_path / "results.json"
+    p.write_text(json.dumps({"name": "t", "solves": solves, "mesh": {"num_cells": 10}}))
+    r = M.Results(str(p))
+    s = r.series()
+    assert list(s) == ["0", "1"]
+    assert np.all(np.diff(s["0"]["wavelength_um"]) > 0)  # sorted
+    assert np.allclose(s["0"]["frequency_THz"], M.C_UM_THZ / s["0"]["wavelength_um"])
+    assert r.quantities()[:2] == ["neff", "group_index"]
+    rows = r.mode_rows()
+    assert len(rows) == 6 and rows[0]["neff_imag"] == 1e-9
+    assert not r.is_dispersion_run() and r.resonator() is None
+    assert "3 wavelength(s)" in r.summary()
+
+
+def test_results_dispersion_run(tmp_path):
+    wl = np.linspace(1.4, 1.7, 7)
+    table = {"wavelength_um": wl.tolist(), "frequency_THz": (M.C_UM_THZ / wl).tolist(), "neff": (2 - 0.1 * wl).tolist(),
+             "group_index": [2.1] * 7, "beta2_ps2_per_km": np.linspace(-50, 30, 7).tolist(),
+             "D_ps_per_nm_km": np.linspace(40, -20, 7).tolist(), "overlap_with_previous": [1.0] * 7}
+    res = {"mu": [-2, -1, 0, 1, 2], "Dint_over_2pi_GHz_exact": [0.4, 0.1, 0, 0.1, float("nan")],
+           "Dint_over_2pi_GHz_taylor": [0.4, 0.1, 0, 0.1, 0.4], "FSR_GHz": 230.0, "D2_over_2pi_Hz": 2e5}
+    p = tmp_path / "results.json"
+    p.write_text(json.dumps({"name": "ring", "solves": [], "dispersion": {"track_mode": 0, "table": table,
+                                                                          "resonator": res, "warning": "overlap low"}}))
+    r = M.Results(str(p))
+    assert r.is_dispersion_run()
+    s = r.series()
+    assert list(s) == ["tracked mode 0"]
+    assert "beta2_ps2_per_km" in r.quantities() and "D_ps_per_nm_km" in r.quantities()
+    assert len(r.mode_rows()) == 7
+    assert r.resonator()["FSR_GHz"] == 230.0
+    assert "overlap low" in r.summary()
+
+
+def test_field_quantities():
+    rng = np.random.default_rng(0)
+    f = {k: rng.normal(size=(3, 4)) + 1j * rng.normal(size=(3, 4)) for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")}
+    I = M.field_quantity(f, "|E|^2")
+    assert np.allclose(I, sum(np.abs(f[c]) ** 2 for c in ("Ex", "Ey", "Ez")))
+    assert np.allclose(M.field_quantity(f, "|E|") ** 2, I)
+    assert np.allclose(M.field_quantity(f, "Ex", "phase"), np.angle(f["Ex"]))
+    Sz = M.field_quantity(f, "Sz")
+    assert np.allclose(Sz, 0.5 * np.real(f["Ex"] * np.conj(f["Hy"]) - f["Ey"] * np.conj(f["Hx"])))
+
+
+def test_plots_build():
+    pytest.importorskip("plotly")
+    from capivarax.ui import plots as P
+    from capivarax.rotations import orientation_matrix
+
+    cfg = M.parse_input(M.DEFAULT_INPUT)
+    assert len(P.geometry_figure(cfg).data) == 4
+    fig = P.axes_figure(orientation_matrix({"axis_angle": {"axis": "y", "angle_deg": 30}}))
+    assert fig.data
+    x, y = np.linspace(-1, 1, 20), np.linspace(-1, 1, 15)
+    X, Y = np.meshgrid(x, y)
+    g = np.exp(-(X**2 + Y**2))
+    f = {"x": x, "y": y, "Ex": g + 0j, "Ey": 0.1 * g + 0j, "Ez": 0.01j * g, "Hx": -0.1 * g + 0j, "Hy": 2 * g + 0j,
+         "Hz": 0j * g, "region_tag": (X**2 + Y**2 < 0.3).astype(int) + 1}
+    assert P.field_figure(f, "Ex", "real", arrows=True).data
+    assert P.field_components_figure(f).data
+
+
+def test_mesh_command(tmp_path):
+    pytest.importorskip("dolfinx")
+    import yaml
+
+    from capivarax.cli import main
+
+    cfg = {"geometry": {"domain": {"shape": "rectangle", "width": 2, "height": 1, "material": "SiO2"},
+                        "regions": [{"name": "core", "shape": "trapezoid", "center": [0, 0], "bottom_width": 0.6,
+                                     "top_width": 0.4, "height": 0.3, "material": "Si"}],
+                        "mesh": {"size": 0.1}}, "wavelength": 1.55}
+    inp = tmp_path / "in.yaml"
+    inp.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "mesh.npz"
+    assert main(["mesh", str(inp), "--out", str(out)]) == 0
+    m = M.load_mesh(str(out))
+    p, t = m["points"], m["triangles"]
+    u, v = p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]]
+    area = 0.5 * np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
+    assert np.isclose(area.sum(), 2.0)
+    assert np.isclose(area[m["cell_tags"] == 2].sum(), 0.15)  # (0.6 + 0.4) / 2 * 0.3
+    assert list(m["region_names"]) == ["domain", "core"]
+
+
+def test_app_builds(tmp_path):
+    pytest.importorskip("panel")
+    from capivarax.ui.app import App
+
+    a = App(str(tmp_path))
+    a.view()
+    assert "valid" in a.messages.object
+    a.sw_mode.value = "sweep"
+    a.sw_n.value = 5
+    a.sw_spacing.value = "uniform in frequency"
+    assert len(M.wavelengths_of(a.cfg)) == 5
+    a.or_region.value = "ridge"
+    a.or_angle.value = 30.0
+    a._apply_orientation()
+    ridge = M.region_list(a.cfg)[-1]
+    assert ridge["orientation"] == {"sequence": ["x-cut-y-prop", {"axis_angle": {"axis": "y", "angle_deg": 30.0}}]}
+    assert "orientation" in a.editor.value and "angle_deg: 30.0" in a.editor.value

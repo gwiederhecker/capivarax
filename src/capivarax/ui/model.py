@@ -1,0 +1,537 @@
+"""UI state and I/O without any GUI dependency: inputs, sweeps, jobs, results."""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import yaml
+
+C_UM_THZ = 299.792458  # speed of light in um * THz:  f[THz] = C_UM_THZ / wavelength[um]
+
+DEFAULT_INPUT = """\
+# x-cut thin-film LiNbO3 ridge on SiO2 (y = wafer normal, z = propagation)
+name: x-cut TFLN ridge
+geometry:
+  domain: {shape: rectangle, center: [0, 0.5], width: 8.0, height: 5.0, material: Air}
+  regions:
+    - {name: box, shape: rectangle, center: [0, -1.0], width: 8.0, height: 2.0, material: SiO2}
+    - {name: slab, shape: rectangle, center: [0, 0.15], width: 8.0, height: 0.3,
+       material: LiNbO3, orientation: x-cut-y-prop, mesh_size: 0.04}
+    - {name: ridge, shape: trapezoid, center: [0, 0.45], bottom_width: 1.546, top_width: 1.2,
+       height: 0.3, material: LiNbO3, orientation: x-cut-y-prop, mesh_size: 0.04}
+  mesh: {size: 0.25}
+wavelength: 1.55
+solver:
+  num_modes: 4
+  element: {family: N1curl, degree: 2}
+output:
+  directory: out
+  fields: {grid: [161, 101]}
+"""
+
+
+# ----------------------------------------------------------------------------- input
+def parse_input(text: str) -> dict[str, Any]:
+    cfg = yaml.safe_load(text)
+    if not isinstance(cfg, dict):
+        raise ValueError("the input must be a YAML mapping")
+    return cfg
+
+
+def dump_input(cfg: dict[str, Any]) -> str:
+    return yaml.safe_dump(cfg, sort_keys=False, default_flow_style=None, width=100)
+
+
+def validate_input(cfg: dict[str, Any]) -> list[str]:
+    """Problems found by the package's JSON Schema (empty list = valid, or jsonschema missing)."""
+    try:
+        import jsonschema
+    except ImportError:  # pragma: no cover
+        return []
+    from importlib import resources
+
+    schema = json.loads(resources.files("capivarax").joinpath("schema/input.schema.json").read_text("utf-8"))
+    v = jsonschema.Draft202012Validator(schema)
+    return [f"{'/'.join(map(str, e.absolute_path)) or '(root)'}: {e.message}" for e in v.iter_errors(cfg)]
+
+
+def wavelengths_of(cfg: dict[str, Any]) -> list[float]:
+    """The wavelengths of an input: a number, a list, or ``{start, stop, step}`` (inclusive stop)."""
+    wl = cfg.get("wavelength", cfg.get("wavelengths"))
+    if wl is None:
+        return []
+    if isinstance(wl, dict):
+        a, b, h = float(wl["start"]), float(wl["stop"]), float(wl["step"])
+        n = int(np.floor((b - a) / h + 1e-9)) + 1
+        return [float(f"{a + i * h:.10g}") for i in range(max(n, 1))]
+    return [float(w) for w in (wl if isinstance(wl, (list, tuple)) else [wl])]
+
+
+def sweep_wavelengths(start_um: float, stop_um: float, n: int, spacing: str = "wavelength") -> list[float]:
+    """``n`` vacuum wavelengths from ``start`` to ``stop`` (um), uniform in wavelength or in frequency."""
+    n = max(int(n), 1)
+    if n == 1:
+        return [float(start_um)]
+    if spacing == "frequency":
+        f = np.linspace(C_UM_THZ / start_um, C_UM_THZ / stop_um, n)
+        wl = C_UM_THZ / f
+    elif spacing == "wavelength":
+        wl = np.linspace(start_um, stop_um, n)
+    else:
+        raise ValueError("spacing must be 'wavelength' or 'frequency'")
+    return [float(f"{w:.10g}") for w in wl]
+
+
+def library_of(cfg: dict[str, Any], base_dir: str | None = None):
+    """The material library an input resolves to (same code path as the runner)."""
+    from ..runner import _library
+
+    return _library(cfg, base_dir or os.getcwd())
+
+
+def region_list(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    g = cfg.get("geometry", {}) or {}
+    out = []
+    if "domain" in g:
+        out.append({"name": g["domain"].get("name", "domain"), **g["domain"]})
+    for i, r in enumerate(g.get("regions", []) or []):
+        out.append({"name": r.get("name", f"region{i + 1}"), **r})
+    return out
+
+
+def set_region(cfg: dict[str, Any], name: str, **changes: Any) -> dict[str, Any]:
+    """Return a copy of ``cfg`` with keys of region ``name`` changed (``None`` removes a key)."""
+    cfg = copy.deepcopy(cfg)
+    g = cfg["geometry"]
+    targets = [g["domain"]] if g["domain"].get("name", "domain") == name else []
+    targets += [r for i, r in enumerate(g.get("regions", []) or []) if r.get("name", f"region{i + 1}") == name]
+    if not targets:
+        raise KeyError(name)
+    for t in targets:
+        for k, v in changes.items():
+            if v is None:
+                t.pop(k, None)
+            else:
+                t[k] = v
+    return cfg
+
+
+# ----------------------------------------------------------------------------- jobs
+_SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def new_run_dir(workspace: str, cfg: dict[str, Any]) -> str:
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = _SAFE.sub("_", str(cfg.get("name") or "run")).strip("_")[:40] or "run"
+    d = os.path.join(os.path.abspath(workspace), "runs", f"{stamp}_{base}")
+    os.makedirs(d, exist_ok=False)
+    return d
+
+
+def write_run_input(run_dir: str, cfg: dict[str, Any]) -> str:
+    cfg = copy.deepcopy(cfg)
+    cfg.setdefault("output", {})
+    cfg["output"]["directory"] = "out"
+    path = os.path.join(run_dir, "input.yaml")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(dump_input(cfg))
+    return path
+
+
+@dataclass
+class Job:
+    """A ``capivarax`` CLI call in a subprocess, with its output collected line by line."""
+
+    args: list[str]
+    cwd: str
+    kind: str = "run"
+    log: list[str] = field(default_factory=list)
+    returncode: int | None = None
+    proc: subprocess.Popen | None = None
+    started: float = 0.0
+
+    def start(self) -> "Job":
+        import time
+
+        self.started = time.time()
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "capivarax.cli", *self.args], cwd=self.cwd, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, creationflags=flags,
+        )
+        threading.Thread(target=self._pump, daemon=True).start()
+        return self
+
+    def _pump(self) -> None:
+        assert self.proc and self.proc.stdout
+        for line in self.proc.stdout:
+            self.log.append(line.rstrip("\n"))
+        self.returncode = self.proc.wait()
+
+    @property
+    def running(self) -> bool:
+        return self.proc is not None and self.returncode is None
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+    def cancel(self) -> None:
+        if self.running and self.proc:
+            self.proc.terminate()
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        if self.proc:
+            self.proc.wait(timeout)
+            import time
+
+            t0 = time.time()
+            while self.returncode is None and time.time() - t0 < 5:
+                time.sleep(0.01)
+        return self.returncode
+
+
+def start_run(workspace: str, cfg: dict[str, Any]) -> tuple[Job, str]:
+    run_dir = new_run_dir(workspace, cfg)
+    write_run_input(run_dir, cfg)
+    return Job(["run", "input.yaml"], run_dir, "run").start(), run_dir
+
+
+def start_mesh(workspace: str, cfg: dict[str, Any]) -> tuple[Job, str]:
+    d = os.path.join(os.path.abspath(workspace), "runs", "_mesh_preview")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "input.yaml"), "w", encoding="utf-8") as fh:
+        fh.write(dump_input(cfg))
+    out = os.path.join(d, "mesh.npz")
+    if os.path.exists(out):
+        os.remove(out)
+    return Job(["mesh", "input.yaml", "--out", "mesh.npz"], d, "mesh").start(), out
+
+
+def load_mesh(path: str) -> dict[str, np.ndarray]:
+    with np.load(path, allow_pickle=False) as d:
+        return {k: d[k] for k in d.files}
+
+
+# ----------------------------------------------------------------------------- results
+def find_results(workspace: str, max_depth: int = 4) -> list[str]:
+    """``results.json`` files under ``workspace``, newest first."""
+    root = os.path.abspath(workspace)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        if dirpath[len(root):].count(os.sep) >= max_depth:
+            dirnames[:] = []
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
+        if "results.json" in filenames:
+            found.append(os.path.join(dirpath, "results.json"))
+    return sorted(found, key=os.path.getmtime, reverse=True)
+
+
+def _real(v: Any) -> float | None:
+    """A plotting scalar from a results value: numbers as they are, ``[re, im]`` pairs -> re."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(t, (int, float)) for t in v):
+        return float(v[0])
+    return None
+
+
+#: keys that identify a mode across a sweep, in order of preference (the first present is used)
+BRANCH_KEYS = ("track_id", "branch", "family", "tracked_index", "index")
+#: keys never offered as plot quantities
+_NOT_QUANTITIES = {"index", "track_id", "branch", "family", "tracked_index", "wavelength_um", "k0_per_um"}
+
+
+class Results:
+    """A ``results.json`` and the field files next to it."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self.dir = os.path.dirname(self.path)
+        with open(self.path, encoding="utf-8") as fh:
+            self.data: dict[str, Any] = json.load(fh)
+
+    @property
+    def name(self) -> str:
+        return self.data.get("name") or os.path.basename(os.path.dirname(self.dir)) or self.path
+
+    @property
+    def input(self) -> dict[str, Any]:
+        return self.data.get("input", {})
+
+    @property
+    def solves(self) -> list[dict[str, Any]]:
+        return self.data.get("solves", [])
+
+    def summary(self) -> str:
+        m = self.data.get("mesh", {})
+        el = m.get("element", {})
+        wls = [s.get("wavelength_um") for s in self.solves if "wavelength_um" in s]
+        if not wls and self.is_dispersion_run():
+            wls = [float(w) for w in self.dispersion["table"].get("wavelength_um", [])]
+        n = len(wls) if self.is_dispersion_run() else len(self.solves)
+        parts = [f"**{self.name}**", f"{n} wavelength(s)" + (", tracked dispersion run" if self.is_dispersion_run() else "")]
+        if wls:
+            parts.append(f"wavelength {min(wls):.6g} to {max(wls):.6g} um" if len(wls) > 1 else f"wavelength {wls[0]:.6g} um")
+        if m:
+            parts.append(f"{m.get('num_cells', '?')} cells, {m.get('num_dofs', '?')} dofs, {el.get('family', '')} degree {el.get('degree', '')}")
+        if "elapsed_s" in self.data:
+            parts.append(f"{self.data['elapsed_s']:.1f} s")
+        text = " · ".join(parts)
+        if self.dispersion and self.dispersion.get("warning"):
+            text += f"\n\n**Solver warning:** {self.dispersion['warning']}"
+        return text
+
+    def mode_rows(self) -> list[dict[str, Any]]:
+        """One flat row per (solve, mode) with the scalar quantities, for a table."""
+        rows = []
+        for si, s in enumerate(self.solves):
+            for mi, md in enumerate(s.get("modes", [])):
+                row: dict[str, Any] = {"solve": si, "mode": md.get("index", mi)}
+                if "wavelength_um" in s:
+                    row["wavelength_um"] = s["wavelength_um"]
+                if "beta_per_um" in s:
+                    row["beta_fixed_per_um"] = s["beta_per_um"]
+                for k, v in md.items():
+                    if k in ("index", "wavelength_um"):
+                        continue
+                    if k == "neff" and isinstance(v, (list, tuple)):
+                        row["neff"] = v[0]
+                        row["neff_imag"] = v[1]
+                        continue
+                    r = _real(v)
+                    if r is not None:
+                        row[k] = r
+                    elif isinstance(v, str):
+                        row[k] = v
+                rows.append(row)
+        if not rows and self.is_dispersion_run():
+            tab = self.dispersion["table"]
+            keys = [k for k, v in tab.items() if isinstance(v, list)]
+            for i in range(len(tab.get("wavelength_um", []))):
+                row = {"solve": i, "mode": self.dispersion.get("track_mode", 0)}
+                row.update({k: _real(tab[k][i]) for k in keys if i < len(tab[k])})
+                rows.append(row)
+        return rows
+
+    def field_file(self, solve: int, mode: int) -> str | None:
+        """Sampled-field file of a table row (``solve`` is the row's wavelength index in dispersion runs)."""
+        if not self.solves and self.is_dispersion_run():
+            files = self.dispersion.get("field_files") or []
+            return os.path.join(self.dir, files[solve]) if solve < len(files) else None
+        md = self._mode(solve, mode)
+        fn = md.get("field_file") if md else None
+        return os.path.join(self.dir, fn) if fn else None
+
+    @property
+    def symmetry(self) -> dict[str, Any] | None:
+        s = self.data.get("symmetry")
+        return s if isinstance(s, dict) and s.get("planes") else None
+
+    def fields(self, solve: int, mode: int, unfold: bool = True) -> dict[str, np.ndarray] | None:
+        """Sampled fields of a row, mirrored onto the full cross-section for symmetry-reduced solves."""
+        ff = self.field_file(solve, mode)
+        if not ff or not os.path.exists(ff):
+            return None
+        f = load_fields(ff)
+        if unfold and self.symmetry:
+            from ..symmetry import unfold as _unfold
+
+            f = _unfold(f, self.symmetry)
+        return f
+
+    def info_rows(self) -> list[tuple[str, str]]:
+        """Label/value pairs describing the discretisation and the eigen-solve."""
+        m, sv = self.data.get("mesh", {}), self.data.get("solver", {})
+        el = m.get("element", {})
+        rows: list[tuple[str, str]] = []
+
+        def add(label: str, val: Any, fmt: str = "{}") -> None:
+            if val is not None and val != "":
+                rows.append((label, fmt.format(val)))
+
+        add("Element", f"{el.get('family', '?')} degree {el.get('degree', '?')} × Lagrange" if el else None)
+        add("Triangles", m.get("num_cells"), "{:,}")
+        add("Vertices", m.get("num_vertices"), "{:,}")
+        add("Geometric order", m.get("geometric_order"))
+        add("Degrees of freedom", m.get("num_dofs"), "{:,}")
+        add("  transverse e_t (Nedelec)", m.get("num_dofs_transverse"), "{:,}")
+        add("  longitudinal e_z (Lagrange)", m.get("num_dofs_longitudinal"), "{:,}")
+        add("  constrained by walls", m.get("num_constrained_dofs"), "{:,}")
+        add("Eigenproblem", sv.get("eigenproblem"))
+        if sv.get("boundary"):
+            add("Boundary", ", ".join(f"{k}: {v.upper()}" for k, v in sv["boundary"].items()))
+        if self.symmetry:
+            add("Symmetry", ", ".join(f"plane ⟂ {a}: {k.upper()}" for a, k in self.symmetry["planes"].items())
+                + f" (1/{self.symmetry['factor']} of the domain solved)")
+        add("Tolerance", sv.get("tolerance"), "{:.0e}")
+        add("Shift n_target", sv.get("n_target") if sv.get("n_target") is not None else ("1.001 × max index" if sv else None))
+        times = [s["solve_time_s"] for s in self.solves if "solve_time_s" in s]
+        if times:
+            add("Eigen-solve time", f"{np.mean(times):.2f} s per wavelength")
+        add("Total time", self.data.get("elapsed_s"), "{:.1f} s")
+        res = [md.get("residual") for s in self.solves for md in s.get("modes", []) if md.get("residual") is not None]
+        if res:
+            add("Largest residual", max(res), "{:.1e}")
+        add("capivarax version", self.data.get("code_version"))
+        return rows
+
+    def _mode(self, solve: int, mode: int) -> dict[str, Any] | None:
+        try:
+            modes = self.solves[solve]["modes"]
+        except (IndexError, KeyError):
+            return None
+        for i, md in enumerate(modes):
+            if md.get("index", i) == mode:
+                return md
+        return None
+
+    def regions(self, solve: int = 0) -> list[dict[str, Any]]:
+        return self.solves[solve].get("regions", []) if self.solves else []
+
+    # ---- dispersion
+    def branch_key(self) -> str:
+        for k in BRANCH_KEYS:
+            if any(k in md for s in self.solves for md in s.get("modes", [])):
+                return k
+        return "index"
+
+    def series(self) -> dict[str, dict[str, np.ndarray]]:
+        """Per mode branch: arrays of every numeric per-mode quantity versus wavelength.
+
+        Modes are grouped by the first of :data:`BRANCH_KEYS` the solver wrote (a tracked
+        branch id once mode tracking exists, otherwise the sorted mode index).  If the
+        results carry a precomputed ``dispersion`` block (``{"branches": {name: {key: [..]}}}``)
+        its arrays are merged in, so derived quantities (beta2, D, ...) are shown exactly as
+        the solver computed them.
+        """
+        key = self.branch_key()
+        acc: dict[str, dict[str, list[float]]] = {}
+        qty_keys: set[str] = set()
+        for s in self.solves:
+            wl = s.get("wavelength_um")
+            for i, md in enumerate(s.get("modes", [])):
+                w = md.get("wavelength_um", wl)
+                if w is None:
+                    continue
+                b = str(md.get(key, i))
+                for k, v in md.items():
+                    if k not in _NOT_QUANTITIES and _real(v) is not None:
+                        qty_keys.add(k)
+                acc.setdefault(b, {"_rows": []})["_rows"].append((float(w), md))
+        out: dict[str, dict[str, np.ndarray]] = {}
+        for b, d in acc.items():
+            rows = sorted(d["_rows"], key=lambda t: t[0])
+            arr = {"wavelength_um": np.array([w for w, _ in rows])}
+            for k in sorted(qty_keys):
+                arr[k] = np.array([(_real(md.get(k)) if _real(md.get(k)) is not None else np.nan) for _, md in rows])
+            if "neff" in qty_keys:
+                arr["neff_imag"] = np.array([md["neff"][1] if isinstance(md.get("neff"), (list, tuple)) else np.nan for _, md in rows])
+            arr["frequency_THz"] = C_UM_THZ / arr["wavelength_um"]
+            out[b] = arr
+        disp = self.data.get("dispersion")
+        if isinstance(disp, dict) and isinstance(disp.get("table"), dict):
+            # Tracked dispersion run: one branch, arrays computed by the solver (capivarax.dispersion).
+            tab = {}
+            for k, v in disp["table"].items():
+                try:
+                    a = np.asarray(v, float)
+                except (TypeError, ValueError):
+                    continue
+                if a.ndim == 1:
+                    tab[k] = a
+            if "wavelength_um" in tab:
+                tab.setdefault("frequency_THz", C_UM_THZ / tab["wavelength_um"])
+                out[f"tracked mode {disp.get('track_mode', 0)}"] = tab
+        return dict(sorted(out.items(), key=lambda kv: (len(kv[0]), kv[0])))
+
+    def quantities(self) -> list[str]:
+        """Plot quantities available in this result, most useful first."""
+        keys: set[str] = set()
+        for d in self.series().values():
+            keys.update(k for k, a in d.items() if k not in ("wavelength_um", "frequency_THz") and np.isfinite(a).any())
+        first = [k for k in ("neff", "group_index", "beta2_ps2_per_km", "D_ps_per_nm_km", "beta3_ps3_per_km",
+                             "beta4_ps4_per_km", "gamma_per_W_per_m", "loss_dB_per_cm", "effective_area_um2",
+                             "te_fraction", "overlap_with_previous") if k in keys]
+        return first + sorted(keys - set(first) - {"omega_rad_per_s"})
+
+    @property
+    def dispersion(self) -> dict[str, Any] | None:
+        d = self.data.get("dispersion")
+        return d if isinstance(d, dict) else None
+
+    def resonator(self) -> dict[str, Any] | None:
+        d = self.dispersion
+        r = d.get("resonator") if d else None
+        return r if isinstance(r, dict) and r.get("mu") is not None else None
+
+    def is_dispersion_run(self) -> bool:
+        return bool(self.dispersion and self.dispersion.get("table"))
+
+
+def dof_estimate(num_vertices: int, num_cells: int, family: str = "N1curl", degree: int = 2,
+                 holes: int = 0) -> dict[str, int]:
+    """DOF counts of the mixed space on a triangulation (Euler: edges = V + T - 1 + holes).
+
+    N1curl degree k: k per edge + k(k-1) per cell, with Lagrange k.  N2curl degree k: (k+1) per
+    edge + (k+1)(k-1) per cell, with Lagrange k+1.  Counts are before boundary conditions.
+    """
+    V, T = int(num_vertices), int(num_cells)
+    E = V + T - 1 + holes
+    k = int(degree)
+    if family == "N2curl":
+        ned, p = (k + 1) * E + (k + 1) * (k - 1) * T, k + 1
+    else:
+        ned, p = k * E + k * (k - 1) * T, k
+    lag = V + (p - 1) * E + (p - 1) * (p - 2) // 2 * T
+    return {"edges": E, "transverse": ned, "longitudinal": lag, "total": ned + lag}
+
+
+def load_fields(path: str) -> dict[str, np.ndarray]:
+    with np.load(path, allow_pickle=False) as d:
+        return {k: d[k] for k in d.files}
+
+
+FIELD_QUANTITIES = ["|E|", "|E|^2", "|Et|", "Sz", "Ex", "Ey", "Ez", "Hx", "Hy", "Hz"]
+PARTS = ["abs", "aligned", "real", "imag", "phase"]
+
+
+def phase_aligned(a: np.ndarray) -> np.ndarray:
+    """``Re(a e^{-i phi0})`` with ``phi0`` the phase at the peak of ``|a|``: the real-valued shape of a component.
+
+    The solver fixes one global phase per mode (largest dof real), so transverse and longitudinal
+    components sit 90 degrees apart and the plain real part of one of them is numerically zero.
+    """
+    k = np.nanargmax(np.abs(np.nan_to_num(a)))
+    v = a.ravel()[k]
+    return np.real(a * (np.conj(v) / abs(v))) if abs(v) > 0 else np.real(a)
+
+
+def field_quantity(f: dict[str, np.ndarray], quantity: str, part: str = "abs") -> np.ndarray:
+    """A 2D array to display from sampled fields (E and Z0*H, as written by the runner).
+
+    ``part`` (components only): abs, aligned (see :func:`phase_aligned`), real, imag, phase.
+    """
+    if quantity == "|E|^2":
+        return np.abs(f["Ex"]) ** 2 + np.abs(f["Ey"]) ** 2 + np.abs(f["Ez"]) ** 2
+    if quantity == "|E|":
+        return np.sqrt(np.abs(f["Ex"]) ** 2 + np.abs(f["Ey"]) ** 2 + np.abs(f["Ez"]) ** 2)
+    if quantity == "|Et|":
+        return np.sqrt(np.abs(f["Ex"]) ** 2 + np.abs(f["Ey"]) ** 2)
+    if quantity == "Sz":  # time-averaged Poynting flux along z, with H stored as Z0*H (units of 1/Z0)
+        return 0.5 * np.real(f["Ex"] * np.conj(f["Hy"]) - f["Ey"] * np.conj(f["Hx"]))
+    a = f[quantity]
+    return {"abs": np.abs, "aligned": phase_aligned, "real": np.real, "imag": np.imag, "phase": np.angle}[part](a)

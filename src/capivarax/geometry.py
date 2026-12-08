@@ -217,3 +217,30 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
         if initialized_here:
             gmsh.finalize()
     return MeshBundle(data.mesh, data.cell_tags, data.facet_tags, geom)
+
+
+def mesh_arrays(bundle: MeshBundle) -> dict[str, Any]:
+    """Vertices, triangles (vertex corners only) and region tags of a serial mesh, for plotting.
+
+    For curved (order > 1) meshes the triangles use the corner nodes only, so the plot shows
+    straight edges; the region map and cell count are exact.
+    """
+    msh = bundle.mesh
+    tdim = msh.topology.dim
+    ncell = msh.topology.index_map(tdim).size_local
+    # Geometry dofmap: the first three nodes of each cell are its corners (any geometric order).
+    tri = np.asarray(msh.geometry.dofmap)[:ncell, :3]
+    xy = msh.geometry.x[:, :2]
+    tags = np.zeros(ncell, np.int32)
+    ct = bundle.cell_tags
+    keep = ct.indices < ncell
+    tags[ct.indices[keep]] = ct.values[keep]
+    regs = bundle.geometry.all_regions
+    return {
+        "points": xy,
+        "triangles": tri.astype(np.int32),
+        "cell_tags": tags,
+        "region_tags": np.array([r.tag for r in regs], np.int32),
+        "region_names": np.array([r.name for r in regs]),
+        "region_materials": np.array([r.material for r in regs]),
+    }

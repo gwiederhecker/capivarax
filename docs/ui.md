@@ -1,0 +1,104 @@
+# Browser interface
+
+`capivarax ui` serves a Panel application (Bokeh server) with Plotly figures. It runs on the same
+conda environment as the solver (`panel`, `plotly` and `pandas` are in `environment.yml`; with pip,
+`pip install -e .[ui]`).
+
+## Design
+* **One code path.** The UI edits the declarative input (the YAML the CLI reads) and calls
+  `capivarax mesh input.yaml`, `capivarax run input.yaml` and `capivarax batch <sweep dir>` in a subprocess. Results come back
+  through `results.json` and the sampled-field `.npz` files. Material and orientation previews call
+  `capivarax.materials` and `capivarax.rotations` directly. No physics lives in `capivarax.ui`;
+  dispersion quantities (beta2, D, gamma, D_int) are displayed exactly as the solver wrote them.
+* **Subprocess per job.** The server never imports DOLFINx/PETSc, stays responsive during a solve,
+  can cancel a run, and isolates gmsh/MPI state between users.
+* **Reproducible runs.** Each run gets `runs/<timestamp>_<name>/` in the workspace with its
+  `input.yaml` and `out/`. Repeat it from a shell with `capivarax run input.yaml`.
+* `ui/model.py` (inputs, jobs, results parsing), `ui/sweeps.py` (parameter sweeps), `ui/expr.py`
+  (field expressions) and `ui/plots.py` (Plotly figures) do not import Panel, so they can be reused from Jupyter or another front end.
+
+## Tabs
+| Tab | What it does |
+|---|---|
+| Structure | YAML editor (schema-validated as you type), geometry preview in input order, **domain symmetry** (PEC/PMC wall on the vertical and/or horizontal mirror plane; the discarded part is shaded), region table with editable material and mesh sizes; open/save input files and examples |
+| Materials & orientation | per region: material and orientation as *cut + rotation* (a named cut, then a rotation about a lab axis with a typed or dragged angle), *Euler angles* (sequence and three typed angles) or any orientation spec; shows R, eps_crystal, eps_lab at a chosen wavelength, the crystal axes in the lab frame and principal indices versus wavelength. *Sweep this angle* sends the rotation to the sweep form |
+| Mesh | global size and geometric order; runs `capivarax mesh` (the reduced domain when symmetry is on); triangle, vertex and edge counts, edge lengths and shape quality; **finite-element unknowns** of the mixed space for the chosen element (transverse, longitudinal, total) and for the other element choices on the same mesh |
+| Run & sweeps | wavelength: single or sweep (uniform in wavelength or frequency), tracked-mode dispersion with optional ring resonator; **parameter sweeps**: up to three nested levels over any numeric input; solver and output settings; progress, log and cancel |
+| Modes | any `results.json` in the workspace, including every point of a sweep; discretisation and solver table (DOFs split by field, constrained DOFs, eigenproblem, boundary and symmetry walls, tolerance, shift, solve time, largest residual); mode table and per-mode tiles; field viewer (below) |
+| Dispersion | any per-mode quantity versus wavelength or frequency for every mode (or the tracked branch); D_int(mu) for resonators; CSV export |
+| Sweeps | results of a parameter sweep: any quantity against any swept parameter, wavelength or frequency, one curve per value of another dimension, remaining dimensions fixed or shown as separate curves; point table, CSV, and *Open selected point in Modes* for its fields |
+
+## Domain symmetry
+`geometry.symmetry: {x: pec|pmc, y: pec|pmc}` meshes only the half `x >= x_c` and/or `y >= y_c` of
+a rectangular domain and puts a PEC or PMC wall on the mirror plane (see `capivarax/symmetry.py`
+for the parity table). For a guide symmetric in x, `x: pec` gives the modes with even E_x (quasi-TE0)
+and `x: pmc` those with even E_y (quasi-TM0). The runner refuses tensors that the mirror does not
+preserve (eps_xy or eps_xz for an x plane), reports the effective area and gamma for the full guide,
+and the UI mirrors the sampled fields back onto the full cross-section with the right parity. The
+UI warns when a region does not look mirror-symmetric, but the geometry is the user's responsibility.
+
+## Parameter sweeps
+A sweep is a list of nested levels, each varying one number of the input: a crystal rotation about
+a lab axis (`@rotate/<region>/<axis>`, applied after the region's orientation), any geometric
+dimension or position, a mesh size, the wavelength (`@wavelength`), `n_target`, user-defined
+material constants. Values are `from, to, points` or an explicit list. Every point is an ordinary
+input in its own directory and runs with the wavelength settings of the form, so each point can be a
+wavelength sweep or a tracked dispersion run:
+
+```
+runs/<stamp>_<name>_sweep/sweep.json          parameters, values, directory of each point
+runs/<stamp>_<name>_sweep/p0000/input.yaml    complete input of the point
+runs/<stamp>_<name>_sweep/p0000/out/          results.json and fields
+```
+
+The UI starts `capivarax batch <sweep dir>`, which runs the points in order, skips finished ones
+(so a stopped sweep resumes) and keeps going when a point fails (`error.txt` in its directory).
+With *Save sampled fields* on, fields are written for every point and wavelength, and for the
+tracked mode at every wavelength of a dispersion run.
+
+## Field viewer
+The plotted quantity is an expression of the sampled fields: `Ex Ey Ez Hx Hy Hz` (complex, H stored
+as Z0 H), `E2`, `H2`, `Sz`, the coordinates `x`, `y`, and the same names with the suffix `_b` for a
+second mode chosen in the viewer, combined with `+ - * / **` and `abs real imag conj angle sqrt exp
+log log10 sin cos tan arctan2 maximum minimum sign`. Presets cover the usual quantities; examples of
+combinations are `abs(Ex)**2 - abs(Ey)**2`, `abs(Ez)**2 / E2`, `real(Ex*conj(Hy_b) - Ey*conj(Hx_b))/2`
+(overlap density of two modes) and `abs(Ex + Ex_b)**2` (beat pattern). Expressions are parsed and
+checked node by node (`ui/expr.py`); nothing else can be evaluated. For a complex result choose the
+part: phase-aligned real part, abs, real, imaginary, phase.
+
+Scale controls: colour map, linear or dB (relative to the peak, with a floor), explicit minimum and
+maximum, symmetric about zero, normalised to the peak, interpolation. View controls: window in x and
+y, region outlines, transverse-field arrows, mirrored or reduced domain, line cuts along x and y
+through the peak or at typed positions (material interfaces marked), and the six components side by
+side. Below the map: minimum, maximum, peak position and the integral over the sampled window.
+
+The "phase-aligned" part rotates the quantity by the phase at its peak before taking the real part.
+The solver fixes one phase per mode, so E_t and E_z are 90 degrees apart and the plain real part of
+one of them is numerically zero.
+
+## Local use
+On Windows, use WSL (Ubuntu): conda-forge has no Windows builds of SLEPc or complex PETSc, so the
+environment cannot be created natively. Start the UI with `capivarax ui --no-browser` inside WSL and
+open http://localhost:5006 in the Windows browser (WSL2 forwards localhost).
+```bash
+conda activate capivarax
+capivarax ui                         # browser opens at http://localhost:5006
+capivarax ui --workspace ~/sims --port 5010
+python -m capivarax.ui               # same thing
+```
+
+## Docker
+`docker run --rm -p 5006:5006 -v "$PWD/runs:/work" ghcr.io/gwiederhecker/capivarax` serves the UI with
+`/work` as the workspace (see `Dockerfile`; Windows: `docs/windows.md`).
+
+## Server
+```bash
+capivarax ui --address 0.0.0.0 --port 5006 --allow-websocket-origin myhost.example.org:5006 \
+             --workspace /srv/capivarax --no-browser
+# or with Panel's own server (several processes, auth, prefix, TLS ...):
+CAPIVARAX_WORKSPACE=/srv/capivarax panel serve "$(python -c 'import capivarax.ui.app as a; print(a.__file__)')" \
+    --address 0.0.0.0 --allow-websocket-origin myhost.example.org:5006
+```
+Everyone connected shares the workspace. Panel's `--basic-auth` or `--oauth-provider` options add
+authentication, and a reverse proxy can add TLS. Long runs are separate processes, so
+they can also be handed to a batch system later by replacing `model.Job`.

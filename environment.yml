@@ -2,8 +2,11 @@
 name: capivarax
 channels:
   - conda-forge
+  - nodefaults
 dependencies:
   - python=3.12
+  - pip
+  - setuptools
   - fenics-dolfinx=0.11
   - petsc=*=complex*
   - slepc=*=complex*
@@ -16,3 +19,7 @@ dependencies:
   - pytest
   - jsonschema
   - matplotlib
+  # browser UI (capivarax ui)
+  - panel>=1.4
+  - plotly
+  - pandas

@@ -29,11 +29,18 @@ GPL-3.0-or-later.
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric and PML will enter.
 
 ## Install
+Linux or macOS. On Windows, use Docker Desktop or WSL (see `docs/windows.md`); conda-forge has no Windows
+build of SLEPc or complex PETSc.
 ```bash
 conda env create -f environment.yml      # or mamba / micromamba
 conda activate capivarax
 pip install -e . --no-deps
 pytest                                   # ~30 s
+```
+
+Docker (any OS, includes the browser UI):
+```bash
+docker run --rm -p 5006:5006 -v "$PWD/runs:/work" ghcr.io/gwiederhecker/capivarax   # then open http://localhost:5006
 ```
 
 ## Use
@@ -67,6 +74,25 @@ solver: {num_modes: 4, element: {family: N1curl, degree: 2}}
 output: {directory: out, fields: {grid: [201, 126]}}
 ```
 
+### Browser interface
+```bash
+capivarax ui                              # opens http://localhost:5006, runs stored under ./runs
+capivarax ui --workspace ~/sims           # another workspace
+```
+Seven tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, region
+table, PEC/PMC symmetry planes to solve half or a quarter of the domain), **Materials &
+orientation** (per-region crystal cut, typed rotation or Euler angles, with R, eps_crystal, eps_lab
+and a 3D view of the crystal axes), **Mesh** (gmsh mesh, quality statistics, finite-element unknown
+counts), **Run & sweeps** (wavelength sweeps, tracked-mode dispersion, and nested sweeps of any
+numeric input such as a crystal angle or a width), **Modes** (solver and DOF information, mode
+table, field viewer for any expression of the field components of one or two modes with full
+control of colour scale, window and line cuts), **Dispersion** (n_eff, n_g, beta2, D, gamma ...
+versus wavelength or frequency; D_int for resonators; CSV) and **Sweeps** (any quantity against any
+swept parameter). The UI only edits the input file and calls `capivarax mesh`, `run` or `batch` in
+a subprocess, so a run started from the browser is the same as one from the shell; its `input.yaml`
+is kept next to its results.
+See `docs/ui.md` for symmetry, sweeps, the field viewer and server deployment.
+
 Python:
 ```python
 from capivarax.runner import run
@@ -91,6 +117,7 @@ src/capivarax/
   transforms.py       coordinate-transformation hook (identity, stretch; helicoidal/PML next)
   solver.py           OpticalModeSolver: PEP and EPS drivers, normalisation, mode properties
   runner.py, cli.py   YAML/JSON driver, results.json, field sampling
+  ui/                 browser UI (Panel + Plotly): model.py and plots.py have no GUI dependency
   schema/             JSON Schema of the input
 tests/                pytest: rotations, materials, analytic FEM checks, invariances, runner
 validation/           convergence study; silica nanowire vs exact HE11 dispersion
