@@ -14,6 +14,10 @@ PALETTE = ["#4C78A8", "#F58518", "#54A24B", "#E45756", "#72B7B2", "#B279A2", "#F
 
 LABELS = {
     "wavelength_um": "wavelength (µm)",
+    "frequency_GHz": "frequency (GHz)",
+    "phase_velocity_m_per_s": "phase velocity (m/s)",
+    "group_velocity_m_per_s": "group velocity (m/s)",
+    "q_per_um": "q (1/µm)",
     "frequency_THz": "frequency (THz)",
     "neff": "n<sub>eff</sub>",
     "neff_imag": "Im n<sub>eff</sub>",
@@ -320,6 +324,7 @@ def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title
                  scale: str = "linear", zmin: float | None = None, zmax: float | None = None, symmetric: bool = False,
                  normalise: bool = False, db_floor: float = -40.0, smooth: bool = False, outlines: bool = True,
                  arrows: bool = False, arrow_stride: int = 8, window: tuple | None = None,
+                 arrow_keys: tuple[str, str] = ("Ex", "Ey"),
                  cut_x: float | None = None, cut_y: float | None = None, height: int = 560) -> go.Figure:
     """A real 2D map on the sampled grid with full control of the colour scale.
 
@@ -362,9 +367,9 @@ def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title
             fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", hoverinfo="skip", showlegend=False,
                                        line=dict(color="rgba(255,255,255,0.85)" if dark else "rgba(0,0,0,0.7)", width=1)))
     if arrows:
-        xs, ys = _arrow_segments(f, arrow_stride)
+        xs, ys = _arrow_segments(f, arrow_stride, arrow_keys)
         fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", line=dict(color="#39d5ff" if dark else "#0b6", width=1.2),
-                                   name="E<sub>t</sub>", hoverinfo="skip", showlegend=False))
+                                   name="transverse field", hoverinfo="skip", showlegend=False))
     for val, axis in ((cut_x, "x"), (cut_y, "y")):
         if val is not None:
             kw = dict(line=dict(color="#7CFC00" if dark else "#d62728", width=1, dash="dot"))
@@ -379,16 +384,16 @@ def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title
     return _layout(fig, title, equal=True, height=height)
 
 
-def _arrow_segments(f: dict[str, np.ndarray], stride: int = 8) -> tuple[list, list]:
-    """Line segments (NaN separated) for arrows of the phase-aligned transverse E field."""
+def _arrow_segments(f: dict[str, np.ndarray], stride: int = 8, keys: tuple[str, str] = ("Ex", "Ey")) -> tuple[list, list]:
+    """Line segments (NaN separated) for arrows of a phase-aligned transverse field (E, or u for elastic modes)."""
     s = max(int(stride), 1)
     X, Y = np.meshgrid(f["x"][::s], f["y"][::s])
     # One phase for both transverse components (taken where |Et| peaks), so the arrows show E_t's real shape.
-    Ex, Ey = np.nan_to_num(f["Ex"]), np.nan_to_num(f["Ey"])
+    Ex, Ey = np.nan_to_num(f[keys[0]]), np.nan_to_num(f[keys[1]])
     k = np.argmax(np.abs(Ex) ** 2 + np.abs(Ey) ** 2)
     ref = Ex.ravel()[k] if abs(Ex.ravel()[k]) >= abs(Ey.ravel()[k]) else Ey.ravel()[k]
     ph = np.conj(ref) / abs(ref) if abs(ref) > 0 else 1.0
-    U, V = np.real(f["Ex"][::s, ::s] * ph), np.real(f["Ey"][::s, ::s] * ph)
+    U, V = np.real(f[keys[0]][::s, ::s] * ph), np.real(f[keys[1]][::s, ::s] * ph)
     mag = np.nanmax(np.hypot(U, V)) or 1.0
     L = 0.9 * s * (f["x"][1] - f["x"][0]) / mag
     xs, ys = [], []
@@ -486,6 +491,38 @@ def dispersion_figure(series: dict[str, dict[str, np.ndarray]], y: str, x: str =
         for tr in fig.data:
             tr.customdata = C_UM_THZ / np.asarray(tr.x)
     return _layout(fig, title, height=480)
+
+
+FAMILY_COLORS = {"L": "#1f77b4", "T": "#d62728", "F": "#2ca02c", "n2": "#ff7f0e", "n3": "#9467bd", "n4": "#8c564b",
+                 "mode": "#7f7f7f"}
+
+
+def acoustic_dispersion_figure(rows: list[dict[str, Any]], y: str = "frequency_GHz", selected: int | None = None,
+                               title: str = "", height: int = 480) -> go.Figure:
+    """Elastic modes against the axial wavenumber q, one colour per family (L, T, F, n2, ...)."""
+    fig = go.Figure()
+    fams = sorted({r.get("family") or "mode" for r in rows}, key=lambda k: list(FAMILY_COLORS).index(k)
+                  if k in FAMILY_COLORS else 99)
+    names = {"L": "L (n = 0)", "T": "T (n = 0, torsional)", "F": "F (n = 1, flexural)"}
+    for fam in fams:
+        sub = [(i, r) for i, r in enumerate(rows) if (r.get("family") or "mode") == fam and r.get(y) is not None]
+        if not sub:
+            continue
+        fig.add_trace(go.Scatter(
+            x=[r["q_per_um"] for _, r in sub], y=[r[y] for _, r in sub], mode="markers",
+            name=names.get(fam, f"n = {fam[1:]}" if fam.startswith("n") and fam[1:].isdigit() else fam),
+            marker=dict(size=7, color=FAMILY_COLORS.get(fam, "#7f7f7f"), line=dict(width=0)),
+            customdata=[[i, r["mode"], r.get("phase_velocity_m_per_s") or np.nan, r.get("group_velocity_m_per_s") or np.nan]
+                        for i, r in sub],
+            hovertemplate="q = %{x:.4g} /µm<br>%{y:.6g}<br>mode %{customdata[1]}<br>v_p = %{customdata[2]:.1f} m/s"
+                          "<br>v_g = %{customdata[3]:.1f} m/s<extra></extra>"))
+    if selected is not None and 0 <= selected < len(rows) and rows[selected].get(y) is not None:
+        r = rows[selected]
+        fig.add_trace(go.Scatter(x=[r["q_per_um"]], y=[r[y]], mode="markers", name="selected", hoverinfo="skip",
+                                 marker=dict(size=15, color="rgba(0,0,0,0)", line=dict(width=2, color=INK))))
+    fig.update_xaxes(title="axial wavenumber q (1/µm)")
+    fig.update_yaxes(title=label(y))
+    return _layout(fig, title, height=height)
 
 
 def dint_figure(res: dict[str, Any]) -> go.Figure:

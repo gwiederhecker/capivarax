@@ -30,6 +30,10 @@ GPL-3.0-or-later.
 * PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
 * Rectangular or circular PML (`geometry.pml`) for leaky modes: complex `n_eff` and leakage loss, validated against the exact
   anti-resonant capillary (`validation/capillary_pml.py`).
+* Acoustic (elastic) modes, `physics: acoustic`: given the axial wavenumber, eigenfrequencies,
+  phase and group velocities and displacement fields of the solid regions (traction-free surfaces),
+  full anisotropic stiffness; validated against the exact Pochhammer-Chree modes of a silica rod
+  (`docs/acoustic.md`, `validation/silica_rod_acoustic.py`).
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
 ## Install

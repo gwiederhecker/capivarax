@@ -1,0 +1,20 @@
+# Elastic modes of a 1 um diameter silica rod in vacuum (Pochhammer-Chree benchmark,
+# validation/silica_rod_acoustic.py).  Vacuum has no stiffness, so it is left out of the
+# elastic problem and the rod surface is traction-free.
+name: silica rod, d = 1 um, acoustic modes
+physics: acoustic
+materials:
+  library: [builtin, numbat]          # SiO2_2013_Laude: c11 78, c12 16, c44 31 GPa, rho 2203 kg/m^3
+geometry:
+  domain: {shape: rectangle, center: [0, 0], width: 1.2, height: 1.2, material: Vacuum}
+  regions:
+    - {name: rod, shape: circle, center: [0, 0], radius: 0.5, material: SiO2_2013_Laude}
+  mesh: {size: 0.05, order: 2}
+wavenumber: {start: 1.0, stop: 12.0, step: 1.0}   # axial q, 1/um (q = 2 beta for backward SBS)
+solver:
+  num_modes: 12
+  element: {degree: 2}
+  boundary: free
+output:
+  directory: out_silica_rod
+  fields: {grid: [81, 81]}

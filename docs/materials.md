@@ -51,7 +51,7 @@ photoelastic tensors use the (non-symmetric) Nye form. Anything else: give the f
 LiNbO3 (congruent, Zelmon 1997), Al2O3 (sapphire, Malitson), KTP (Kato 2002)`.
 Optical coefficients were taken from the refractiveindex.info database (CC0), which transcribes the
 primary sources cited in the file; the values were checked against published indices in
-`tests/test_materials.py`. Acoustic data (Si stiffness, Si and SiO2 photoelastic constants) are cited per entry and not yet used by any solver.
+`tests/test_materials.py`. Acoustic data (Si stiffness, Si and SiO2 photoelastic constants) are cited per entry; density and stiffness are used by the elastic solver (`docs/acoustic.md`), photoelastic constants not yet.
 
 ## NumBAT material library
 NumBAT's `backend/material_data/*.json` (46 files, commit `c8c9871`, 1 Dec 2026) is bundled
