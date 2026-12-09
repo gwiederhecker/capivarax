@@ -170,6 +170,10 @@ class App:
         self.sweep_rows: list[dict[str, Any]] = []
         self.job: M.Job | None = None
         self.job_dir: str | None = None
+        self.ac_job: M.Job | None = None
+        self.ac_job_dir: str | None = None
+        self.ac_results: M.AcousticResults | None = None
+        self.ac_rows: list[dict[str, Any]] = []
         self.mesh_job: M.Job | None = None
         self.mesh_path: str | None = None
         self.mesh_counts: tuple[int, int] | None = None
@@ -185,6 +189,7 @@ class App:
         self._build_modes()
         self._build_dispersion()
         self._build_sweeps()
+        self._build_acoustic()
         self._set_cfg(self.cfg, source="init")
         self._refresh_results_list()
         self._refresh_sweep_list()
@@ -230,6 +235,8 @@ class App:
         self.messages.alert_type = "warning" if allp else "success"
         self._refresh_geometry()
         self._refresh_region_table()
+        if hasattr(self, "ac_solids"):
+            self._ac_refresh_solids()
         names = [r["name"] for r in M.region_list(cfg)]
         cur = self.or_region.value
         self.or_region.options = names
@@ -258,6 +265,10 @@ class App:
             ("Element", f"{el.get('family', 'N1curl')} {el.get('degree', 2)}"),
             ("Wavelengths", f"{wls[0]:g} µm" if len(wls) == 1 else (f"{len(wls)}: {min(wls):g} to {max(wls):g} µm" if wls else "-")),
         ]
+        if cfg.get("physics") == "acoustic":
+            qs = M.wavelengths_of({"wavelength": cfg.get("wavenumber")}) if cfg.get("wavenumber") is not None else []
+            rows[2] = ("Element", f"Lagrange {el.get('degree', 2)} (acoustic)")
+            rows[3] = ("Wavenumbers q", f"{qs[0]:g} /µm" if len(qs) == 1 else (f"{len(qs)}: {min(qs):g} to {max(qs):g} /µm" if qs else "-"))
         if "dispersion" in cfg:
             rows.append(("Dispersion", "tracked mode"))
         levels = self._levels(quiet=True)
@@ -932,11 +943,12 @@ class App:
         s = cfg.get("solver", {}) or {}
         self.so_modes.value = int(s.get("num_modes", 4))
         el = s.get("element", {}) or {}
-        self.so_family.value = el.get("family", "N1curl")
+        self.so_family.value = el.get("family") if el.get("family") in self.so_family.options else "N1curl"
         self.so_degree.value = int(el.get("degree", 2))
         self.so_target.value = s.get("n_target")
         b = s.get("boundary", "pec")
-        self.so_bc.value = b if isinstance(b, str) else b.get("default", "pec")
+        b = b if isinstance(b, str) else b.get("default", "pec")
+        self.so_bc.value = b if b in self.so_bc.options else "pec"  # free/fixed belong to physics: acoustic
         o = cfg.get("output", {}) or {}
         self.so_ng.value = bool(o.get("group_index", True))
         g = (o.get("fields") or {}).get("grid") if o.get("fields") else None
@@ -1317,6 +1329,11 @@ class App:
                 if os.path.exists(cand):
                     path = cand
                     break
+        if M.AcousticResults.is_acoustic(path):
+            self._load_acoustic(path)
+            if self.tabs is not None:
+                self.tabs.active = 6
+            return
         try:
             self.results = M.Results(path)
         except Exception as e:  # noqa: BLE001
@@ -1698,12 +1715,216 @@ class App:
     def _sweep_csv(self):
         return io.StringIO(self._sweep_filtered().to_csv(index=False) if self.sweep_rows else "")
 
+    # ================================================================== 8 acoustic (elastic) modes
+    def _build_acoustic(self) -> None:
+        self.ac_mode = pn.widgets.RadioButtonGroup(options=["single q", "sweep"], value="sweep", button_type="primary",
+                                                   button_style="outline")
+        self.ac_q = pn.widgets.FloatInput(name="q (1/µm)", value=11.0, step=0.1, start=0.0, width=130)
+        self.ac_q0 = pn.widgets.FloatInput(name="From (1/µm)", value=0.5, step=0.1, start=0.0, width=110)
+        self.ac_q1 = pn.widgets.FloatInput(name="To (1/µm)", value=12.0, step=0.1, start=0.0, width=110)
+        self.ac_nq = pn.widgets.IntInput(name="Points", value=24, start=2, end=2001, width=90)
+        self.ac_neff = pn.widgets.FloatInput(name="Optical n_eff", value=None, step=0.01, width=120)
+        self.ac_wl = pn.widgets.FloatInput(name="λ (µm)", value=1.55, step=0.01, start=1e-3, width=100)
+        self.ac_sbs = pn.widgets.Button(name="Set q = 2β (backward SBS)", width=210, align="end")
+        self.ac_sbs.on_click(self._ac_set_sbs)
+        self.ac_modes = pn.widgets.IntInput(name="Modes per q", value=12, start=1, end=400, width=110)
+        self.ac_degree = pn.widgets.IntSlider(name="Degree (Lagrange)", start=1, end=4, value=2, width=150)
+        self.ac_bc = pn.widgets.Select(name="Outer boundary of the solid", options=["free", "fixed"], width=170)
+        self.ac_target = pn.widgets.FloatInput(name="Frequency target (GHz, blank = lowest)", value=None, step=0.5,
+                                               width=230)
+        self.ac_fields = pn.widgets.Checkbox(name="Save displacement fields", value=True)
+        self.ac_nx = pn.widgets.IntInput(name="grid nx", value=121, start=2, width=100)
+        self.ac_ny = pn.widgets.IntInput(name="ny", value=121, start=2, width=100)
+        self.ac_run = pn.widgets.Button(name="Run acoustic modes", button_type="success", width=190, height=40)
+        self.ac_run.on_click(self._ac_start)
+        self.ac_cancel = pn.widgets.Button(name="Cancel", button_type="danger", button_style="outline", width=100,
+                                           height=40, disabled=True)
+        self.ac_cancel.on_click(lambda e: self.ac_job and self.ac_job.cancel())
+        self.ac_status = pn.pane.Markdown("Idle.")
+        self.ac_solids = pn.pane.HTML("")
+        self.ac_summary = pn.pane.Markdown("Run, or load acoustic results from the **Modes** tab list.")
+        self.ac_y = pn.widgets.Select(name="Plot", options={"frequency (GHz)": "frequency_GHz",
+                                                           "phase velocity (m/s)": "phase_velocity_m_per_s",
+                                                           "group velocity (m/s)": "group_velocity_m_per_s"},
+                                      width=200)
+        self.ac_y.param.watch(lambda e: self._ac_plot(), "value")
+        self.ac_fig = pn.pane.Plotly(height=480)
+        self.ac_fig.param.watch(self._ac_click, "click_data")
+        self.ac_table = pn.widgets.Tabulator(pd.DataFrame(), height=300, show_index=False, disabled=True,
+                                             selectable=1, pagination=None, layout="fit_data_table")
+        self.ac_table.param.watch(lambda e: self._ac_show_mode(), "selection")
+        self.ac_qty = pn.widgets.Select(name="Show", options=["|u|", "|u_t|", "|u_z|", "Re u_x", "Re u_y", "Re u_z"],
+                                        width=130)
+        self.ac_arrows = pn.widgets.Checkbox(name="In-plane displacement arrows", value=True, align="end")
+        for w in (self.ac_qty, self.ac_arrows):
+            w.param.watch(lambda e: self._ac_show_mode(), "value")
+        self.ac_tiles = pn.pane.HTML("")
+        self.ac_field = pn.pane.Plotly(height=520)
+        for w in (self.ac_mode, self.ac_fields):
+            w.param.watch(lambda e: self._ac_visibility(), "value")
+        self._ac_visibility()
+        left = pn.Column(
+            card("Axial wavenumber", self.ac_mode, self.ac_q, pn.Row(self.ac_q0, self.ac_q1, self.ac_nq),
+                 pn.Row(self.ac_neff, self.ac_wl, self.ac_sbs),
+                 note("Elastic modes at fixed axial wavenumber q: displacement u exp(i(qz − Ωt)); the solver returns "
+                      "the frequencies Ω/2π. Backward Brillouin scattering couples to q = 2β = 4π n<sub>eff</sub>/λ.")),
+            card("Solid and void", self.ac_solids,
+                 note("Geometry and materials come from <b>Structure</b>. Regions whose material has a density and a "
+                      "stiffness tensor (<code>acoustic: {density, stiffness_voigt}</code>) are solid; the others "
+                      "(vacuum, air) are left out, so the solid surface is traction-free. The full anisotropic "
+                      "stiffness and the crystal orientations of <b>Materials &amp; orientation</b> are used. PML, twist "
+                      "and symmetry are optical-only for now and are dropped.")),
+        )
+        right = pn.Column(
+            card("Solver", pn.Row(self.ac_modes, self.ac_degree), pn.Row(self.ac_bc, self.ac_target),
+                 self.ac_fields, pn.Row(self.ac_nx, self.ac_ny)),
+            card("Run", pn.Row(self.ac_run, self.ac_cancel), self.ac_status), width=470, sizing_mode="fixed")
+        results = pn.Column(
+            card("Acoustic dispersion", self.ac_summary, self.ac_y, self.ac_fig),
+            pn.Row(card("Modes (click a row or a point)", self.ac_table),
+                   card("Displacement", pn.Row(self.ac_qty, self.ac_arrows), self.ac_tiles, self.ac_field)))
+        self.tab_acoustic = pn.Column(pn.Row(left, right), results)
+
+    def _ac_visibility(self) -> None:
+        single = self.ac_mode.value == "single q"
+        self.ac_q.visible = single
+        for w in (self.ac_q0, self.ac_q1, self.ac_nq):
+            w.visible = not single
+        self.ac_nx.disabled = self.ac_ny.disabled = not self.ac_fields.value
+
+    def _ac_set_sbs(self, event=None) -> None:
+        if not self.ac_neff.value or not self.ac_wl.value:
+            self.ac_status.object = "Enter the optical n_eff and wavelength first (from the **Modes** tab)."
+            return
+        self.ac_mode.value = "single q"
+        self.ac_q.value = round(M.backward_sbs_wavenumber(self.ac_neff.value, self.ac_wl.value), 6)
+
+    def _ac_refresh_solids(self) -> None:
+        try:
+            lib = M.library_of(self.cfg, self.workspace)
+            from ..elastic import is_solid
+
+            rows = []
+            for r in M.region_list(self.cfg):
+                mat = r.get("material")
+                ok = mat in lib and is_solid(lib[mat])
+                rows.append((f"{r.get('name')} ({mat})", "solid" if ok else "void (no density/stiffness)"))
+            self.ac_solids.object = kv_html(rows)
+            if not any(v == "solid" for _, v in rows):
+                self.ac_solids.object += ("<div class='cx-note'>No solid region: the built-in library has no elastic "
+                                          "constants yet; add <code>numbat</code> to <code>materials.library</code> "
+                                          "(e.g. SiO2_2013_Laude, Si_2016_Smith) or define <code>acoustic:</code> "
+                                          "data inline.</div>")
+            if self.cfg.get("physics") == "acoustic" and self.cfg.get("wavenumber") is not None:
+                qs = M.wavelengths_of({"wavelength": self.cfg["wavenumber"]})
+                if len(qs) == 1:
+                    self.ac_mode.value, self.ac_q.value = "single q", qs[0]
+                elif qs:
+                    self.ac_mode.value = "sweep"
+                    self.ac_q0.value, self.ac_q1.value, self.ac_nq.value = qs[0], qs[-1], len(qs)
+        except Exception as e:  # noqa: BLE001
+            self.ac_solids.object = f"<div class='cx-note'>Materials could not be checked: {html.escape(str(e))}</div>"
+
+    def _ac_input(self) -> dict[str, Any]:
+        if self.ac_mode.value == "single q":
+            q: Any = float(self.ac_q.value)
+        else:
+            a, b, n = float(self.ac_q0.value), float(self.ac_q1.value), int(self.ac_nq.value)
+            step = (b - a) / (n - 1)
+            q = {"start": a, "stop": float(f"{a + (n - 1) * step:.12g}"), "step": float(f"{step:.12g}")}
+        grid = (int(self.ac_nx.value), int(self.ac_ny.value)) if self.ac_fields.value else None
+        return M.acoustic_input(self.cfg, q, num_modes=int(self.ac_modes.value), degree=int(self.ac_degree.value),
+                                boundary=self.ac_bc.value, frequency_target_GHz=self.ac_target.value, grid=grid)
+
+    def _ac_start(self, event=None) -> None:
+        if self.ac_job and self.ac_job.running:
+            return
+        try:
+            self.ac_job, self.ac_job_dir = M.start_run(self.workspace, self._ac_input())
+        except Exception as e:  # noqa: BLE001
+            self.ac_status.object = f"**Could not start:** {e}"
+            return
+        self.ac_run.disabled, self.ac_cancel.disabled = True, False
+        self.ac_status.object = f"Running in `{os.path.relpath(self.ac_job_dir, self.workspace)}`"
+        self._ac_cb = pn.state.add_periodic_callback(self._ac_poll, period=500)
+
+    def _ac_poll(self) -> None:
+        j = self.ac_job
+        if j is None:
+            return
+        rel = os.path.relpath(self.ac_job_dir, self.workspace)
+        last = next((ln for ln in reversed(j.log) if ln.startswith("q=")), "")
+        if j.running:
+            self.ac_status.object = f"Running in `{rel}` ({time.time() - j.started:.0f} s) {html.escape(last[:90])}"
+            return
+        self._ac_cb.stop()
+        self.ac_run.disabled, self.ac_cancel.disabled = False, True
+        res = os.path.join(self.ac_job_dir, "out", "results.json")
+        if j.ok and os.path.exists(res):
+            self.ac_status.object = f"Finished in {time.time() - j.started:.0f} s."
+            self._load_acoustic(res)
+            self._refresh_results_list()
+        else:
+            self.ac_status.object = (f"**Run failed or was cancelled** (exit code {j.returncode}).\n\n```\n"
+                                     + "\n".join(j.log[-25:]) + "\n```")
+
+    def _load_acoustic(self, path: str) -> None:
+        try:
+            self.ac_results = M.AcousticResults(path)
+        except Exception as e:  # noqa: BLE001
+            self.ac_summary.object = f"**Could not load** `{path}`: {e}"
+            return
+        r = self.ac_results
+        self.ac_rows = r.rows()
+        self.ac_summary.object = r.summary() + f"\n\n`{r.path}`"
+        df = pd.DataFrame(self.ac_rows).drop(columns=["field_file", "solve"], errors="ignore")
+        self._syncing = True
+        try:
+            self.ac_table.value = df
+            self.ac_table.formatters = {c: NumberFormatter(format=_num_format(c)) for c in df.columns if df[c].dtype.kind == "f"}
+            self.ac_table.selection = [0] if len(df) else []
+        finally:
+            self._syncing = False
+        self._ac_plot()
+        self._ac_show_mode()
+
+    def _ac_plot(self) -> None:
+        sel = self.ac_table.selection[0] if self.ac_table.selection else None
+        self.ac_fig.object = P.acoustic_dispersion_figure(self.ac_rows, self.ac_y.value, selected=sel)
+
+    def _ac_click(self, event) -> None:
+        pts = (event.new or {}).get("points") or []
+        if pts and pts[0].get("customdata"):
+            self.ac_table.selection = [int(pts[0]["customdata"][0])]
+
+    def _ac_show_mode(self) -> None:
+        if self._syncing or self.ac_results is None or not self.ac_table.selection:
+            return
+        i = self.ac_table.selection[0]
+        row = self.ac_rows[i]
+        tl = [("Mode", f"{row['mode']} at q = {row['q_per_um']:g} /µm"), ("Frequency", f"{row['frequency_GHz']:.6g} GHz"),
+              ("Family", row.get("family") or "-")]
+        for k, lab, fmt in (("azimuthal_order", "azimuthal order", "{:.3f}"), ("phase_velocity_m_per_s", "v_p (m/s)", "{:.1f}"),
+                            ("group_velocity_m_per_s", "v_g (m/s)", "{:.1f}"), ("axial_fraction", "axial |u_z|² fraction", "{:.3f}"),
+                            ("torsional_fraction", "torsional |u_θ|² fraction", "{:.3f}")):
+            if row.get(k) is not None:
+                tl.append((lab, fmt.format(row[k])))
+        self.ac_tiles.object = tiles_html(tl)
+        f = self.ac_results.fields(row)
+        if f is None:
+            self.ac_field.object = None
+        else:
+            z = M.displacement_quantity(f, self.ac_qty.value)
+            self.ac_field.object = P.image_figure(f, z, label=self.ac_qty.value, arrows=bool(self.ac_arrows.value),
+                                                  arrow_keys=("ux", "uy"), height=520)
+        self._ac_plot()
+
     # ================================================================== layout
     def view(self) -> pn.template.FastListTemplate:
         self.tabs = pn.Tabs(
             ("Structure", self.tab_structure), ("Materials & orientation", self.tab_orientation), ("Mesh", self.tab_mesh),
             ("Run & sweeps", self.tab_run), ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion),
-            ("Sweeps", self.tab_sweeps), dynamic=False)
+            ("Acoustic modes", self.tab_acoustic), ("Sweeps", self.tab_sweeps), dynamic=False)
         from .. import __version__
 
         return pn.template.FastListTemplate(

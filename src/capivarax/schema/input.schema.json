@@ -5,13 +5,20 @@
   "description": "Lengths and wavelengths in micrometres. Solver frame: x, y transverse (y = wafer normal), z propagation.",
   "type": "object",
   "required": [
-    "geometry",
-    "wavelength"
+    "geometry"
   ],
   "additionalProperties": false,
   "properties": {
     "name": {
       "type": "string"
+    },
+    "physics": {
+      "enum": [
+        "optical",
+        "acoustic"
+      ],
+      "default": "optical",
+      "description": "optical (default): electromagnetic modes at given wavelength(s). acoustic: elastic modes of the solid regions at given axial wavenumber(s) q; regions whose material has no density/stiffness are void (traction-free)."
     },
     "materials": {
       "type": "object",
@@ -261,6 +268,40 @@
         }
       ]
     },
+    "wavenumber": {
+      "description": "physics: acoustic. Axial wavenumber q (1/um): a number, a list, or {start, stop, step}",
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "start",
+            "stop",
+            "step"
+          ],
+          "properties": {
+            "start": {
+              "type": "number"
+            },
+            "stop": {
+              "type": "number"
+            },
+            "step": {
+              "type": "number"
+            }
+          }
+        }
+      ]
+    },
     "solver": {
       "type": "object",
       "additionalProperties": false,
@@ -306,8 +347,10 @@
             "family": {
               "enum": [
                 "N1curl",
-                "N2curl"
-              ]
+                "N2curl",
+                "Lagrange"
+              ],
+              "description": "N1curl/N2curl (optical); Lagrange (acoustic, the default there)"
             },
             "degree": {
               "type": "integer",
@@ -321,7 +364,9 @@
             {
               "enum": [
                 "pec",
-                "pmc"
+                "pmc",
+                "free",
+                "fixed"
               ]
             },
             {
@@ -331,31 +376,41 @@
                 "default": {
                   "enum": [
                     "pec",
-                    "pmc"
+                    "pmc",
+                    "free",
+                    "fixed"
                   ]
                 },
                 "left": {
                   "enum": [
                     "pec",
-                    "pmc"
+                    "pmc",
+                    "free",
+                    "fixed"
                   ]
                 },
                 "right": {
                   "enum": [
                     "pec",
-                    "pmc"
+                    "pmc",
+                    "free",
+                    "fixed"
                   ]
                 },
                 "top": {
                   "enum": [
                     "pec",
-                    "pmc"
+                    "pmc",
+                    "free",
+                    "fixed"
                   ]
                 },
                 "bottom": {
                   "enum": [
                     "pec",
-                    "pmc"
+                    "pmc",
+                    "free",
+                    "fixed"
                   ]
                 }
               }
@@ -399,6 +454,22 @@
               "minimum": 1
             }
           }
+        },
+        "frequency_target_GHz": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "physics: acoustic. Shift (GHz); default: lowest modes"
+        },
+        "center": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "physics: acoustic. Axis for azimuthal order / family labels (L, T, F, ...), um"
         }
       }
     },
@@ -994,5 +1065,23 @@
         }
       }
     }
-  }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "wavelength"
+      ]
+    },
+    {
+      "required": [
+        "physics",
+        "wavenumber"
+      ],
+      "properties": {
+        "physics": {
+          "const": "acoustic"
+        }
+      }
+    }
+  ]
 }

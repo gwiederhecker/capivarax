@@ -539,3 +539,113 @@ def field_quantity(f: dict[str, np.ndarray], quantity: str, part: str = "abs") -
         return 0.5 * np.real(f["Ex"] * np.conj(f["Hy"]) - f["Ey"] * np.conj(f["Hx"]))
     a = f[quantity]
     return {"abs": np.abs, "aligned": phase_aligned, "real": np.real, "imag": np.imag, "phase": np.angle}[part](a)
+
+
+# ----------------------------------------------------------------------------- acoustic (elastic) modes
+ACOUSTIC_FAMILIES = {"L": "longitudinal (n = 0)", "T": "torsional (n = 0)", "F": "flexural (n = 1)"}
+
+
+def backward_sbs_wavenumber(neff: float, wavelength_um: float) -> float:
+    """Acoustic wavenumber of backward Brillouin scattering, q = 2 beta = 4 pi n_eff / lambda (1/um)."""
+    return 4 * np.pi * float(neff) / float(wavelength_um)
+
+
+def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, degree: int = 2,
+                   boundary: str = "free", frequency_target_GHz: float | None = None,
+                   grid: tuple[int, int] | None = (121, 121)) -> dict[str, Any]:
+    """An acoustic run from the current (optical) input: same name, materials and geometry, with
+    ``physics: acoustic``, the wavenumber(s) and elastic solver settings.  Optical-only keys
+    (wavelength, dispersion, PML, twist, symmetry, Nedelec element) are dropped."""
+    name = str(cfg.get("name") or "run")
+    out: dict[str, Any] = {"name": name if cfg.get("physics") == "acoustic" else f"{name} (acoustic)",
+                           "physics": "acoustic"}
+    if cfg.get("materials"):
+        out["materials"] = copy.deepcopy(cfg["materials"])
+    g = copy.deepcopy(cfg.get("geometry") or {})
+    for k in ("pml", "twist", "symmetry", "clip"):
+        g.pop(k, None)
+    out["geometry"] = g
+    out["wavenumber"] = wavenumber
+    s: dict[str, Any] = {"num_modes": int(num_modes), "element": {"degree": int(degree)}, "boundary": boundary}
+    if frequency_target_GHz:
+        s["frequency_target_GHz"] = float(frequency_target_GHz)
+    out["solver"] = s
+    out["output"] = {"fields": {"grid": [int(grid[0]), int(grid[1])]}} if grid else {}
+    return out
+
+
+class AcousticResults:
+    """A ``results.json`` written by ``physics: acoustic`` and its displacement files."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self.dir = os.path.dirname(self.path)
+        with open(self.path, encoding="utf-8") as fh:
+            self.data: dict[str, Any] = json.load(fh)
+        if self.data.get("physics") != "acoustic":
+            raise ValueError("not an acoustic results file")
+
+    @staticmethod
+    def is_acoustic(path: str) -> bool:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                head = fh.read(400)
+            return '"physics": "acoustic"' in head
+        except OSError:
+            return False
+
+    @property
+    def name(self) -> str:
+        return self.data.get("name") or self.path
+
+    def rows(self) -> list[dict[str, Any]]:
+        rows = []
+        for i, s in enumerate(self.data.get("solves", [])):
+            for m in s.get("modes", []):
+                rows.append({
+                    "solve": i, "mode": m["index"], "q_per_um": s["wavenumber_per_um"],
+                    "frequency_GHz": m["frequency_GHz"], "family": m.get("family", ""),
+                    "azimuthal_order": m.get("azimuthal_order"),
+                    "phase_velocity_m_per_s": m.get("phase_velocity_m_per_s"),
+                    "group_velocity_m_per_s": m.get("group_velocity_m_per_s"),
+                    "axial_fraction": m.get("axial_fraction"), "torsional_fraction": m.get("torsional_fraction"),
+                    "residual": m.get("residual"), "field_file": m.get("field_file"),
+                })
+        return rows
+
+    def summary(self) -> str:
+        m = self.data.get("mesh", {})
+        qs = [s["wavenumber_per_um"] for s in self.data.get("solves", [])]
+        parts = [f"**{self.name}**", f"{len(qs)} wavenumber(s)"]
+        if qs:
+            parts.append(f"q {min(qs):.4g} to {max(qs):.4g} /µm" if len(qs) > 1 else f"q = {qs[0]:.4g} /µm")
+        if m:
+            parts.append(f"{m.get('num_cells_solid', '?')} solid cells, {m.get('num_dofs', '?')} dofs, "
+                         f"P{(m.get('element') or {}).get('degree', '')}")
+        sv = self.data.get("solver", {})
+        if sv.get("void_regions"):
+            parts.append("void (traction-free): " + ", ".join(sv["void_regions"]))
+        if "elapsed_s" in self.data:
+            parts.append(f"{self.data['elapsed_s']:.1f} s")
+        return " · ".join(parts)
+
+    def fields(self, row: dict[str, Any]) -> dict[str, np.ndarray] | None:
+        fn = row.get("field_file")
+        if not fn:
+            return None
+        p = os.path.join(self.dir, fn)
+        return load_fields(p) if os.path.exists(p) else None
+
+
+def displacement_quantity(f: dict[str, np.ndarray], quantity: str) -> np.ndarray:
+    """``|u|``, ``|u_t|``, ``|u_z|``, ``Re u_x``, ``Re u_y``, ``Re u_z`` (phase-aligned) of a sampled mode."""
+    ux, uy, uz = f["ux"], f["uy"], f["uz"]
+    if quantity == "|u|":
+        return np.sqrt(np.abs(ux) ** 2 + np.abs(uy) ** 2 + np.abs(uz) ** 2)
+    if quantity == "|u_t|":
+        return np.sqrt(np.abs(ux) ** 2 + np.abs(uy) ** 2)
+    if quantity == "|u_z|":
+        return np.abs(uz)
+    comp = {"Re u_x": ux, "Re u_y": uy, "Re u_z": uz}[quantity]
+    # common phase: the solver makes the largest dof real; transverse and axial parts are 90 deg apart
+    return phase_aligned(comp)

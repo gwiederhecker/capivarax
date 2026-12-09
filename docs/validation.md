@@ -22,6 +22,14 @@ Run everything: `pytest` (about 30 s on 4 cores). `pytest -m "not slow"` runs on
 | anti-resonant capillary HE11 (leaky) through YAML/runner, coarse mesh, rectangular and circular PML | `test_pml::test_capillary_leakage_vs_exact`, `test_circular_pml_capillary_vs_exact` | Re 1e-6, loss 1 % |
 | PML Jacobian = gradient of its complex map (both shapes) | `test_pml::test_pml_jacobian_is_gradient_of_map` | 1e-20 |
 
+| acoustic: free silica rod vs exact Pochhammer-Chree (L, T, F, n = 2, 3), group velocity vs d Omega/dq of the exact root, rotated isotropic / cubic-about-z invariance, clamped side, runner + UI helpers | `test_elastic` | 1e-4 (coarse mesh), v_g 1e-5 |
+
+## Acoustic modes (`validation/silica_rod_acoustic.py`)
+1 um silica rod in vacuum, q = 0.25-12 /um, every mode below 10 GHz (2139 FEM eigenpairs, azimuthal
+orders 0-7): all matched to an exact Pochhammer-Chree root of the order the solver assigns, none
+missing. P2, h = 0.05 um: max relative frequency error 1.5e-4 (n <= 4), median 5e-6 to 4e-5; P3 reaches
+1e-7 at h = 0.05 um and 4e-9 at h = 0.025 um. See `validation/silica_rod_acoustic_results.md`.
+
 ## Dispersion and nonlinearity
 See `docs/dispersion.md`: silica nanowire vs exact HE11 (n_eff 1e-7, n_g 4e-6, beta_2/beta_3 0.04 %),
 analytic Sellmeier-filled box, exact gamma for TE10, D_k/D_int closed forms.

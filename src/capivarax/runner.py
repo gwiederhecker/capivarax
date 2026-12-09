@@ -48,7 +48,8 @@ from .symmetry import apply_symmetry, check_tensors
 from .solver import Mode, OpticalModeSolver, SolverSettings
 from .transforms import Composite, make_transform, make_twist, twist_rate
 
-__all__ = ["load_input", "run", "build_problem", "sample_fields"]
+__all__ = ["load_input", "run", "run_acoustic", "build_problem", "build_elastic_problem", "sample_fields",
+           "sample_displacement"]
 
 
 def load_input(path_or_dict: str | dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -140,6 +141,11 @@ def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int) -> dict
 def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = False) -> dict[str, Any]:
     cfg, base_dir = load_input(path_or_dict)
     t0 = time.time()
+    physics = str(cfg.get("physics", "optical")).lower()
+    if physics == "acoustic":
+        return run_acoustic(cfg, base_dir, write=write, verbose=verbose)
+    if physics != "optical":
+        raise ValueError(f"physics must be 'optical' or 'acoustic', not {physics!r}")
     cfg_full = cfg                      # as given (kept in the results)
     cfg, sym = apply_symmetry(cfg)      # reduced domain + wall conditions, if geometry.symmetry is set
     solver = build_problem(cfg, base_dir)
@@ -259,6 +265,159 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
             "computed part; effective_area_um2 and gamma_per_W_per_m are rescaled to the full guide.")}
     results["elapsed_s"] = time.time() - t0
     if outdir and msh.comm.rank == 0:
+        with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
+            json.dump(_jsonable(results), fh, indent=1)
+    return _jsonable(results)
+
+
+# ------------------------------------------------------------------ acoustic (elastic) modes
+def build_elastic_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None):
+    from .elastic import ElasticModeSolver, ElasticSettings
+
+    geo = cfg.get("geometry") or {}
+    for key in ("pml", "twist", "symmetry"):
+        if geo.get(key):
+            raise ValueError(f"physics: acoustic does not support geometry.{key} yet")
+    if (cfg.get("solver") or {}).get("transform"):
+        raise ValueError("physics: acoustic does not support solver.transform")
+    lib = _library(cfg, base_dir)
+    bundle = build_mesh(Geometry.from_dict(geo), comm=comm)
+    return ElasticModeSolver(bundle, lib, ElasticSettings.from_dict(cfg.get("solver")))
+
+
+def _wavenumbers(cfg: dict[str, Any]) -> list[float]:
+    q = cfg.get("wavenumber", cfg.get("wavenumbers"))
+    if q is None:
+        raise ValueError("physics: acoustic needs 'wavenumber' (axial q, 1/um): a number, a list or {start, stop, step}")
+    return wavelength_grid(q)
+
+
+def sample_displacement(solver, md, nx: int, ny: int) -> dict[str, np.ndarray]:
+    """Sample u = (u_x, u_y, u_z) of an elastic mode on a regular grid over the whole domain
+    (NaN outside the solid); ``region_tag`` from the full mesh for plotting."""
+    from dolfinx import geometry
+
+    x0, y0, x1, y1 = solver.bundle.geometry.bounding_box()
+    xs, ys = np.linspace(x0, x1, nx), np.linspace(y0, y1, ny)
+    X, Y = np.meshgrid(xs, ys, indexing="xy")
+    pts = np.c_[X.ravel(), Y.ravel(), np.zeros(X.size)]
+
+    def locate(msh):
+        tree = geometry.bb_tree(msh, msh.topology.dim)
+        cand = geometry.compute_collisions_points(tree, pts)
+        coll = geometry.compute_colliding_cells(msh, cand, pts)
+        cells = np.full(len(pts), -1, dtype=np.int32)
+        for i in range(len(pts)):
+            c = coll.links(i)
+            if len(c):
+                cells[i] = c[0]
+        return cells
+
+    cells = locate(solver.mesh)
+    ok = cells >= 0
+    vals = np.full((len(pts), 3), np.nan + 0j)
+    vals[ok] = md.u.eval(pts[ok], cells[ok])
+    out: dict[str, np.ndarray] = {"x": xs, "y": ys}
+    for j, c in enumerate("xyz"):
+        out[f"u{c}"] = vals[:, j].reshape(ny, nx)
+    fm = solver.full_mesh
+    fc = locate(fm)
+    fok = fc >= 0
+    tdim = fm.topology.dim
+    lookup = np.zeros(fm.topology.index_map(tdim).size_local + fm.topology.index_map(tdim).num_ghosts, np.int32)
+    ct = solver.bundle.cell_tags
+    lookup[ct.indices] = ct.values
+    tags = np.zeros(len(pts), dtype=np.int32)
+    tags[fok] = lookup[fc[fok]]
+    out["region_tag"] = tags.reshape(ny, nx)
+    return out
+
+
+def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, verbose: bool = False) -> dict[str, Any]:
+    """``physics: acoustic``: elastic modes at each axial wavenumber ``q`` (1/um).
+
+    Input keys: ``geometry`` (as for optics; regions whose material lacks density/stiffness are
+    void), ``wavenumber`` (number, list or ``{start, stop, step}``), ``solver`` (``num_modes``,
+    ``element.degree``, ``boundary: free | fixed | {default, left, ...}``,
+    ``frequency_target_GHz``, ``center``), ``output`` (``directory``, ``fields.grid``).
+    """
+    t0 = time.time()
+    solver = build_elastic_problem(cfg, base_dir)
+    scfg = cfg.get("solver", {}) or {}
+    ocfg = cfg.get("output", {}) or {}
+    num_modes = int(scfg.get("num_modes", 8))
+    outdir = os.path.join(base_dir, ocfg.get("directory", "out")) if write else None
+    grid = (ocfg.get("fields") or {}).get("grid") if ocfg.get("fields") else None
+    msh = solver.mesh
+    if outdir and msh.comm.rank == 0:
+        os.makedirs(outdir, exist_ok=True)
+    fm = solver.full_mesh
+    results: dict[str, Any] = {
+        "format": "capivarax-results/1",
+        "code_version": __version__,
+        "physics": "acoustic",
+        "name": cfg.get("name", ""),
+        "input": cfg,
+        "mesh": {
+            "num_cells": int(fm.topology.index_map(2).size_global),
+            "num_cells_solid": int(msh.topology.index_map(2).size_global),
+            "num_vertices": int(fm.topology.index_map(0).size_global),
+            "geometric_order": int(msh.geometry.cmap.degree),
+            "num_dofs": solver.num_dofs(),
+            "num_constrained_dofs": int(sum(len(bc.dof_indices()[0]) * solver.V.dofmap.index_map_bs
+                                            for bc in solver.bcs)),
+            "element": {"family": "Lagrange (vector, 3 components)", "degree": solver.settings.degree},
+        },
+        "solver": {
+            "driver": "fixed_wavenumber",
+            "eigenproblem": "generalised Hermitian in Omega^2 (SLEPc EPS), shift-and-invert",
+            "boundary": dict(solver.settings.boundary),
+            "tolerance": solver.settings.tol,
+            "num_modes_requested": num_modes,
+            "frequency_target_GHz": solver.settings.frequency_target_GHz,
+            "solid_regions": [r.name for r in solver.solid_regions],
+            "void_regions": [r.name for r in solver.void_regions],
+            "mpi_processes": int(msh.comm.size),
+        },
+        "conventions": {
+            "frame": "x, y transverse (mesh); z propagation; displacement ~ exp(i(q z - Omega t))",
+            "orientation": "C_lab = M C_crystal M^T (Bond matrix of R); columns of R are crystal axes in lab coordinates",
+            "units": "lengths um, q 1/um, frequency GHz (Omega/2pi), velocities m/s; "
+                     "u normalised to int (rho/rho_max) |u|^2 dA = 1 um^2 over the solid",
+            "mode_labels": "azimuthal_order and family (L, T, F, n2, ...) refer to the axis solver.center",
+        },
+        "regions": [{
+            "name": r.name, "tag": r.tag, "material": r.material, "orientation": r.orientation,
+            "density_kg_per_m3": solver.region_density(r),
+            "stiffness_lab_voigt_Pa": solver.region_stiffness(r).tolist(),
+        } for r in solver.solid_regions],
+        "solves": [],
+    }
+    rows = []
+    for q in _wavenumbers(cfg):
+        ts = time.time()
+        modes = solver.solve_wavenumber(q, num_modes)
+        entry = {"driver": "fixed_wavenumber", "wavenumber_per_um": q, "modes": [], "solve_time_s": 0.0}
+        for md in modes:
+            p = solver.mode_properties(md)
+            if outdir and grid:
+                fn = f"fields_q{q:.6g}_m{md.index}.npz"
+                np.savez_compressed(os.path.join(outdir, fn), **sample_displacement(solver, md, int(grid[0]), int(grid[1])))
+                p["field_file"] = fn
+            entry["modes"].append(p)
+            rows.append([q, md.index, p["frequency_GHz"], p["phase_velocity_m_per_s"], p["group_velocity_m_per_s"],
+                         p["azimuthal_order"], p["torsional_fraction"], p["axial_fraction"]])
+        entry["solve_time_s"] = time.time() - ts
+        results["solves"].append(entry)
+        if verbose:
+            print(f"q={q:.6g}/um: f[GHz]=" + ", ".join(f"{m['frequency_GHz']:.5f}{m['family']}" for m in entry["modes"]))
+    keys = ["wavenumber_per_um", "mode", "frequency_GHz", "phase_velocity_m_per_s", "group_velocity_m_per_s",
+            "azimuthal_order", "torsional_fraction", "axial_fraction"]
+    arr = np.asarray(rows, float).reshape(-1, len(keys))
+    results["acoustic_dispersion"] = {k: arr[:, i].tolist() for i, k in enumerate(keys)}
+    results["elapsed_s"] = time.time() - t0
+    if outdir and msh.comm.rank == 0:
+        np.savetxt(os.path.join(outdir, "acoustic_dispersion.csv"), arr, delimiter=",", header=",".join(keys), comments="")
         with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
             json.dump(_jsonable(results), fh, indent=1)
     return _jsonable(results)
