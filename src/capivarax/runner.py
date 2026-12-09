@@ -23,7 +23,8 @@ A complete input (lengths and wavelengths in um)::
     output:
       directory: out
       group_index: true
-      fields: {grid: [161, 121]}     # sampled E and Z0*H on a regular grid (npz)
+      fields: {grid: [161, 121]}     # sampled E and Z0*H on a regular grid and on the mesh (npz);
+                                     # mesh: false skips the triangulation copy
 
 The returned (and written) ``results.json`` contains the resolved input, the
 lab-frame permittivity tensor of every region, and per-mode scalars.
@@ -99,8 +100,9 @@ def _wavelengths(cfg: dict[str, Any]) -> list[float]:
     return wavelength_grid(wl)
 
 
-def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int) -> dict[str, np.ndarray]:
-    """Sample E and Z0*H of a mode on a regular grid over the domain bounding box (serial)."""
+def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int, mesh: bool = True) -> dict[str, np.ndarray]:
+    """Sample E and Z0*H of a mode on a regular grid over the domain bounding box (serial); with
+    ``mesh``, also on the triangulation itself (``mesh_*`` arrays, :mod:`capivarax.meshfields`)."""
     from dolfinx import fem, geometry
 
     msh = solver.mesh
@@ -135,6 +137,20 @@ def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int) -> dict
     lookup[ct.indices] = ct.values
     tags[ok] = lookup[cells[ok]]
     out["region_tag"] = tags.reshape(ny, nx)
+    if mesh:
+        out.update(_mesh_fields(msh, solver.bundle.cell_tags, {"E": E_ufl, "H": H_ufl}, deg, solver.bundle))
+    return out
+
+
+def _mesh_fields(msh, cell_tags, exprs, degree, bundle, void_tags=()) -> dict[str, np.ndarray]:
+    """Fields on the triangulation (see :mod:`capivarax.meshfields`), outlines from the full mesh."""
+    from .meshfields import cell_corners, region_edges, sample_on_mesh
+
+    out = sample_on_mesh(msh, cell_tags, exprs, min(max(int(degree), 1), 4))
+    pts, tri, tags = cell_corners(bundle.mesh, bundle.cell_tags)
+    out["mesh_edges"] = region_edges(pts, tri, tags)
+    if void_tags:
+        out["mesh_void"] = pts[tri[np.isin(tags, list(void_tags))]]
     return out
 
 
@@ -162,6 +178,7 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
     want_ng = bool(ocfg.get("group_index", True))
     outdir = os.path.join(base_dir, ocfg.get("directory", "out")) if write else None
     grid = (ocfg.get("fields") or {}).get("grid") if ocfg.get("fields") else None
+    on_mesh = bool((ocfg.get("fields") or {}).get("mesh", True)) if ocfg.get("fields") else False
     if outdir and solver.mesh.comm.rank == 0:
         os.makedirs(outdir, exist_ok=True)
 
@@ -224,7 +241,7 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
 
     dcfg = cfg.get("dispersion")
     if dcfg is not None and driver == "fixed_wavelength":
-        results["dispersion"] = _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, grid)
+        results["dispersion"] = _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, grid, on_mesh)
     elif driver == "fixed_wavelength":
         for wl in _wavelengths(cfg):
             t_solve = time.time()
@@ -234,7 +251,7 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
             for md in modes:
                 entry["modes"].append(solver.mode_properties(md, group_index=want_ng))
                 if outdir and grid:
-                    fd = sample_fields(solver, md, int(grid[0]), int(grid[1]))
+                    fd = sample_fields(solver, md, int(grid[0]), int(grid[1]), mesh=on_mesh)
                     fn = f"fields_wl{wl:.6g}_m{md.index}.npz"
                     np.savez_compressed(os.path.join(outdir, fn), **fd)
                     entry["modes"][-1]["field_file"] = fn
@@ -292,7 +309,7 @@ def _wavenumbers(cfg: dict[str, Any]) -> list[float]:
     return wavelength_grid(q)
 
 
-def sample_displacement(solver, md, nx: int, ny: int) -> dict[str, np.ndarray]:
+def sample_displacement(solver, md, nx: int, ny: int, mesh: bool = True) -> dict[str, np.ndarray]:
     """Sample u = (u_x, u_y, u_z) of an elastic mode on a regular grid over the whole domain
     (NaN outside the solid); ``region_tag`` from the full mesh for plotting."""
     from dolfinx import geometry
@@ -330,6 +347,9 @@ def sample_displacement(solver, md, nx: int, ny: int) -> dict[str, np.ndarray]:
     tags = np.zeros(len(pts), dtype=np.int32)
     tags[fok] = lookup[fc[fok]]
     out["region_tag"] = tags.reshape(ny, nx)
+    if mesh:
+        out.update(_mesh_fields(solver.mesh, solver.cell_tags, {"u": md.u}, solver.settings.degree, solver.bundle,
+                                [r.tag for r in solver.void_regions]))
     return out
 
 
@@ -348,6 +368,7 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
     num_modes = int(scfg.get("num_modes", 8))
     outdir = os.path.join(base_dir, ocfg.get("directory", "out")) if write else None
     grid = (ocfg.get("fields") or {}).get("grid") if ocfg.get("fields") else None
+    on_mesh = bool((ocfg.get("fields") or {}).get("mesh", True)) if ocfg.get("fields") else False
     msh = solver.mesh
     if outdir and msh.comm.rank == 0:
         os.makedirs(outdir, exist_ok=True)
@@ -364,6 +385,7 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
             "num_vertices": int(fm.topology.index_map(0).size_global),
             "geometric_order": int(msh.geometry.cmap.degree),
             "num_dofs": solver.num_dofs(),
+            "num_clamped_facets": int(len(solver.clamped_facets)),
             "num_constrained_dofs": int(sum(len(bc.dof_indices()[0]) * solver.V.dofmap.index_map_bs
                                             for bc in solver.bcs)),
             "element": {"family": "Lagrange (vector, 3 components)", "degree": solver.settings.degree},
@@ -402,7 +424,7 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
             p = solver.mode_properties(md)
             if outdir and grid:
                 fn = f"fields_q{q:.6g}_m{md.index}.npz"
-                np.savez_compressed(os.path.join(outdir, fn), **sample_displacement(solver, md, int(grid[0]), int(grid[1])))
+                np.savez_compressed(os.path.join(outdir, fn), **sample_displacement(solver, md, int(grid[0]), int(grid[1]), mesh=on_mesh))
                 p["field_file"] = fn
             entry["modes"].append(p)
             rows.append([q, md.index, p["frequency_GHz"], p["phase_velocity_m_per_s"], p["group_velocity_m_per_s"],
@@ -441,7 +463,7 @@ def _rescale_to_full(results: dict[str, Any], factor: int) -> None:
         fix(results["dispersion"].get("table", {}))
 
 
-def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, grid=None) -> dict[str, Any]:
+def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, grid=None, on_mesh=True) -> dict[str, Any]:
     wls = _wavelengths(cfg)
     if len(wls) < 3:
         raise ValueError("dispersion needs a wavelength sweep: wavelength: {start, stop, step}")
@@ -476,7 +498,7 @@ def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, gri
         for i in order:
             md = track[i]
             fn = f"fields_wl{md.wavelength:.6g}_tracked.npz"
-            np.savez_compressed(os.path.join(outdir, fn), **sample_fields(solver, md, int(grid[0]), int(grid[1])))
+            np.savez_compressed(os.path.join(outdir, fn), **sample_fields(solver, md, int(grid[0]), int(grid[1]), mesh=on_mesh))
             files.append(fn)
         out["field_files"] = files
     if outdir and solver.mesh.comm.rank == 0:

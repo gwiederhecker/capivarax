@@ -33,8 +33,11 @@ class ExpressionError(ValueError):
 
 def namespace(f: dict[str, np.ndarray], f_b: dict[str, np.ndarray] | None = None) -> dict[str, Any]:
     ns: dict[str, Any] = {"pi": np.pi}
-    X, Y = np.meshgrid(f["x"], f["y"])
-    ns["x"], ns["y"] = X, Y
+    if "tri" in f:  # fields on the triangulation: x, y are per point already
+        ns["x"], ns["y"] = f["x"], f["y"]
+    else:
+        X, Y = np.meshgrid(f["x"], f["y"])
+        ns["x"], ns["y"] = X, Y
 
     def add(d: dict[str, np.ndarray], suf: str) -> None:
         for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
@@ -47,7 +50,7 @@ def namespace(f: dict[str, np.ndarray], f_b: dict[str, np.ndarray] | None = None
     add(f, "")
     if f_b is not None:
         if f_b["Ex"].shape != f["Ex"].shape:
-            raise ExpressionError("the second mode is sampled on a different grid")
+            raise ExpressionError("the second mode is sampled on a different grid or mesh")
         add(f_b, "_b")
     return ns
 

@@ -29,7 +29,9 @@ driver, as in the optical solver).
 Solid regions are those whose material has a density and a nonzero stiffness; the rest of the
 cross-section (vacuum, air) is left out of the mesh (sub-mesh of the solid cells), so the solid
 surface is traction-free (natural boundary condition).  Sides of a rectangular domain that the
-solid touches can be clamped (``boundary: {default: free, bottom: fixed}``).
+solid touches can be clamped (``boundary: {default: free, bottom: fixed}``), and so can any
+segment of the solid surface, picked by a point on it (``boundary: {segments: [{at: [x, y],
+condition: fixed}]}``, see :mod:`capivarax.boundary`).
 
 Units: lengths and ``q`` in um and 1/um, stiffness in Pa, density in kg/m^3.  Internally ``C`` and
 ``rho`` are scaled by their largest values; reported frequencies are in GHz (``Omega / 2 pi``),
@@ -46,10 +48,12 @@ import ufl
 from basix.ufl import element
 from dolfinx import fem
 from dolfinx.fem.petsc import assemble_matrix
-from dolfinx.mesh import create_submesh, exterior_facet_indices, locate_entities_boundary, meshtags
+from dolfinx.mesh import create_submesh, exterior_facet_indices, meshtags
 from petsc4py import PETSc
 from slepc4py import SLEPc
 
+from .boundary import facet_conditions, match_curves
+from .boundary import normalise as normalise_boundary
 from .geometry import MeshBundle
 from .materials import MaterialLibrary
 
@@ -69,7 +73,7 @@ def is_solid(material) -> bool:
 @dataclass
 class ElasticSettings:
     degree: int = 2
-    boundary: dict[str, str] = field(default_factory=lambda: {"default": "free"})
+    boundary: dict[str, Any] = field(default_factory=lambda: {"default": "free"})
     tol: float = 1e-10
     max_it: int = 500
     ncv: int | None = None
@@ -80,15 +84,13 @@ class ElasticSettings:
     def from_dict(cls, d: dict[str, Any] | None) -> "ElasticSettings":
         d = dict(d or {})
         el = d.get("element", {}) or {}
-        b = d.get("boundary", "free")
-        if isinstance(b, str):
-            b = {"default": b}
+        b = normalise_boundary(d.get("boundary", "free"))
         if el.get("family", "Lagrange") not in ("Lagrange", "P", "CG"):
             raise ValueError("acoustic solver: element.family must be Lagrange")
         ft = d.get("frequency_target_GHz")
         return cls(
             degree=int(el.get("degree", 2)),
-            boundary={k: str(v).lower() for k, v in b.items()},
+            boundary=b,
             tol=float(d.get("tolerance", 1e-10)),
             max_it=int(d.get("max_iterations", 500)),
             ncv=d.get("ncv"),
@@ -225,43 +227,32 @@ class ElasticModeSolver:
         return min(float(np.sqrt(np.diag(self.region_stiffness(r))[3:].min() / self.region_density(r)))
                    for r in self.solid_regions)
 
-    def _make_bcs(self):
-        b = self.settings.boundary
-        default = b.get("default", "free")
-        sides = {k: v for k, v in b.items() if k != "default"}
-        for k, v in b.items():
-            if v not in ("free", "fixed"):
-                raise ValueError(f"acoustic boundary {k}: {v!r} not supported (free, fixed)")
+    def surface_facets(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Facets on the surface of the solid (local indices), their end points (F, 2, 2) and gmsh curve tags."""
+        from dolfinx.mesh import entities_to_geometry
+
         msh = self.mesh
         fdim = msh.topology.dim - 1
         msh.topology.create_connectivity(fdim, msh.topology.dim)
-        facets = set()
-        if default == "fixed":
-            # all outer facets of the solid that lie on the domain boundary
-            x0, y0, x1, y1 = self.bundle.geometry.bounding_box()
-            tol = 1e-8 * max(x1 - x0, y1 - y0)
-            ext = exterior_facet_indices(msh.topology)
-            on_box = locate_entities_boundary(msh, fdim, lambda x: np.isclose(x[0], x0, atol=tol) | np.isclose(x[0], x1, atol=tol)
-                                              | np.isclose(x[1], y0, atol=tol) | np.isclose(x[1], y1, atol=tol))
-            facets |= set(np.intersect1d(ext, on_box).tolist())
-        if sides:
-            x0, y0, x1, y1 = self.bundle.geometry.bounding_box()
-            tol = 1e-8 * max(x1 - x0, y1 - y0)
-            locs = {
-                "left": lambda x: np.isclose(x[0], x0, atol=tol),
-                "right": lambda x: np.isclose(x[0], x1, atol=tol),
-                "bottom": lambda x: np.isclose(x[1], y0, atol=tol),
-                "top": lambda x: np.isclose(x[1], y1, atol=tol),
-            }
-            unknown = set(sides) - set(locs)
-            if unknown:
-                raise ValueError(f"unknown boundary sides {unknown}; use left/right/top/bottom/default")
-            for name, kind in sides.items():
-                f = set(locate_entities_boundary(msh, fdim, locs[name]).tolist())
-                facets = facets | f if kind == "fixed" else facets - f
-        if not facets:
+        ext = np.asarray(exterior_facet_indices(msh.topology), np.int32)
+        geo = entities_to_geometry(msh, fdim, ext, False) if len(ext) else np.zeros((0, 2), np.int32)
+        ends = msh.geometry.x[np.asarray(geo)[:, :2], :2] if len(ext) else np.zeros((0, 2, 2))
+        x0, y0, x1, y1 = self.bundle.geometry.bounding_box()
+        ed = self.bundle.edges or {"xy": np.zeros((0, 2, 2)), "curve": np.zeros(0, np.int32)}
+        curve = match_curves(ends, ed["xy"], ed["curve"], 1e-7 * np.hypot(x1 - x0, y1 - y0))
+        return ext, ends, curve
+
+    def _make_bcs(self):
+        b = self.settings.boundary = normalise_boundary(self.settings.boundary)
+        if b.get("segments") and not self.bundle.edges:
+            raise ValueError("boundary segments need a mesh built by capivarax.geometry.build_mesh")
+        ext, ends, curve = self.surface_facets()
+        fixed = facet_conditions(b, ends, curve, self.bundle.geometry.bounding_box())
+        self.clamped_facets = ext[fixed]
+        if not len(self.clamped_facets):
             return []
-        dofs = fem.locate_dofs_topological(self.V, fdim, np.array(sorted(facets), dtype=np.int32))
+        fdim = self.mesh.topology.dim - 1
+        dofs = fem.locate_dofs_topological(self.V, fdim, self.clamped_facets)
         zero = fem.Function(self.V)
         zero.x.array[:] = 0.0
         return [fem.dirichletbc(zero, dofs)]

@@ -107,11 +107,17 @@ def material_colors(names: list[str]) -> dict[str, str]:
     return out
 
 
-def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: int = 460) -> go.Figure:
-    """Regions drawn in input order (later regions on top, as the mesher resolves overlaps)."""
+def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: int = 460,
+                    void_materials: set[str] | None = None) -> go.Figure:
+    """Regions drawn in input order (later regions on top, as the mesher resolves overlaps).
+
+    Regions whose material is in ``void_materials`` (no elastic data: left out of a mechanical
+    solve) are drawn grey and hatched as "no material".
+    """
     from .model import region_list
 
     regs = region_list(cfg)
+    void_materials = set(void_materials or ())
     cols = material_colors([r.get("material", "?") for r in regs])
     fig = go.Figure()
     shown: set[str] = set()
@@ -122,12 +128,17 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
             continue
         mat = r.get("material", "?")
         hl = r["name"] == highlight
+        void = mat in void_materials
+        kw: dict[str, Any] = dict(fillcolor=cols[mat], opacity=0.55 if not hl else 0.9,
+                                  line=dict(color="black" if hl else cols[mat], width=3 if hl else 1), name=mat)
+        if void:
+            kw = dict(fillcolor=VOID_FILL, opacity=1.0, line=dict(color="black" if hl else VOID_HATCH, width=3 if hl else 1),
+                      fillpattern=dict(shape="/", fgcolor=VOID_HATCH, bgcolor=VOID_FILL, size=9, solidity=0.12),
+                      name=f"{mat}: {VOID_NAME}")
         fig.add_trace(go.Scatter(
-            x=xy[:, 0], y=xy[:, 1], fill="toself", mode="lines", fillcolor=cols[mat], opacity=0.55 if not hl else 0.9,
-            line=dict(color="black" if hl else cols[mat], width=3 if hl else 1),
-            name=mat, legendgroup=mat, showlegend=mat not in shown,
-            hovertemplate=f"{r['name']}<br>{mat}<br>orientation: {r.get('orientation', '-')}<extra></extra>",
-        ))
+            x=xy[:, 0], y=xy[:, 1], fill="toself", mode="lines", legendgroup=mat, showlegend=mat not in shown,
+            hovertemplate=f"{r['name']}<br>{mat}" + (f"<br>{VOID_NAME}" if void else "")
+                          + f"<br>orientation: {r.get('orientation', '-')}<extra></extra>", **kw))
         shown.add(mat)
     sym = (cfg.get("geometry") or {}).get("symmetry") or {}
     dom = (cfg.get("geometry") or {}).get("domain") or {}
@@ -216,20 +227,29 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
 
 
 # ----------------------------------------------------------------------------- mesh
-def mesh_figure(m: dict[str, np.ndarray], title: str = "") -> go.Figure:
+def mesh_figure(m: dict[str, np.ndarray], title: str = "", void_materials: set[str] | None = None) -> go.Figure:
     p, t, tags = m["points"], m["triangles"], m["cell_tags"]
     names = dict(zip(m["region_tags"].tolist(), m["region_names"].tolist()))
     mats = dict(zip(m["region_tags"].tolist(), m["region_materials"].tolist()))
     cols = material_colors([mats[k] for k in sorted(mats)])
+    void_materials = set(void_materials or ())
     fig = go.Figure()
     for tag in sorted(np.unique(tags).tolist()):
         tt = t[tags == tag]
+        void = mats[tag] in void_materials
+        if void:
+            hx, hy = hatch_segments(p[tt][..., :2], max(np.ptp(p[:, 0]), np.ptp(p[:, 1])) / 70)
+            fig.add_trace(go.Scattergl(x=hx, y=hy, mode="lines", line=dict(width=1, color=VOID_HATCH),
+                                       hoverinfo="skip", legendgroup=f"v{tag}", showlegend=False))
         e = np.sort(np.vstack([tt[:, [0, 1]], tt[:, [1, 2]], tt[:, [2, 0]]]), axis=1)
         e = np.unique(e, axis=0)
         xs = np.c_[p[e[:, 0], 0], p[e[:, 1], 0], np.full(len(e), np.nan)].ravel()
         ys = np.c_[p[e[:, 0], 1], p[e[:, 1], 1], np.full(len(e), np.nan)].ravel()
-        fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", line=dict(width=0.7, color=cols[mats[tag]]),
-                                   name=f"{names[tag]} ({mats[tag]}): {len(tt)} cells", hoverinfo="skip"))
+        fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines",
+                                   line=dict(width=0.7, color="#c3c8d0" if void else cols[mats[tag]]),
+                                   legendgroup=f"v{tag}" if void else None,
+                                   name=f"{names[tag]} ({mats[tag]}{', ' + VOID_NAME if void else ''}): {len(tt)} cells",
+                                   hoverinfo="skip"))
     fig.update_xaxes(title="x (µm)")
     fig.update_yaxes(title="y (µm)")
     return _layout(fig, title or f"{len(t)} triangles, {len(p)} nodes", equal=True, height=600)
@@ -605,3 +625,277 @@ def index_figure(material, wl_range: tuple[float, float], orientation: Any = Non
     fig.update_xaxes(title="wavelength (µm)")
     fig.update_yaxes(title="refractive index")
     return _layout(fig, material.name, height=360)
+
+
+# ----------------------------------------------------------------------------- fields on the triangulation
+VOID_FILL = "#e4e7ec"
+VOID_HATCH = "#9aa3af"
+VOID_NAME = "no material (void)"
+
+
+def hatch_segments(tri_xy: np.ndarray, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+    """Diagonal hatch lines (x - y = const) clipped to the triangles ``tri_xy`` (V, 3, 2); NaN separated."""
+    tri_xy = np.asarray(tri_xy, float)
+    if len(tri_xy) == 0 or spacing <= 0:
+        return np.zeros(0), np.zeros(0)
+    s = tri_xy[..., 0] - tri_xy[..., 1]  # (V, 3)
+    lo, hi = s.min(axis=1), s.max(axis=1)
+    cs = np.arange(np.floor(lo.min() / spacing) * spacing, hi.max() + spacing, spacing)
+    xs, ys = [], []
+    for c in cs:
+        k = np.nonzero((lo < c) & (hi > c))[0]
+        if not len(k):
+            continue
+        T, S = tri_xy[k], s[k]
+        pts = []
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            sa, sb = S[:, a], S[:, b]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t = (c - sa) / (sb - sa)
+            ok = (t >= 0) & (t <= 1) & np.isfinite(t)
+            p = T[:, a] + np.where(ok, t, np.nan)[:, None] * (T[:, b] - T[:, a])
+            pts.append(p)
+        P = np.stack(pts, axis=1)  # (n, 3, 2), two finite crossings per triangle
+        fin = np.isfinite(P[..., 0])
+        good = fin.sum(axis=1) >= 2
+        P, fin = P[good], fin[good]
+        order = np.argsort(~fin, axis=1, kind="stable")[:, :2]
+        A = P[np.arange(len(P)), order[:, 0]]
+        B = P[np.arange(len(P)), order[:, 1]]
+        xs.append(np.c_[A[:, 0], B[:, 0], np.full(len(A), np.nan)].ravel())
+        ys.append(np.c_[A[:, 1], B[:, 1], np.full(len(A), np.nan)].ravel())
+    if not xs:
+        return np.zeros(0), np.zeros(0)
+    return np.concatenate(xs), np.concatenate(ys)
+
+
+def _segments_xy(seg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    seg = np.asarray(seg, float).reshape(-1, 2, 2)
+    n = len(seg)
+    return (np.c_[seg[:, 0, 0], seg[:, 1, 0], np.full(n, np.nan)].ravel(),
+            np.c_[seg[:, 0, 1], seg[:, 1, 1], np.full(n, np.nan)].ravel())
+
+
+def colour_range(z: np.ndarray, scale: str = "linear", zmin: float | None = None, zmax: float | None = None,
+                 symmetric: bool = False, normalise: bool = False, db_floor: float = -40.0,
+                 label: str = "") -> tuple[np.ndarray, float, float, bool, str]:
+    """Shared colour-scale logic of the grid and mesh maps: returns (z, lo, hi, signed, label)."""
+    z = np.real(np.asarray(z)).astype(float)
+    peak = np.nanmax(np.abs(z)) if np.isfinite(z).any() else 0.0
+    signed = bool(np.nanmin(z) < -1e-12 * (peak or 1.0)) if peak else False
+    if scale == "dB":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = 10 * np.log10(np.abs(z) / (peak or 1.0))
+        z = np.maximum(z, db_floor)
+        label = f"{label} (dB re peak)"
+        lo, hi, signed = db_floor, 0.0, False
+    else:
+        if normalise and peak:
+            z = z / peak
+            label = f"{label} / peak"
+            peak = 1.0
+        if symmetric or (signed and zmin is None and zmax is None):
+            lo, hi = -peak, peak
+        else:
+            lo, hi = (float(np.nanmin(z)), float(np.nanmax(z))) if peak else (0.0, 1.0)
+    if zmin is not None:
+        lo = float(zmin)
+    if zmax is not None:
+        hi = float(zmax)
+    if hi <= lo:
+        hi = lo + 1.0
+    return z, float(lo), float(hi), signed, label
+
+
+def mesh_map_figure(v: dict[str, np.ndarray], z: np.ndarray, label: str = "", title: str = "", cmap: str | None = None,
+                    scale: str = "linear", zmin: float | None = None, zmax: float | None = None, symmetric: bool = False,
+                    normalise: bool = False, db_floor: float = -40.0, flat: bool = False, outlines: bool = True,
+                    show_void: bool = True, arrows: tuple[list, list] | None = None, window: tuple | None = None,
+                    cut_x: float | None = None, cut_y: float | None = None, height: int = 560) -> go.Figure:
+    """A colour map drawn directly on the FEM triangulation (no resampling).
+
+    ``v`` is :func:`capivarax.ui.model.mesh_view` output and ``z`` one value per point.  Each
+    sub-triangle is coloured by linear interpolation of its three point values (``flat``: one colour
+    per sub-triangle, the mean).  Void cells (regions left out of the solve, no material) are drawn
+    grey and hatched; ``arrows`` are ready-made line segments (x, y lists).
+    """
+    z, lo, hi, signed, label = colour_range(z, scale, zmin, zmax, symmetric, normalise, db_floor, label)
+    if cmap is None or cmap == "auto":
+        cmap = "RdBu_r" if (signed or symmetric) and scale != "dB" else "Inferno"
+    dark = cmap in ("Inferno", "Magma", "Viridis", "Turbo", "Cividis", "Hot", "Twilight")
+    x, y, tri = v["x"], v["y"], np.asarray(v["tri"])
+    good = np.all(np.isfinite(z[tri]), axis=1)
+    tri = tri[good]
+    zz = np.where(np.isfinite(z), z, lo)
+    ink = "#e8ecf2" if dark else "#333a44"  # scatter3d lines take no rgba
+    lighting = dict(ambient=1.0, diffuse=0.0, specular=0.0, roughness=1.0, fresnel=0.0)
+    fig = go.Figure()
+    common = dict(colorscale=cmap, cmin=lo, cmax=hi, flatshading=True, lighting=lighting, showscale=True,
+                  colorbar=dict(title=dict(text=label, side="right"), thickness=14, len=0.9, outlinewidth=0))
+    if flat:
+        fig.add_trace(go.Mesh3d(x=x, y=y, z=np.zeros_like(x), i=tri[:, 0], j=tri[:, 1], k=tri[:, 2],
+                                intensity=zz[tri].mean(axis=1), intensitymode="cell", name=label,
+                                hovertemplate="x = %{x:.4f} µm<br>y = %{y:.4f} µm<br>%{intensity:.5g}<extra></extra>",
+                                **common))
+    else:
+        fig.add_trace(go.Mesh3d(x=x, y=y, z=np.zeros_like(x), i=tri[:, 0], j=tri[:, 1], k=tri[:, 2], intensity=zz,
+                                name=label,
+                                hovertemplate="x = %{x:.4f} µm<br>y = %{y:.4f} µm<br>%{intensity:.5g}<extra></extra>",
+                                **common))
+    xr = [float(np.nanmin(x)), float(np.nanmax(x))]
+    yr = [float(np.nanmin(y)), float(np.nanmax(y))]
+    vo = np.asarray(v.get("void", np.zeros((0, 3, 2))), float)
+    if len(vo):
+        xr = [min(xr[0], float(vo[..., 0].min())), max(xr[1], float(vo[..., 0].max()))]
+        yr = [min(yr[0], float(vo[..., 1].min())), max(yr[1], float(vo[..., 1].max()))]
+    ed = np.asarray(v.get("edges", np.zeros((0, 2, 2))), float)
+    if len(ed):
+        xr = [min(xr[0], float(ed[..., 0].min())), max(xr[1], float(ed[..., 0].max()))]
+        yr = [min(yr[0], float(ed[..., 1].min())), max(yr[1], float(ed[..., 1].max()))]
+    lift = 1e-3 * max(xr[1] - xr[0], yr[1] - yr[0])
+    if show_void and len(vo):
+        n = len(vo)
+        pv = vo.reshape(-1, 2)
+        fig.add_trace(go.Mesh3d(x=pv[:, 0], y=pv[:, 1], z=np.zeros(len(pv)), i=np.arange(n) * 3, j=np.arange(n) * 3 + 1,
+                                k=np.arange(n) * 3 + 2, color=VOID_FILL, flatshading=True, lighting=lighting,
+                                name=VOID_NAME, showlegend=True, hovertemplate=f"{VOID_NAME}<extra></extra>"))
+        hx, hy = hatch_segments(vo, max(xr[1] - xr[0], yr[1] - yr[0]) / 70)
+        if len(hx):
+            fig.add_trace(go.Scatter3d(x=hx, y=hy, z=np.full(len(hx), lift), mode="lines", hoverinfo="skip",
+                                       line=dict(color=VOID_HATCH, width=1.5), name=VOID_NAME, showlegend=False))
+    if outlines and len(ed):
+        ex, ey = _segments_xy(ed)
+        fig.add_trace(go.Scatter3d(x=ex, y=ey, z=np.full(len(ex), 2 * lift), mode="lines", hoverinfo="skip",
+                                   line=dict(color=ink if not len(vo) else "#28303c", width=2),
+                                   name="region boundaries", showlegend=False))
+    if arrows is not None and len(arrows[0]):
+        ax, ay = np.asarray(arrows[0], float), np.asarray(arrows[1], float)
+        fig.add_trace(go.Scatter3d(x=ax, y=ay, z=np.full(len(ax), 3 * lift), mode="lines", hoverinfo="skip",
+                                   line=dict(color="#39d5ff" if dark else "#0b6", width=2), showlegend=False))
+    if window:
+        wx0, wx1, wy0, wy1 = window
+        xr = [wx0 if wx0 is not None else xr[0], wx1 if wx1 is not None else xr[1]]
+        yr = [wy0 if wy0 is not None else yr[0], wy1 if wy1 is not None else yr[1]]
+    for val, axis in ((cut_x, "x"), (cut_y, "y")):
+        if val is not None:
+            lx, ly = ([val, val], yr) if axis == "x" else (xr, [val, val])
+            fig.add_trace(go.Scatter3d(x=lx, y=ly, z=[3 * lift] * 2, mode="lines", hoverinfo="skip", showlegend=False,
+                                       line=dict(color="#7CFC00" if dark else "#d62728", width=2, dash="dot")))
+    for tr in fig.data:  # scatter3d breaks lines only at None (NaN in typed arrays draws nothing)
+        if tr.type == "scatter3d":
+            tr.x = [None if not np.isfinite(a) else float(a) for a in tr.x]
+            tr.y = [None if not np.isfinite(a) else float(a) for a in tr.y]
+            tr.z = [None if a is None else float(b) for a, b in zip(tr.x, tr.z)]
+    w, h = xr[1] - xr[0], yr[1] - yr[0]
+    big = 2.1 if 0.6 < w / h < 1.6 else 1.7  # wide or tall sections: keep the box inside the pane
+    ax = dict(showline=True, linecolor="#b8c0cc", mirror=True, ticks="outside", tickcolor="#b8c0cc", gridcolor=GRID,
+              zeroline=False, showbackground=False, showspikes=False)
+    fig.update_layout(scene=dict(
+        xaxis=dict(title="x (µm)", range=xr, tickangle=0, **ax), yaxis=dict(title="y (µm)", range=yr, tickangle=0, **ax),
+        zaxis=dict(visible=False, range=[-lift, 4 * lift]),
+        aspectmode="manual", aspectratio=dict(x=big if w >= h else big * w / h, y=big * h / w if w >= h else big, z=0.01),
+        camera=dict(eye=dict(x=0, y=0, z=1.6), up=dict(x=0, y=1, z=0), center=dict(x=0, y=0, z=0),
+                    projection=dict(type="orthographic")),
+        dragmode="pan"), scene_bgcolor="white")
+    _layout(fig, title, height=height)
+    fig.update_layout(margin=dict(l=8, r=8, t=44 if title else 8, b=8),
+                      legend=dict(x=0.0, y=0.0, xanchor="left", yanchor="bottom", bgcolor="rgba(255,255,255,0.8)"))
+    return fig
+
+
+def mesh_components_figure(v: dict[str, np.ndarray], names: tuple[str, ...] = ("|Ex|", "|Ey|", "|Ez|", "Sz"),
+                           title: str = "", height: int = 330) -> go.Figure:
+    """Small maps of several quantities on the triangulation (one flat colour per sub-triangle)."""
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(rows=1, cols=len(names), subplot_titles=names, horizontal_spacing=0.01,
+                        specs=[[{"type": "scene"}] * len(names)])
+    tri = np.asarray(v["tri"])
+    x, y = v["x"], v["y"]
+    w, h = np.ptp(x) or 1.0, np.ptp(y) or 1.0
+    for c, q in enumerate(names):
+        if q.startswith("|") and q.endswith("|"):
+            z = np.abs(v[q[1:-1]])
+        elif q == "Sz":
+            z = 0.5 * np.real(v["Ex"] * np.conj(v["Hy"]) - v["Ey"] * np.conj(v["Hx"]))
+        else:
+            z = np.real(v[q])
+        zc = np.nan_to_num(np.real(z))[tri].mean(axis=1)
+        fig.add_trace(go.Mesh3d(x=x, y=y, z=np.zeros_like(x), i=tri[:, 0], j=tri[:, 1], k=tri[:, 2], intensity=zc,
+                                intensitymode="cell", colorscale="Inferno", showscale=False, flatshading=True,
+                                lighting=dict(ambient=1.0, diffuse=0.0, specular=0.0), hoverinfo="skip"), row=1, col=c + 1)
+        sc = "scene" if c == 0 else f"scene{c + 1}"
+        fig.layout[sc].update(xaxis=dict(visible=False), yaxis=dict(visible=False), zaxis=dict(visible=False),
+                              aspectmode="manual", aspectratio=dict(x=2.2 if w >= h else 2.2 * w / h,
+                                                                    y=2.2 * h / w if w >= h else 2.2, z=0.01),
+                              camera=dict(eye=dict(x=0, y=0, z=1.6), up=dict(x=0, y=1, z=0),
+                                          projection=dict(type="orthographic")), dragmode="pan")
+    fig.update_layout(title=title, template="plotly_white", height=height, margin=dict(l=4, r=4, t=50, b=4),
+                      font=dict(family=FONT, size=12, color=INK))
+    return fig
+
+
+def mesh_stats(v: dict[str, np.ndarray], z: np.ndarray) -> dict[str, float]:
+    """Integral (exact for the piecewise-linear map), peak value and its location, on the triangulation."""
+    x, y, tri = v["x"], v["y"], np.asarray(v["tri"])
+    z = np.real(np.asarray(z, complex if np.iscomplexobj(z) else float)).astype(float)
+    a = 0.5 * np.abs((x[tri[:, 1]] - x[tri[:, 0]]) * (y[tri[:, 2]] - y[tri[:, 0]])
+                     - (x[tri[:, 2]] - x[tri[:, 0]]) * (y[tri[:, 1]] - y[tri[:, 0]]))
+    zz = np.nan_to_num(z)
+    k = int(np.argmax(np.abs(zz)))
+    return {"integral": float((a * zz[tri].mean(axis=1)).sum()), "area": float(a.sum()), "peak": float(z[k]),
+            "x_peak": float(x[k]), "y_peak": float(y[k]), "min": float(np.nanmin(z)), "max": float(np.nanmax(z)),
+            "triangles": int(len(tri))}
+
+
+BC_COLORS = {"free": "#2f7bd8", "fixed": "#d62728"}
+
+
+def boundary_figure(m: dict[str, np.ndarray], solid_cell: np.ndarray, ends: np.ndarray, rows: list[dict[str, Any]],
+                    title: str = "", height: int = 560) -> go.Figure:
+    """Pick boundary segments: the solid surface, one coloured line per segment (blue free, red
+    clamped) and a pick marker on every surface facet (``customdata`` = segment index).  Click a
+    segment or drag a box / lasso over several."""
+    p, t = m["points"][:, :2], m["triangles"]
+    solid_cell = np.asarray(solid_cell, bool)
+    fig = go.Figure()
+    # solid cells: light mesh; void: hatched
+    ts = t[solid_cell]
+    if len(ts):
+        e = np.unique(np.sort(np.vstack([ts[:, [0, 1]], ts[:, [1, 2]], ts[:, [2, 0]]]), axis=1), axis=0)
+        xs, ys = _segments_xy(p[e])
+        fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", line=dict(width=0.6, color="#b9c6d6"), name="solid (mesh)",
+                                   hoverinfo="skip"))
+    tv = t[~solid_cell]
+    if len(tv):
+        hx, hy = hatch_segments(p[tv], max(np.ptp(p[:, 0]), np.ptp(p[:, 1])) / 70)
+        fig.add_trace(go.Scattergl(x=hx, y=hy, mode="lines", line=dict(width=1, color=VOID_HATCH), name=VOID_NAME,
+                                   hoverinfo="skip"))
+    for cond in ("free", "fixed"):
+        segs = [r for r in rows if r["condition"] == cond]
+        if not segs:
+            continue
+        xs, ys = _segments_xy(np.concatenate([ends[r["facets"]] for r in segs]))
+        fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", hoverinfo="skip",
+                                   line=dict(width=5 if cond == "fixed" else 3, color=BC_COLORS[cond]),
+                                   name="clamped (fixed)" if cond == "fixed" else "free (traction-free)"))
+    mx, my, cd, col = [], [], [], []
+    for i, r in enumerate(rows):
+        mid = ends[r["facets"]].mean(axis=1)
+        mx.append(mid[:, 0])
+        my.append(mid[:, 1])
+        cd += [[i, r["curve"], r["condition"], r["length"]]] * len(mid)
+        col += [BC_COLORS[r["condition"]]] * len(mid)
+    if mx:
+        fig.add_trace(go.Scatter(
+            x=np.concatenate(mx), y=np.concatenate(my), mode="markers", name="pick", showlegend=False,
+            marker=dict(size=9, color=col, opacity=0.25, line=dict(width=0)), customdata=cd,
+            selected=dict(marker=dict(opacity=0.9, size=11)), unselected=dict(marker=dict(opacity=0.25)),
+            hovertemplate="segment %{customdata[0]} (%{customdata[2]})<br>length %{customdata[3]:.4g} µm"
+                          "<br>click to set, drag a box to select several<extra></extra>"))
+    fig.update_xaxes(title="x (µm)")
+    fig.update_yaxes(title="y (µm)")
+    _layout(fig, title, equal=True, height=height)
+    fig.update_layout(dragmode="select", clickmode="event+select",
+                      legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"))
+    return fig

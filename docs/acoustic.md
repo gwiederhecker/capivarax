@@ -26,8 +26,15 @@ The same blocks are quadratic in `q` at fixed `Omega`, ready for a fixed-frequen
   The other regions (vacuum, air) are removed (DOLFINx sub-mesh of the solid cells), so the solid
   surface is traction-free. The built-in library has no elastic constants yet; NumBAT's files do
   (`materials: {library: [builtin, numbat]}`), or define them inline.
-* **Boundaries.** `solver.boundary: free` (default) or `fixed` (clamped), per side of a rectangular
-  domain where the solid touches it (`{default: free, bottom: fixed}`).
+* **Boundaries.** `solver.boundary: free` (default) or `fixed`/`clamped`, per side of a rectangular
+  domain where the solid touches it (`{default: free, bottom: fixed}`), and on any *segment* of the
+  solid surface (a geometric curve: a domain edge, an interface with a void region), picked by a point
+  on it: `{default: free, segments: [{at: [0, -0.8], condition: clamped}]}`. Later entries win; the
+  point must lie within 2 % of the domain diagonal of the surface, so the input survives remeshing.
+  In the UI (*Mechanical modes* > *Boundary conditions*) segments are clicked or box/lasso-selected.
+  Code: `capivarax/boundary.py`; example `examples/silica_rib_acoustic.yaml`.
+* **No material.** NumBAT's `Air` carries elastic data, so it is meshed as a (shear-free) solid; use
+  `Vacuum` (or any material without `acoustic:` data) for regions that should be void.
 * **Shift.** Default: just below zero, so the lowest modes are returned (at `q = 0` the four
   rigid-body modes have `Omega = 0`). `solver.frequency_target_GHz` targets a window instead.
 * **Units.** Lengths and `q` in um and 1/um, `C` in Pa, `rho` in kg/m^3. Internally `C` and `rho`
