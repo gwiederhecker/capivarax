@@ -29,7 +29,7 @@ from slepc4py import SLEPc
 from .forms import build_forms, curl_parts, field_vector
 from .geometry import MeshBundle
 from .materials import MaterialLibrary
-from .transforms import CoordinateTransform, Identity
+from .transforms import Composite, CoordinateTransform, Helicoidal, Identity
 
 __all__ = ["OpticalModeSolver", "Mode", "SolverSettings"]
 
@@ -45,6 +45,10 @@ class SolverSettings:
     tol: float = 1e-10
     max_it: int = 500
     ncv: int | None = None
+    #: keep only modes carrying at least ``min_power_fraction`` of their power in ``region``
+    select_region: str | None = None
+    select_min_fraction: float = 0.5
+    select_candidates: int | None = None  # eigenpairs computed per solve when selecting (default 4 x num_modes, >= 16)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> "SolverSettings":
@@ -60,6 +64,9 @@ class SolverSettings:
             tol=float(d.get("tolerance", 1e-10)),
             max_it=int(d.get("max_iterations", 500)),
             ncv=d.get("ncv"),
+            select_region=(d.get("select") or {}).get("region"),
+            select_min_fraction=float((d.get("select") or {}).get("min_power_fraction", 0.5)),
+            select_candidates=(d.get("select") or {}).get("candidates"),
         )
 
 
@@ -117,6 +124,7 @@ class OpticalModeSolver:
             md = {"quadrature_degree": int(qd or 2 * s.degree + 2 * (msh.geometry.cmap.degree - 1) + 2)}
         self.dx = ufl.Measure("dx", domain=msh, subdomain_data=bundle.cell_tags, metadata=md)
         x = ufl.SpatialCoordinate(msh)
+        self._x = x
         self.transform.setup(msh)
         self.w_phys = self.transform.physical_weight(x)  # 0 inside a PML: power integrals skip it
         eps_t, mu_t = self.transform.apply(self.eps_fn, self.mu_fn, x)
@@ -161,8 +169,26 @@ class OpticalModeSolver:
             m_arr[dofs] = self.region_mu(r).reshape(9)
         if np.isnan(e_arr).any():
             raise RuntimeError("some cells have no material (untagged cells)")
+        if self.transform.twist_rate != 0.0:
+            self.check_isotropic(wl)
         self.eps_fn.x.scatter_forward()
         self.mu_fn.x.scatter_forward()
+
+    def check_isotropic(self, wl: float, tol: float = 1e-12) -> None:
+        """Twisted guides are restricted to isotropic media for now: raise otherwise.
+
+        (A medium whose crystal axes co-rotate with the twist would also be helically invariant,
+        but a fixed-frame anisotropic crystal is not; neither is supported yet.)
+        """
+        for r in self.regions:
+            for label, T in (("permittivity", self.region_eps(r, wl)), ("permeability", self.region_mu(r))):
+                T = np.asarray(T)
+                ref = T[0, 0]
+                off = np.abs(T - ref * np.eye(3)).max()
+                if off > tol * max(abs(ref), 1.0):
+                    raise ValueError(
+                        f"twisted guide: region {r.name!r} ({r.material}) has an anisotropic {label}; "
+                        "twist is supported for isotropic materials only")
 
     def max_index(self, wl: float) -> float:
         return max(self.lib[r.material].max_index(wl) for r in self.regions)
@@ -236,9 +262,15 @@ class OpticalModeSolver:
         pc.setType("lu")
         pc.setFactorSolverType("mumps")
 
+    def _nev(self, num_modes: int) -> int:
+        if self.settings.select_region is None:
+            return num_modes
+        return int(self.settings.select_candidates or max(4 * num_modes, 16))
+
     def solve_wavelength(self, wl: float, num_modes: int = 4, n_target: float | None = None) -> list[Mode]:
         """Fixed wavelength (um): quadratic eigenproblem in beta."""
         k0 = 2 * np.pi / wl
+        nev = self._nev(num_modes)
         # Default shift just above the largest material index: never exactly on a
         # (TEM-like) eigenvalue, and nearest to the most confined modes.
         n_target = n_target if n_target is not None else self.max_index(wl) * (1 + 1e-3)
@@ -250,7 +282,7 @@ class OpticalModeSolver:
         pep.setOperators([A0, m["K1"], m["K2"]])
         pep.setProblemType(SLEPc.PEP.ProblemType.GENERAL)
         pep.setType(SLEPc.PEP.Type.TOAR)
-        pep.setDimensions(nev=num_modes, ncv=self.settings.ncv or max(2 * num_modes + 10, 24))
+        pep.setDimensions(nev=nev, ncv=self.settings.ncv or max(2 * nev + 10, 24))
         pep.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
         pep.setTarget(k0 * n_target)
         self._last_target = k0 * n_target
@@ -274,6 +306,7 @@ class OpticalModeSolver:
         """Fixed real propagation constant ``beta`` (1/um): eigenproblem in k0^2."""
         n_target = n_target if n_target is not None else self.max_index(material_wavelength) * (1 + 1e-3)
         k0_t = beta / n_target
+        nev = self._nev(num_modes)
         self._n_target_hint = float(np.real(n_target))
         big = 1e6 * k0_t**2  # constrained rows -> eigenvalue far from the target
         m = self.assemble(material_wavelength, diag={"K0": big, "K1": 0.0, "K2": 0.0, "M": 1.0})
@@ -285,7 +318,7 @@ class OpticalModeSolver:
         eps.setOperators(A, m["M"])
         eps.setProblemType(SLEPc.EPS.ProblemType.GHEP if hermitian else SLEPc.EPS.ProblemType.GNHEP)
         eps.setType(SLEPc.EPS.Type.KRYLOVSCHUR)
-        eps.setDimensions(nev=num_modes, ncv=self.settings.ncv or max(2 * num_modes + 10, 24))
+        eps.setDimensions(nev=nev, ncv=self.settings.ncv or max(2 * nev + 10, 24))
         eps.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
         eps.setTarget(k0_t**2)
         eps.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
@@ -311,10 +344,11 @@ class OpticalModeSolver:
             out.append(md)
         # Fixed-beta: lower k0 (higher n_eff) first
         out.sort(key=lambda md: md.k0)
-        out = out[:num_modes]
+        for md in out:
+            self._normalise(md)
+        out = self._select(out)[:num_modes]
         for i, md in enumerate(out):
             md.index = i
-            self._normalise(md)
         return out
 
     @staticmethod
@@ -335,11 +369,34 @@ class OpticalModeSolver:
             keep.sort(key=lambda md: abs(md.beta - tgt))
             keep = keep[:num_modes]
         keep.sort(key=lambda md: -md.beta.real)
-        keep = keep[:num_modes]
+        if self.settings.select_region is None:
+            keep = keep[:num_modes]
+        for md in keep:
+            self._normalise(md)
+        keep = self._select(keep)[:num_modes]
         for i, md in enumerate(keep):
             md.index = i
-            self._normalise(md)
         return keep
+
+    def _select(self, modes: list[Mode]) -> list[Mode]:
+        """Apply ``solver.select``: drop modes with too little power in the selected region."""
+        name = self.settings.select_region
+        if name is None:
+            return modes
+        regs = [r for r in self.regions if r.name == name]
+        if not regs:
+            raise ValueError(f"solver.select.region {name!r} is not a region ({[r.name for r in self.regions]})")
+        tag = regs[0].tag
+        out = []
+        for md in modes:
+            E, H = self.fields(md.u, md.beta, md.k0)
+            Sz = 0.5 * self.w_phys * ufl.real(E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
+            tot = self._scalar(Sz * self.dx).real
+            frac = self._scalar(Sz * self.dx(tag)).real / tot if tot else 0.0
+            md.data["selected_power_fraction"] = frac
+            if frac >= self.settings.select_min_fraction:
+                out.append(md)
+        return out
 
     def overlap(self, u_ref: fem.Function, u: fem.Function) -> float:
         """|u_ref^H M u| / sqrt(u_ref^H M u_ref  u^H M u) with the current mass matrix (same mesh)."""
@@ -387,12 +444,22 @@ class OpticalModeSolver:
         return out
 
     # ------------------------------------------------------------ post-process
-    def fields(self, u: fem.Function, beta: complex, k0: float):
-        """UFL expressions for E and Z0*H of a mode (``Z0 H = mu^-1 curl E / (i k0)``)."""
+    def fields(self, u: fem.Function, beta: complex, k0: float, physical: bool = False):
+        """UFL expressions for E and Z0*H of a mode (``Z0 H = mu^-1 curl E / (i k0)``).
+
+        By default the components are the computational (covariant) ones; with a coordinate
+        transform the power flux through the cross-section is ``0.5 Re int (E~ x H~*)_z`` in
+        these components.  ``physical=True`` returns the lab-frame Cartesian components at
+        ``z = 0`` (``J^{-T} E~``), used for intensities, effective area, Kerr coefficient and
+        angular momentum.  Without a transform both are the same.
+        """
         et, ez = ufl.split(u)
         E = field_vector(et, ez)
         P, Q = curl_parts(et, ez)
         H = self.nu_expr * (P + 1j * beta * Q) / (1j * k0)
+        if physical and not self.transform.is_identity():
+            E = self.transform.physical(E, self._x)
+            H = self.transform.physical(H, self._x)
         return E, H
 
     def _scalar(self, expr) -> complex:
@@ -418,11 +485,12 @@ class OpticalModeSolver:
 
     def mode_properties(self, md: Mode, group_index: bool = True) -> dict[str, Any]:
         """Scalar mode data for structured output."""
-        E, H = self.fields(md.u, md.beta, md.k0)
+        Ec, Hc = self.fields(md.u, md.beta, md.k0)
         dx = self.dx
         w = self.w_phys  # integrals over the physical region only (PML excluded)
-        Sz = 0.5 * w * ufl.real(E[0] * ufl.conj(H[1]) - E[1] * ufl.conj(H[0]))
+        Sz = 0.5 * w * ufl.real(Ec[0] * ufl.conj(Hc[1]) - Ec[1] * ufl.conj(Hc[0]))
         P_tot = self._scalar(Sz * dx).real
+        E, _ = self.fields(md.u, md.beta, md.k0, physical=True)
         Ex2 = self._scalar(w * ufl.real(E[0] * ufl.conj(E[0])) * dx).real
         Ey2 = self._scalar(w * ufl.real(E[1] * ufl.conj(E[1])) * dx).real
         Ez2 = self._scalar(w * ufl.real(E[2] * ufl.conj(E[2])) * dx).real
@@ -445,15 +513,65 @@ class OpticalModeSolver:
             "effective_area_um2": float(aeff),
             "residual": md.residual,
         }
-        if self.transform.name == "pml":
+        if self.transform.pml_part() is not None:
             E2all = ufl.real(ufl.inner(E, E))
             tot = self._scalar(E2all * dx).real
             out["pml_energy_fraction"] = 1 - self._scalar(w * E2all * dx).real / tot if tot else float("nan")
+        out.update(self.polarisation_data(md, E))
         if group_index:
             out["group_index"] = self.group_index(md)
         if any(self.lib[r.material].n2 is not None for r in self.regions):
             out.update(self.nonlinear_gamma(md))
         md.data.update(out)
+        return out
+
+    def polarisation_data(self, md: Mode, E=None) -> dict[str, Any]:
+        """Spin and total angular momentum of a mode (lab-frame fields at z = 0).
+
+        ``circular_polarisation`` = int 2 Im(E_x* E_y) / int (|E_x|^2 + |E_y|^2) in [-1, 1]: +1 for
+        ``E ~ x + i y`` (field rotating from +x to +y in time, spin along +z with
+        ``exp(-i omega t)``), 0 for linear polarisation.
+
+        ``angular_momentum_jz`` = <E| -i d_phi + S_z |E> / <E|E> about the twist axis (the origin
+        without twist), with ``(S_z E) = (-i E_y, i E_x, 0)``.  For a guide with continuous rotational
+        symmetry it is the integer total angular momentum ``j`` of the mode (HE11: +-1, TE01/TM01: 0,
+        HE21/EH11: +-2).  With twist rate ``alpha`` the solver's ``beta`` (twisted frame) is related to
+        the lab-frame propagation constant by ``beta_lab = beta - j alpha`` (exact under rotational
+        symmetry); ``beta_lab_estimate_per_um`` uses the rounded ``j`` and is reported only with twist.
+        """
+        if E is None:
+            E, _ = self.fields(md.u, md.beta, md.k0, physical=True)
+        xc, yc = self.transform.center if isinstance(self.transform, Helicoidal) else (0.0, 0.0)
+        if isinstance(self.transform, Composite):
+            for p in self.transform.parts:
+                if isinstance(p, Helicoidal):
+                    xc, yc = p.center
+        X, Y = self._x[0] - xc, self._x[1] - yc
+        dx = self.dx
+        w = self.w_phys  # physical region only (PML excluded)
+        Et2 = self._scalar(w * ufl.real(E[0] * ufl.conj(E[0]) + E[1] * ufl.conj(E[1])) * dx).real
+        E2 = self._scalar(w * ufl.real(ufl.inner(E, E)) * dx).real
+        spin = self._scalar(w * 2 * ufl.imag(ufl.conj(E[0]) * E[1]) * dx).real
+        # orbital: sum_c conj(E_c) (-i)(x d_y - y d_x) E_c
+        orb = 0
+        for c in range(3):
+            orb += ufl.conj(E[c]) * (-1j) * (X * E[c].dx(1) - Y * E[c].dx(0))
+        Lz = self._scalar(w * orb * dx).real
+        out: dict[str, Any] = {
+            "circular_polarisation": spin / Et2 if Et2 > 0 else float("nan"),
+            "angular_momentum_jz": (Lz + spin) / E2 if E2 > 0 else float("nan"),
+        }
+        a = self.transform.twist_rate
+        if a:
+            jz = out["angular_momentum_jz"]
+            j = round(jz) if np.isfinite(jz) else 0
+            out["twist_rate_rad_per_um"] = a
+            if np.isfinite(jz) and abs(jz - j) <= 0.25:
+                out["beta_lab_estimate_per_um"] = md.beta.real - j * a
+                out["neff_lab_estimate"] = (md.beta.real - j * a) / md.k0
+            else:  # not an angular-momentum eigenstate: no single lab-frame wavenumber
+                out["beta_lab_estimate_per_um"] = float("nan")
+                out["neff_lab_estimate"] = float("nan")
         return out
 
     # ------------------------------------------------------------ nonlinear
@@ -481,7 +599,7 @@ class OpticalModeSolver:
         gamma = k0 int n^2 n2 (2|E|^4 + |E.E|^2)/3 dA / 4.  Returned in 1/(W m).  In the scalar,
         weakly guiding limit it reduces to k0 n2 / A_eff.
         """
-        E, _ = self.fields(md.u, md.beta, md.k0)
+        E, _ = self.fields(md.u, md.beta, md.k0, physical=True)
         EE = ufl.inner(E, E)  # |E|^2 (real)
         Ed = E[0] * E[0] + E[1] * E[1] + E[2] * E[2]  # E.E (complex, no conjugate)
         integrand = (2 * EE * EE + Ed * ufl.conj(Ed)) / 3

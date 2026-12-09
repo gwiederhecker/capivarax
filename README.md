@@ -25,6 +25,8 @@ GPL-3.0-or-later.
   structured `results.json` and sampled fields (`.npz`), so a browser UI can drive it.
 * Wavelength sweeps with mode tracking: n_g, beta_2..beta_4, D, microresonator D1-D3 and exact
   D_int(mu), and the full-vectorial Kerr coefficient gamma from per-material n2 (`docs/dispersion.md`).
+* Helically twisted guides in helicoidal coordinates (isotropic media): twisted-frame beta, total
+  angular momentum, circular polarisation, lab-frame n_eff; hole-lattice geometry for PCFs (`docs/twist.md`).
 * PEC/PMC boundaries per side, curved (P2) geometry, per-region and interface mesh refinement.
 * Rectangular or circular PML (`geometry.pml`) for leaky modes: complex `n_eff` and leakage loss, validated against the exact
   anti-resonant capillary (`validation/capillary_pml.py`).
@@ -107,6 +109,7 @@ res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"
 * `docs/materials.md`: material file format, dispersion models, NumBAT data and export, provenance.
 * `docs/formulation.md`: weak form, drivers, boundary handling, group index, extension to twist/PML.
 * `docs/dispersion.md`: GVD, D_int and gamma: method, input, output, validation.
+* `docs/twist.md`: helically twisted guides (helicoidal coordinates), angular momentum, PCF example.
 * `docs/validation.md`: what is validated, to what accuracy, and what is not.
 
 ## Layout

@@ -1,0 +1,22 @@
+# Helically twisted solid-core photonic crystal fibre (silica, hexagonal lattice of air holes).
+# The solver works in helicoidal coordinates: beta is the twisted-frame (helical Bloch) wavenumber.
+# Per mode it also reports <J_z>, the circular polarisation S3 and the lab-frame estimate
+# n_eff_lab = (beta - j alpha) / k0. Twist needs isotropic materials and no mirror symmetry.
+name: twisted solid-core PCF, 3 rings, 1 mm period
+materials: {library: [builtin]}
+geometry:
+  domain: {shape: circle, radius: 7.4, material: SiO2}
+  regions:
+    # "core" only marks the solid core (same material) for power fractions and mode selection
+    - {name: core, shape: circle, radius: 1.2, material: SiO2, mesh_size: 0.15}
+    - {name: holes, shape: hole_lattice, lattice: hexagonal, pitch: 2.0, diameter: 0.8, rings: 3,
+       material: Air, mesh_size: 0.12}
+  mesh: {size: 0.35, order: 2}
+  twist: {period_mm: 1.0}          # or rate (rad/um), rate_per_mm, period (um); sign = handedness
+wavelength: 1.55
+solver:
+  num_modes: 2
+  n_target: 1.44
+  # cladding and jacket modes crowd the spectrum: keep modes with >= 50 % of their power in the core
+  select: {region: core, min_power_fraction: 0.5, candidates: 24}
+output: {directory: out_twisted_pcf, group_index: false, fields: {grid: [161, 161]}}

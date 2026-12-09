@@ -46,7 +46,7 @@ from .geometry import Geometry, build_mesh
 from .materials import Material, MaterialLibrary, load_library
 from .symmetry import apply_symmetry, check_tensors
 from .solver import Mode, OpticalModeSolver, SolverSettings
-from .transforms import make_transform
+from .transforms import Composite, make_transform, make_twist, twist_rate
 
 __all__ = ["load_input", "run", "build_problem", "sample_fields"]
 
@@ -79,6 +79,10 @@ def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> Optica
     if transform is not None and scfg.get("transform"):
         raise ValueError("geometry.pml and solver.transform cannot be combined yet")
     transform = transform or make_transform(scfg.get("transform"))
+    twist = make_twist((cfg.get("geometry") or {}).get("twist"))
+    if not twist.is_identity():
+        # PML (or solver.transform) is the inner map: the absorber is defined in the twisted frame
+        transform = twist if transform.is_identity() else Composite(twist, transform)
     return OpticalModeSolver(bundle, lib, settings, transform)
 
 
@@ -112,7 +116,7 @@ def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int) -> dict
         if len(c):
             cells[i] = c[0]
     ok = cells >= 0
-    E_ufl, H_ufl = solver.fields(md.u, md.beta, md.k0)
+    E_ufl, H_ufl = solver.fields(md.u, md.beta, md.k0, physical=True)
     deg = solver.settings.degree
     W = fem.functionspace(msh, ("DG", deg, (3,)))
     out: dict[str, np.ndarray] = {"x": xs, "y": ys}
@@ -186,13 +190,15 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
             "orientation": "eps_lab = R eps_crystal R^T; columns of R are crystal axes in lab coordinates",
             "units": "lengths um, beta 1/um, fields normalised to 0.5 Re int (E x Z0 H*)_z dA = 1",
         },
+        "transform": solver.transform.describe(),
         "solves": [],
     }
-    if solver.transform.name == "pml":
+    pml = solver.transform.pml_part()
+    if pml is not None:
         wl_ref = _wavelengths(cfg)[0] if cfg.get("wavelength", cfg.get("wavelengths")) is not None else None
         if wl_ref is not None:
-            solver.transform.set_wavelength(wl_ref)
-        results["solver"]["pml"] = solver.transform.describe()
+            pml.set_wavelength(wl_ref)
+        results["solver"]["pml"] = pml.describe()
         results["solver"]["pml"]["note"] = (
             "Complex eigenvalues: Im(n_eff) and loss_dB_per_cm include leakage. Power, effective area, "
             "fractions and gamma are integrated over the physical region (inner box) only; sigma0 is "

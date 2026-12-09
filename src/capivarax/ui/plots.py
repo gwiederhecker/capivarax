@@ -26,6 +26,9 @@ LABELS = {
     "loss_dB_per_cm": "loss (dB/cm)",
     "effective_area_um2": "A<sub>eff</sub> (µm²)",
     "te_fraction": "TE fraction",
+    "angular_momentum_jz": "⟨J<sub>z</sub>⟩ (total angular momentum)",
+    "circular_polarisation": "circular polarisation S<sub>3</sub>",
+    "neff_lab_estimate": "n<sub>eff</sub> lab frame, (β − jα)/k<sub>0</sub>",
     "longitudinal_fraction": "|E<sub>z</sub>|² fraction",
     "beta1_s_per_m": "β<sub>1</sub> (s/m)",
     "beta_per_m": "β (1/m)",
@@ -80,6 +83,15 @@ def shape_outline(s: dict[str, Any], n: int = 120) -> np.ndarray:
     if kind == "polygon":
         p = np.asarray(s["points"], float)
         return np.vstack([p, p[:1]])
+    if kind == "hole_lattice":
+        from ..geometry import _lattice_radius, lattice_sites
+
+        r = _lattice_radius(s)
+        t = np.linspace(0, 2 * np.pi, max(n // 3, 24))
+        parts = []
+        for x, y in lattice_sites(s):
+            parts += [np.c_[x + r * np.cos(t), y + r * np.sin(t)], np.full((1, 2), np.nan)]
+        return np.vstack(parts[:-1]) if parts else np.zeros((0, 2))
     raise ValueError(f"unknown shape {kind!r}")
 
 
@@ -133,6 +145,23 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
             fig.add_shape(type="line", x0=x0, x1=x1, y0=cy, y1=cy, line=dict(color="#d62728", width=2, dash="dash"))
             fig.add_annotation(x=x1, y=cy, text=f"{str(sym['y']).upper()} wall", showarrow=False, xshift=-34, yshift=9,
                                font=dict(color="#d62728", size=11))
+    tw = (cfg.get("geometry") or {}).get("twist")
+    if tw:
+        from ..transforms import twist_rate
+
+        try:
+            a = twist_rate(tw)
+        except ValueError:
+            a = 0.0
+        if a:
+            cx, cy = [float(v) for v in tw.get("center", [0.0, 0.0])]
+            fig.add_trace(go.Scatter(x=[cx], y=[cy], mode="markers", marker=dict(symbol="circle-x", size=14, color="#d62728",
+                                     line=dict(width=2, color="#d62728")), name="twist axis", showlegend=False,
+                                     hovertemplate=f"twist axis<br>α = {a * 1e3:.4g} rad/mm<extra></extra>"))
+            fig.add_annotation(x=0.01, y=0.99, xref="paper", yref="paper", xanchor="left", yanchor="top",
+                               text=f"{'↺ right' if a > 0 else '↻ left'}-handed twist, period {abs(2 * np.pi / a) / 1e3:.3g} mm"
+                                    " (● axis)", showarrow=False, bgcolor="rgba(255,255,255,0.8)",
+                               font=dict(color="#d62728", size=12))
     pml = (cfg.get("geometry") or {}).get("pml") or {}
     circ = str(pml.get("shape", "rectangular")).lower() == "circular" if pml else False
     if pml and circ and pml.get("thickness") and dom.get("shape") in ("rectangle", "circle"):

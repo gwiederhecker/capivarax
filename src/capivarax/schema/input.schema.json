@@ -97,6 +97,29 @@
             }
           }
         },
+        "twist": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Helically twisted guide (helicoidal coordinates). Give one of rate (rad/um), rate_per_mm (rad/mm), period (um) or period_mm (mm); the sign is the handedness (> 0: the cross-section turns counter-clockwise as z grows). Isotropic materials only; cannot be combined with symmetry.",
+          "properties": {
+            "rate": {
+              "type": "number"
+            },
+            "rate_per_mm": {
+              "type": "number"
+            },
+            "period": {
+              "type": "number"
+            },
+            "period_mm": {
+              "type": "number"
+            },
+            "center": {
+              "$ref": "#/$defs/vec2",
+              "description": "twist axis (default [0, 0])"
+            }
+          }
+        },
         "pml": {
           "type": "object",
           "additionalProperties": false,
@@ -353,7 +376,29 @@
         },
         "transform": {
           "type": "object",
-          "description": "Coordinate transformation (identity | stretch); for a PML use geometry.pml"
+          "description": "Coordinate transformation (identity | stretch | helicoidal); use geometry.twist for twisted guides and geometry.pml for a PML"
+        },
+        "select": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "region"
+          ],
+          "description": "Keep only modes with at least min_power_fraction of their power in region (e.g. the core of a PCF, whose cladding and jacket modes crowd the spectrum). More eigenpairs (candidates, default max(4 num_modes, 16)) are computed per solve.",
+          "properties": {
+            "region": {
+              "type": "string"
+            },
+            "min_power_fraction": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "candidates": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       }
     },
@@ -684,7 +729,8 @@
             "circle",
             "ellipse",
             "polygon",
-            "trapezoid"
+            "trapezoid",
+            "hole_lattice"
           ]
         },
         "center": {
@@ -717,6 +763,33 @@
             "$ref": "#/$defs/vec2"
           },
           "minItems": 3
+        },
+        "lattice": {
+          "enum": [
+            "hexagonal",
+            "square"
+          ],
+          "description": "hole_lattice: lattice type (default hexagonal)"
+        },
+        "pitch": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "hole_lattice: centre-to-centre spacing (um)"
+        },
+        "rings": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "hole_lattice: outermost ring index"
+        },
+        "missing": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "hole_lattice: rings 0..missing-1 are left out (1 = solid core)"
+        },
+        "diameter": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "hole_lattice: hole diameter (alternative to radius)"
         }
       }
     },

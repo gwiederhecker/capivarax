@@ -28,6 +28,7 @@ import yaml
 from bokeh.models.widgets.tables import NumberFormatter
 
 from ..symmetry import check_tensors
+from ..transforms import twist_rate
 from . import expr as X
 from . import model as M
 from . import plots as P
@@ -92,7 +93,7 @@ def kv_html(rows: list[tuple[str, str]]) -> str:
 
 
 def _num_format(col: str) -> str:
-    if col in ("neff", "group_index"):
+    if col in ("neff", "group_index", "neff_lab_estimate"):
         return "0.0000000"
     if col in ("wavelength_um", "frequency_THz"):
         return "0.000000"
@@ -117,6 +118,9 @@ PML_REFLECTIONS = ["1e-4", "1e-6", "1e-8", "1e-10", "1e-12"]
 WALLS_X = {"none (full width)": "", "PEC wall: Ex even, Ey odd (quasi-TE0)": "pec",
            "PMC wall: Ey even, Ex odd (quasi-TM0)": "pmc"}
 WALLS_Y = {"none (full height)": "", "PEC wall: Ey even, Ex odd": "pec", "PMC wall: Ex even, Ey odd": "pmc"}
+#: geometry.twist keys and their labels in the twist selector
+TWIST_KEYS = {"period_mm": "period (mm)", "rate_per_mm": "rate (rad/mm)", "period": "period (µm)", "rate": "rate (rad/µm)"}
+TWIST_MODES = ["none", *TWIST_KEYS.values()]
 EULER_SEQS = ["ZXZ", "ZYZ", "XYZ", "ZYX", "YXZ", "zxz", "zyz", "xyz", "zyx"]
 N_LEVELS = 3
 _trapz = getattr(np, "trapezoid", None) or np.trapz  # NumPy 2 renamed trapz
@@ -219,6 +223,7 @@ class App:
                 if r.get("material") not in self.lib:
                     problems.append(f"region {r['name']}: material {r.get('material')!r} is not in the library")
         sym_problems = self._symmetry_problems(cfg)
+        problems += self._twist_problems(cfg)
         self.problems = problems
         allp = problems + sym_problems
         self.messages.object = ("**Check the input**\n\n" + "\n".join(f"* {p}" for p in allp)) if allp else "Input is valid."
@@ -300,6 +305,11 @@ class App:
         self.sym_x = pn.widgets.Select(name="Mirror plane x = x_c (vertical)", options=WALLS_X, value="", width=330)
         self.sym_y = pn.widgets.Select(name="Mirror plane y = y_c (horizontal)", options=WALLS_Y, value="", width=330)
         self.sym_note = note("")
+        self.tw_mode = pn.widgets.Select(name="Twist", options=TWIST_MODES, value="none", width=170)
+        self.tw_value = pn.widgets.FloatInput(name="value (sign = handedness)", value=None, step=0.1, width=180)
+        self.tw_cx = pn.widgets.FloatInput(name="axis x (µm)", value=0.0, step=0.1, width=100)
+        self.tw_cy = pn.widgets.FloatInput(name="axis y (µm)", value=0.0, step=0.1, width=100)
+        self.tw_note = note("")
         self.pml_on = pn.widgets.Checkbox(name="Perfectly matched layer (PML) inside the domain edges", value=False)
         self.pml_shape = pn.widgets.Select(name="Shape", options=["rectangular", "circular"], value="rectangular",
                                            width=130)
@@ -318,6 +328,8 @@ class App:
                 self.messages,
                 card("Cross-section", self.geom_pane),
                 card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note),
+                card("Twist (helicoidal coordinates)", pn.Row(self.tw_mode, self.tw_value, self.tw_cx, self.tw_cy),
+                     self.tw_note),
                 card("Absorbing boundary", self.pml_on, pn.Row(self.pml_shape, self.pml_d, self.pml_order, self.pml_R),
                      note("Complex coordinate stretch in the outer part of the domain, so leaky modes get a complex "
                           "n<sub>eff</sub> and a loss. <b>Rectangular</b>: frame of a rectangular domain. "
@@ -329,6 +341,53 @@ class App:
                      note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
                           "orientation</b>. Later regions override earlier ones where they overlap."))),
         )
+
+    def _anisotropic_regions(self, cfg: dict[str, Any]) -> list[str]:
+        """Regions whose material is anisotropic (optical or magnetic); empty without a library."""
+        out = []
+        if self.lib is None:
+            return out
+        for r in M.region_list(cfg):
+            mat = r.get("material")
+            if mat not in self.lib:
+                continue
+            m = self.lib[mat]
+            if m.optical.kind != "isotropic" or not np.allclose(m.mu_r, m.mu_r[0, 0] * np.eye(3)):
+                out.append(f"{r['name']} ({mat})")
+        return out
+
+    def _twist_problems(self, cfg: dict[str, Any]) -> list[str]:
+        """Grey out the twist control for anisotropic models; describe the twist; list conflicts."""
+        g = cfg.get("geometry", {}) or {}
+        aniso = self._anisotropic_regions(cfg)
+        tw = g.get("twist")
+        try:
+            alpha = twist_rate(tw)
+        except ValueError as e:
+            return [str(e)]
+        self.tw_mode.disabled = bool(aniso) and alpha == 0.0
+        if aniso and alpha == 0.0:
+            self.tw_note.object = ("<div class='cx-note'>Twist is available for isotropic materials only. Anisotropic: "
+                                   + html.escape(", ".join(aniso)) + ".</div>")
+            return []
+        if alpha == 0.0:
+            self.tw_note.object = (
+                "<div class='cx-note'>Helically twisted guide: the cross-section turns about the axis at a constant rate. "
+                "Positive values turn it counter-clockwise as z grows (right-handed). The solver works in the twisted frame: "
+                "β is the helical Bloch wavenumber; for modes with total angular momentum j the lab-frame value is "
+                "β − jα (reported per mode). Isotropic materials only; no mirror symmetry.</div>")
+            return []
+        c = (tw or {}).get("center", [0.0, 0.0])
+        self.tw_note.object = (
+            f"<div class='cx-note'>α = {alpha * 1e3:.5g} rad/mm, period {abs(2 * np.pi / alpha) / 1e3:.5g} mm, "
+            f"{'right' if alpha > 0 else 'left'}-handed, axis at ({float(c[0]):g}, {float(c[1]):g}) µm. "
+            "Mirror symmetry is off: a twisted guide is chiral.</div>")
+        out = []
+        if aniso:
+            out.append("twist: anisotropic materials are not supported with twist (" + ", ".join(aniso) + ")")
+        if g.get("symmetry"):
+            out.append("twist: remove the domain symmetry (a twisted guide has no mirror planes)")
+        return out
 
     def _symmetry_problems(self, cfg: dict[str, Any]) -> list[str]:
         """Warnings for a requested symmetry reduction (geometry and tensors); also fills the note."""
@@ -352,8 +411,8 @@ class App:
                 continue
             for ax, i in (("x", 0), ("y", 1)):
                 if ax in planes:
-                    mid, cen = 0.5 * (xy[:, i].min() + xy[:, i].max()), xy[:-1, i].mean()
-                    scale = max(np.ptp(xy[:, i]), 1e-12)
+                    mid, cen = 0.5 * (np.nanmin(xy[:, i]) + np.nanmax(xy[:, i])), np.nanmean(xy[:-1, i])
+                    scale = max(np.nanmax(xy[:, i]) - np.nanmin(xy[:, i]), 1e-12)
                     if abs(mid - c[i]) > 1e-6 * scale or abs(cen - c[i]) > 1e-3 * scale:
                         out.append(f"symmetry {ax}: region {r['name']} does not look mirror-symmetric about "
                                    f"{ax} = {c[i]:g}")
@@ -780,7 +839,8 @@ class App:
         self._form_widgets = [self.sw_mode, self.sw_wl, self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing, self.sw_disp,
                               self.sw_track, self.sw_cand, self.sw_ring, self.sw_pump, self.sw_mumax, self.so_modes,
                               self.so_family, self.so_degree, self.so_target, self.so_bc, self.so_ng, self.so_fields,
-                              self.so_nx, self.so_ny, self.sym_x, self.sym_y,
+                              self.so_nx, self.so_ny, self.sym_x, self.sym_y, self.tw_mode, self.tw_value,
+                              self.tw_cx, self.tw_cy,
                               self.pml_on, self.pml_shape, self.pml_d, self.pml_order, self.pml_R]
         for w in self._form_widgets:
             w.param.watch(self._on_forms, "value")
@@ -887,6 +947,16 @@ class App:
         sx, sy = str(sym.get("x") or "").lower(), str(sym.get("y") or "").lower()
         self.sym_x.value = sx if sx in ("pec", "pmc") else ""
         self.sym_y.value = sy if sy in ("pec", "pmc") else ""
+        tw = (cfg.get("geometry", {}) or {}).get("twist") or {}
+        mode, val = "none", None
+        for key, label in TWIST_KEYS.items():
+            if tw.get(key) not in (None, 0, 0.0):
+                mode, val = label, float(tw[key])
+                break
+        self.tw_mode.value = mode
+        self.tw_value.value = val
+        c = tw.get("center", [0.0, 0.0])
+        self.tw_cx.value, self.tw_cy.value = float(c[0]), float(c[1])
         pml = (cfg.get("geometry", {}) or {}).get("pml") or {}
         self.pml_on.value = bool(pml)
         if pml:
@@ -911,6 +981,9 @@ class App:
             self.sw_spacing.value = "uniform in wavelength"
         self.sw_spacing.disabled = disp
         self.so_nx.disabled = self.so_ny.disabled = not self.so_fields.value
+        twisted = self.tw_mode.value != "none"
+        self.tw_value.disabled = self.tw_cx.disabled = self.tw_cy.disabled = not twisted
+        self.sym_x.disabled = self.sym_y.disabled = twisted
         self.pml_d.disabled = self.pml_order.disabled = self.pml_R.disabled = not self.pml_on.value
         self.pml_shape.disabled = not self.pml_on.value
 
@@ -964,11 +1037,23 @@ class App:
         else:
             o.pop("fields", None)
         g = cfg.setdefault("geometry", {})
+        twisted = self.tw_mode.value != "none"
         sym = {k: v for k, v in (("x", self.sym_x.value), ("y", self.sym_y.value)) if v}
-        if sym:
+        if sym and not twisted:
             g["symmetry"] = sym
         else:
             g.pop("symmetry", None)
+        if twisted:
+            key = {v: k for k, v in TWIST_KEYS.items()}[self.tw_mode.value]
+            val = self.tw_value.value
+            if not val:  # propose a value when the twist is first switched on
+                val = {"period_mm": 1.0, "rate_per_mm": 6.283, "period": 1000.0, "rate": 0.006283}[key]
+            tw = {key: float(val)}
+            if self.tw_cx.value or self.tw_cy.value:
+                tw["center"] = [float(self.tw_cx.value or 0.0), float(self.tw_cy.value or 0.0)]
+            g["twist"] = tw
+        else:
+            g.pop("twist", None)
         if self.pml_on.value:
             pml = dict(g.get("pml") or {})  # keeps sides / n_transverse / n_background set in the YAML
             if pml.get("shape", "rectangular") != self.pml_shape.value:
@@ -1250,13 +1335,18 @@ class App:
             tl.append(("Element", f"{el.get('family', '')} {el.get('degree', '')}"))
         if r.symmetry:
             tl.append(("Domain solved", f"1/{r.symmetry['factor']}"))
+        tr = r.data.get("transform") or {}
+        a = tr.get("rate_rad_per_um") or next((p.get("rate_rad_per_um") for p in tr.get("parts", []) if p.get("rate_rad_per_um")), None)
+        if a:
+            tl.append(("Twist", f"{a * 1e3:.4g} rad/mm (period {abs(2 * np.pi / a) / 1e3:.3g} mm)"))
         df = pd.DataFrame(r.mode_rows())
         tl.append(("Modes", str(len(df))))
         if "elapsed_s" in r.data:
             tl.append(("Run time", f"{r.data['elapsed_s']:.1f} s"))
         self.res_tiles.object = tiles_html(tl)
         self.res_info.object = kv_html(r.info_rows()) if r.info_rows() else "<div class='cx-note'>No solver information.</div>"
-        first = [c for c in ("solve", "mode", "wavelength_um", "neff", "neff_imag", "group_index", "te_fraction",
+        first = [c for c in ("solve", "mode", "wavelength_um", "neff", "neff_imag", "neff_lab_estimate",
+                             "angular_momentum_jz", "circular_polarisation", "group_index", "te_fraction",
                              "loss_dB_per_cm", "effective_area_um2", "beta2_ps2_per_km", "D_ps_per_nm_km") if c in df]
         drop = [c for c in df.columns if c in ("field_file",)]
         df = df[first + [c for c in df.columns if c not in first and c not in drop]]
@@ -1292,7 +1382,10 @@ class App:
             return float(v) if v is not None and isinstance(v, (int, float, np.floating)) and np.isfinite(v) else None
 
         tl = [("Mode", f"{int(row['mode'])} at {row.get('wavelength_um', float('nan')):g} µm")]
-        for k, lab, fmt in (("neff", "n_eff", "{:.6f}"), ("group_index", "n_g", "{:.5f}"),
+        for k, lab, fmt in (("neff", "n_eff", "{:.6f}"), ("neff_lab_estimate", "n_eff lab (β − jα)/k₀", "{:.6f}"),
+                            ("angular_momentum_jz", "⟨J_z⟩", "{:+.3f}"), ("circular_polarisation", "circular pol. S₃",
+                                                                         "{:+.3f}"),
+                            ("group_index", "n_g", "{:.5f}"),
                             ("te_fraction", "TE fraction", "{:.3f}"), ("effective_area_um2", "A_eff (µm²)", "{:.4g}"),
                             ("loss_dB_per_cm", "Loss (dB/cm)", "{:.3g}"), ("beta2_ps2_per_km", "β₂ (ps²/km)", "{:.4g}"),
                             ("D_ps_per_nm_km", "D (ps/nm/km)", "{:.4g}"), ("gamma_per_W_per_m", "γ (1/W/m)", "{:.4g}"),
