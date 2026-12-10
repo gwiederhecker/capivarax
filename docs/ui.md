@@ -17,6 +17,21 @@ conda environment as the solver (`panel`, `plotly` and `pandas` are in `environm
 * `ui/model.py` (inputs, jobs, results parsing), `ui/sweeps.py` (parameter sweeps), `ui/expr.py`
   (field expressions) and `ui/plots.py` (Plotly figures) do not import Panel, so they can be reused from Jupyter or another front end.
 
+## Optical and mechanical solver
+The sidebar switch chooses the solver. *Optical* shows Run & sweeps, Modes, Dispersion and Sweeps;
+*Mechanical* shows **Mechanical modes** (axial wavenumber, solver, run, boundary conditions,
+acoustic dispersion and displacement maps) and hides the optical-only structure cards (symmetry,
+twist, PML). In mechanical mode regions without elastic data have no material: they are drawn grey
+and hatched in the structure, mesh, boundary and field views. Loading results switches to the
+solver that wrote them.
+
+**Boundary conditions (mechanical).** *Find boundary segments* meshes the cross-section and shows
+the surface of the solid, one line per geometric segment (blue free, red clamped). Click a segment,
+or drag a box or lasso over several, to apply the chosen condition; the result is written as
+`solver.boundary.segments` (see `docs/acoustic.md`).
+
+![picking](screenshots/mesh-plots/4b_bc_picked.png)
+
 ## Tabs
 | Tab | What it does |
 |---|---|
@@ -57,6 +72,17 @@ With *Save sampled fields* on, fields are written for every point and wavelength
 tracked mode at every wavelength of a dispersion run.
 
 ## Field viewer
+Maps are drawn directly on the finite-element triangulation (Plotly `Mesh3d` seen from above), not
+resampled onto a grid: the runner stores every field also at the lattice points of each cell
+(`mesh_*` arrays in the field `.npz`, `capivarax/meshfields.py`), each cell split into `k^2`
+sub-triangles for elements of degree `k`, with points not shared between cells so jumps across
+interfaces stay sharp. *Flat triangles* gives one colour per sub-triangle. Region outlines are the
+mesh edges between regions; void cells (no material) are hatched. The sampled grid is still written
+and used for line cuts and arrows, and can be shown with *sampled grid*; results written before this
+change only have the grid. `output.fields.mesh: false` skips the triangulation copy.
+
+![Ey on the mesh](screenshots/mesh-plots/2_optical_Ey_flat.png)
+
 The plotted quantity is an expression of the sampled fields: `Ex Ey Ez Hx Hy Hz` (complex, H stored
 as Z0 H), `E2`, `H2`, `Sz`, the coordinates `x`, `y`, and the same names with the suffix `_b` for a
 second mode chosen in the viewer, combined with `+ - * / **` and `abs real imag conj angle sqrt exp

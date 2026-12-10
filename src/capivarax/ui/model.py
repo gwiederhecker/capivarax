@@ -208,8 +208,8 @@ def start_run(workspace: str, cfg: dict[str, Any]) -> tuple[Job, str]:
     return Job(["run", "input.yaml"], run_dir, "run").start(), run_dir
 
 
-def start_mesh(workspace: str, cfg: dict[str, Any]) -> tuple[Job, str]:
-    d = os.path.join(os.path.abspath(workspace), "runs", "_mesh_preview")
+def start_mesh(workspace: str, cfg: dict[str, Any], folder: str = "_mesh_preview") -> tuple[Job, str]:
+    d = os.path.join(os.path.abspath(workspace), "runs", folder)
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "input.yaml"), "w", encoding="utf-8") as fh:
         fh.write(dump_input(cfg))
@@ -509,6 +509,22 @@ def load_fields(path: str) -> dict[str, np.ndarray]:
         return {k: d[k] for k in d.files}
 
 
+def mesh_view(f: dict[str, np.ndarray] | None) -> dict[str, np.ndarray] | None:
+    """The triangulation copy of sampled fields (``mesh_*`` arrays written by the runner) as a field
+    dict with the usual names (``x``, ``y`` per point, ``Ex`` ..., ``ux`` ...) plus ``tri``, ``tag``,
+    ``edges`` and ``void``; ``None`` for files written before the solver stored it."""
+    if not f or "mesh_tri" not in f:
+        return None
+    v: dict[str, np.ndarray] = {"x": np.real(f["mesh_x"]).astype(float), "y": np.real(f["mesh_y"]).astype(float),
+                                "tri": np.asarray(f["mesh_tri"], np.int64), "tag": np.asarray(f["mesh_tag"]),
+                                "edges": np.asarray(f.get("mesh_edges", np.zeros((0, 2, 2))), float),
+                                "void": np.asarray(f.get("mesh_void", np.zeros((0, 3, 2))), float)}
+    for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz", "ux", "uy", "uz"):
+        if "mesh_" + k in f:
+            v[k] = f["mesh_" + k]
+    return v
+
+
 FIELD_QUANTITIES = ["|E|", "|E|^2", "|Et|", "Sz", "Ex", "Ey", "Ez", "Hx", "Hy", "Hz"]
 PARTS = ["abs", "aligned", "real", "imag", "phase"]
 
@@ -551,7 +567,7 @@ def backward_sbs_wavenumber(neff: float, wavelength_um: float) -> float:
 
 
 def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, degree: int = 2,
-                   boundary: str = "free", frequency_target_GHz: float | None = None,
+                   boundary: Any = "free", frequency_target_GHz: float | None = None,
                    grid: tuple[int, int] | None = (121, 121)) -> dict[str, Any]:
     """An acoustic run from the current (optical) input: same name, materials and geometry, with
     ``physics: acoustic``, the wavenumber(s) and elastic solver settings.  Optical-only keys
@@ -566,7 +582,8 @@ def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, de
         g.pop(k, None)
     out["geometry"] = g
     out["wavenumber"] = wavenumber
-    s: dict[str, Any] = {"num_modes": int(num_modes), "element": {"degree": int(degree)}, "boundary": boundary}
+    s: dict[str, Any] = {"num_modes": int(num_modes), "element": {"degree": int(degree)},
+                         "boundary": copy.deepcopy(boundary)}
     if frequency_target_GHz:
         s["frequency_target_GHz"] = float(frequency_target_GHz)
     out["solver"] = s

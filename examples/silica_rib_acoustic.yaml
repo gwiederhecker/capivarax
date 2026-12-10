@@ -1,0 +1,26 @@
+# Elastic modes of a silica rib on a silica slab in vacuum.  Vacuum has no stiffness, so it is void
+# (no material in the elastic problem; NumBAT's Air has elastic data, so it would be meshed as a
+# shear-free solid): the rib and the slab top are traction-free.  The bottom of
+# the slab is clamped (bonded to a rigid substrate) by picking that boundary segment; in the UI,
+# Mechanical modes > Boundary conditions, click it or drag a box over it.
+name: silica rib, acoustic modes
+physics: acoustic
+materials:
+  library: [builtin, numbat]          # SiO2_2013_Laude: c11 78, c12 16, c44 31 GPa, rho 2203 kg/m^3
+geometry:
+  domain: {shape: rectangle, center: [0, 0], width: 4.0, height: 1.6, material: Vacuum}
+  regions:
+    - {name: slab, shape: rectangle, center: [0, -0.5], width: 4.0, height: 0.6, material: SiO2_2013_Laude}
+    - {name: rib, shape: rectangle, center: [0, 0.05], width: 1.0, height: 0.5, material: SiO2_2013_Laude}
+  mesh: {size: 0.06}
+wavenumber: {start: 2.0, stop: 10.0, step: 2.0}   # axial q, 1/um
+solver:
+  num_modes: 8
+  element: {degree: 2}
+  boundary:
+    default: free
+    segments:
+      - {at: [0.0, -0.8], condition: clamped}     # slab bottom
+output:
+  directory: out_silica_rib
+  fields: {grid: [121, 49]}

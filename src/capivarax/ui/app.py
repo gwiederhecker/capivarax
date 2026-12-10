@@ -27,6 +27,7 @@ import panel as pn
 import yaml
 from bokeh.models.widgets.tables import NumberFormatter
 
+from .. import boundary as B
 from ..symmetry import check_tensors
 from ..transforms import twist_rate
 from . import expr as X
@@ -180,6 +181,12 @@ class App:
         self.problems: list[str] = []
         self._syncing = False
         self.tabs: pn.Tabs | None = None
+        self.last_mesh: dict[str, np.ndarray] | None = None
+        self.void_mats: set[str] = set()
+        self.physics = pn.widgets.RadioButtonGroup(options={"Optical": "optical", "Mechanical": "mechanical"},
+                                                   value="optical", button_type="primary", button_style="outline",
+                                                   sizing_mode="stretch_width")
+        self.physics.param.watch(lambda e: self._apply_physics(), "value")
         self.examples = _examples(self.workspace)
         self.status = pn.pane.HTML("", css_classes=["cx-side"])
         self._build_structure()
@@ -230,6 +237,9 @@ class App:
         sym_problems = self._symmetry_problems(cfg)
         problems += self._twist_problems(cfg)
         self.problems = problems
+        if source in ("init", "editor", "file") and cfg.get("physics") == "acoustic":
+            self.physics.value = "mechanical"
+        self.void_mats = self._void_materials()
         allp = problems + sym_problems
         self.messages.object = ("**Check the input**\n\n" + "\n".join(f"* {p}" for p in allp)) if allp else "Input is valid."
         self.messages.alert_type = "warning" if allp else "success"
@@ -331,6 +341,21 @@ class App:
                                                  selectable=1, theme="simple")
         self.region_table.on_edit(self._on_region_edit)
         self.region_table.param.watch(self._on_region_select, "selection")
+        self.optical_only = [
+            card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note),
+            card("Twist (helicoidal coordinates)", pn.Row(self.tw_mode, self.tw_value, self.tw_cx, self.tw_cy), self.tw_note),
+            card("Absorbing boundary", self.pml_on, pn.Row(self.pml_shape, self.pml_d, self.pml_order, self.pml_R),
+                     note("Complex coordinate stretch in the outer part of the domain, so leaky modes get a complex "
+                          "n<sub>eff</sub> and a loss. <b>Rectangular</b>: frame of a rectangular domain. "
+                          "<b>Circular</b>: radial stretch in the annulus of a circular domain (or r &gt; min(w, h)/2 "
+                          "&minus; d in a rectangle); better suited to round structures. For leaky modes set "
+                          "<b>n target</b> (Solver tab) just below the cladding index: the PML strength is tuned to the "
+                          "grazing radiation of such modes. A rectangular frame is not applied on symmetry planes.")),
+        ]
+        self.mech_note = pn.pane.Alert("Mechanical solver: symmetry, twist and PML are optical-only and are not used. "
+                                       "Hatched regions have no elastic data (no material): they are left out and the "
+                                       "solid surface next to them is traction-free unless clamped in "
+                                       "<b>Mechanical modes</b>.", alert_type="info", visible=False)
         self.tab_structure = pn.Row(
             card("Input file", pn.Row(self.example, load_ex), pn.Row(self.file_in, self.download), self.editor,
                  note("Same YAML as <code>capivarax run</code>. The forms in the other tabs write into it."),
@@ -338,16 +363,10 @@ class App:
             pn.Column(
                 self.messages,
                 card("Cross-section", self.geom_pane),
-                card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note),
-                card("Twist (helicoidal coordinates)", pn.Row(self.tw_mode, self.tw_value, self.tw_cx, self.tw_cy),
-                     self.tw_note),
-                card("Absorbing boundary", self.pml_on, pn.Row(self.pml_shape, self.pml_d, self.pml_order, self.pml_R),
-                     note("Complex coordinate stretch in the outer part of the domain, so leaky modes get a complex "
-                          "n<sub>eff</sub> and a loss. <b>Rectangular</b>: frame of a rectangular domain. "
-                          "<b>Circular</b>: radial stretch in the annulus of a circular domain (or r &gt; min(w, h)/2 "
-                          "&minus; d in a rectangle); better suited to round structures. For leaky modes set "
-                          "<b>n target</b> (Solver tab) just below the cladding index: the PML strength is tuned to the "
-                          "grazing radiation of such modes. A rectangular frame is not applied on symmetry planes.")),
+                self.optical_only[0],
+                self.optical_only[1],
+                self.optical_only[2],
+                self.mech_note,
                 card("Regions", self.region_table,
                      note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
                           "orientation</b>. Later regions override earlier ones where they overlap."))),
@@ -477,9 +496,57 @@ class App:
         self.download.filename = f"{name}.yaml"
         return io.StringIO(M.dump_input(self.cfg))
 
+    def _void_materials(self) -> set[str]:
+        """Materials without elastic data (left out of a mechanical solve), when the mechanical solver is chosen."""
+        if self.physics.value != "mechanical" or self.lib is None:
+            return set()
+        from ..elastic import is_solid
+
+        return {r.get("material") for r in M.region_list(self.cfg)
+                if r.get("material") in self.lib and not is_solid(self.lib[r.get("material")])}
+
+    def _apply_physics(self) -> None:
+        """Optical or mechanical solver: the tabs that belong to it, void regions marked in the views."""
+        self.void_mats = self._void_materials()
+        mech = self.physics.value == "mechanical"
+        for c in self.optical_only:
+            c.visible = not mech
+        self.mech_note.visible = mech
+        self._refresh_geometry()
+        if self.last_mesh is not None:
+            self.mesh_pane.object = P.mesh_figure(self.last_mesh, void_materials=self.void_mats)
+        if self.tabs is not None:
+            shown = getattr(self, "_shown_tabs", [])
+            cur = shown[self.tabs.active] if 0 <= self.tabs.active < len(shown) else None
+            items = self._tab_items()
+            self.tabs.objects = [obj for _, obj in items]
+            self._shown_tabs = [n for n, _ in items]
+            self.tabs.active = self._shown_tabs.index(cur) if cur in self._shown_tabs else 0
+        self._refresh_status()
+
+    def _tab_items(self) -> list[tuple[str, Any]]:
+        common = [("Structure", self.tab_structure), ("Materials & orientation", self.tab_orientation),
+                  ("Mesh", self.tab_mesh)]
+        if self.physics.value == "mechanical":
+            items = common + [("Mechanical modes", self.tab_acoustic)]
+        else:
+            items = common + [("Run & sweeps", self.tab_run), ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion),
+                              ("Sweeps", self.tab_sweeps)]
+        # Tabs take their titles from the objects' (constant) names when the list is replaced: wrap once
+        wraps = self.__dict__.setdefault("_tab_wraps", {})
+        return [(n, wraps.setdefault(n, pn.Column(obj, name=n, sizing_mode="stretch_width"))) for n, obj in items]
+
+    def _tab_names(self) -> list[str]:
+        return [n for n, _ in self._tab_items()]
+
+    def _goto(self, name: str) -> None:
+        if self.tabs is not None and name in self._tab_names():
+            self.tabs.active = self._tab_names().index(name)
+
     def _refresh_geometry(self) -> None:
         try:
-            self.geom_pane.object = P.geometry_figure(self.cfg, highlight=self.or_region.value, height=440)
+            self.geom_pane.object = P.geometry_figure(self.cfg, highlight=self.or_region.value, height=440,
+                                                      void_materials=self.void_mats)
         except Exception as e:  # noqa: BLE001
             self.messages.object += f"\n\nGeometry preview: {e}"
 
@@ -720,8 +787,7 @@ class App:
             lv["par"].value = path
             lv["a"].value, lv["b"].value, lv["n"].value, lv["vals"].value = 0.0, 90.0, 10, ""
             lv["on"].value = True
-        if self.tabs is not None:
-            self.tabs.active = 3
+        self._goto("Run & sweeps")
 
     # ================================================================== 3 mesh
     def _build_mesh(self) -> None:
@@ -780,7 +846,8 @@ class App:
         self.mesh_status.object = j.log[-1] if j.log else "Done."
 
     def _show_mesh(self, m: dict[str, np.ndarray]) -> None:
-        self.mesh_pane.object = P.mesh_figure(m)
+        self.last_mesh = m
+        self.mesh_pane.object = P.mesh_figure(m, void_materials=self.void_mats)
         p, t, tags = m["points"], m["triangles"], m["cell_tags"]
         u, v = p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]]
         area = 0.5 * np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
@@ -1246,6 +1313,9 @@ class App:
         self.f_sym = pn.widgets.Checkbox(name="symmetric about 0", value=False, width=140)
         self.f_norm = pn.widgets.Checkbox(name="normalise to peak", value=False, width=140)
         self.f_smooth = pn.widgets.Checkbox(name="interpolate", value=False, width=140)
+        self.f_on = pn.widgets.RadioButtonGroup(options=["FEM mesh", "sampled grid"], value="FEM mesh",
+                                                button_type="primary", button_style="outline", width=300)
+        self.f_flat = pn.widgets.Checkbox(name="flat triangles", value=False, width=140)
         self.f_outline = pn.widgets.Checkbox(name="region outlines", value=True, width=140)
         self.f_arrows = pn.widgets.Checkbox(name="Eₜ arrows", value=False, width=140)
         self.f_stride = pn.widgets.IntInput(name="Arrow spacing", value=8, start=1, width=95)
@@ -1259,7 +1329,7 @@ class App:
         self.f_preset.param.watch(self._on_preset, "value")
         self.f_expr.param.watch(self._on_expr, "value")
         for w in (self.f_part, self.f_modeb, self.f_cmap, self.f_scale, self.f_min, self.f_max, self.f_floor, self.f_sym,
-                  self.f_norm, self.f_smooth, self.f_outline, self.f_arrows, self.f_stride, self.f_unfold, *self.f_win,
+                  self.f_norm, self.f_smooth, self.f_on, self.f_flat, self.f_outline, self.f_arrows, self.f_stride, self.f_unfold, *self.f_win,
                   self.f_cuts, self.f_cx, self.f_cy, self.f_comp):
             w.param.watch(lambda e: self._show_field(), "value")
         self.field_pane = pn.pane.Plotly(height=560)
@@ -1277,7 +1347,7 @@ class App:
             card("What to plot", self.f_preset, self.f_expr, self.f_part, self.f_modeb, fn_help),
             card("Colour scale", pn.Row(self.f_cmap, self.f_scale), pn.Row(self.f_min, self.f_max, self.f_floor),
                  pn.Row(self.f_sym, self.f_norm)),
-            card("View", pn.Row(*self.f_win), pn.Row(self.f_outline, self.f_smooth), pn.Row(self.f_arrows, self.f_stride),
+            card("View", self.f_on, pn.Row(*self.f_win), pn.Row(self.f_outline, self.f_smooth, self.f_flat), pn.Row(self.f_arrows, self.f_stride),
                  pn.Row(self.f_unfold, self.f_comp), self.f_cuts, pn.Row(self.f_cx, self.f_cy)),
             width=350, sizing_mode="fixed")
         self.tab_modes = pn.Column(
@@ -1308,6 +1378,9 @@ class App:
             d = os.path.dirname(p)
             opts[labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)] = p
         self.res_select.options = opts
+        if not select and opts and self.res_select.value not in opts.values():
+            # pick the newest here, so the browser does not pick it while the page is still being built
+            select = next(iter(opts.values()))
         if select:
             self.res_select.value = select
             if self.results is None or self.results.path != os.path.abspath(select):
@@ -1330,10 +1403,11 @@ class App:
                     path = cand
                     break
         if M.AcousticResults.is_acoustic(path):
+            self.physics.value = "mechanical"
             self._load_acoustic(path)
-            if self.tabs is not None:
-                self.tabs.active = 6
+            self._goto("Mechanical modes")
             return
+        self.physics.value = "optical"
         try:
             self.results = M.Results(path)
         except Exception as e:  # noqa: BLE001
@@ -1459,45 +1533,71 @@ class App:
         if self.f_modeb.value is not None and self.f_modeb.value >= 0 and self.f_modeb.value < len(df):
             rb = df.iloc[self.f_modeb.value]
             fb = r.fields(int(rb["solve"]), int(rb["mode"]), unfold=unfold)
+        v = M.mesh_view(f)
+        on_mesh = v is not None and self.f_on.value == "FEM mesh"
+        self.f_on.disabled = v is None
+        self.f_smooth.visible = not on_mesh
+        self.f_flat.visible = on_mesh
+        vb = M.mesh_view(fb) if (on_mesh and fb is not None) else None
         expression = (self.f_expr.value or "").strip() or "E2"
         try:
             z = X.evaluate(expression, f, fb)
+            zm = X.evaluate(expression, v, vb) if on_mesh else None
         except X.ExpressionError as e:
             self._field_error(f"**Expression**: {e}")
             return
         except Exception as e:  # noqa: BLE001
             self._field_error(f"**Expression**: {type(e).__name__}: {e}")
             return
-        self.field_msg.visible = False
+        if v is None:
+            self._field_error("These results were written before fields were stored on the FEM mesh: showing the "
+                              "sampled grid. Run again for triangle-based maps.", "light")
+        else:
+            self.field_msg.visible = False
         self.field_pane.visible = True
         is_complex = np.iscomplexobj(z) and np.abs(np.imag(z)).max() > 1e-14 * max(np.abs(z).max(), 1e-300)
         self.f_part.disabled = not is_complex
         label = expression if len(expression) <= 28 else expression[:25] + "…"
         if is_complex:
             part = self.f_part.value
-            z = PART_FUN[part](z)
+            if on_mesh and part == "aligned":  # one phase for both views: the one at the mesh peak
+                k = int(np.nanargmax(np.abs(np.nan_to_num(zm))))
+                ph = np.conj(zm[k]) / abs(zm[k]) if abs(zm[k]) > 0 else 1.0
+                z, zm = np.real(z * ph), np.real(zm * ph)
+            else:
+                z = PART_FUN[part](z)
+                zm = PART_FUN[part](zm) if on_mesh else None
             label = {"aligned": "Re", "abs": "abs", "real": "Re", "imag": "Im", "phase": "arg"}[part] + f"({label})"
         z = np.real(z).astype(float)
+        if on_mesh:
+            zm = np.real(zm).astype(float)
         title = f"mode {mi} at {row.get('wavelength_um', float('nan')):g} µm, n_eff = {row.get('neff', float('nan')):.6f}"
         win = tuple(w.value for w in self.f_win)
         zz = np.where(np.isfinite(z), z, 0.0)
         j, i = np.unravel_index(np.argmax(np.abs(zz)), zz.shape)
-        cx = self.f_cx.value if self.f_cx.value is not None else float(f["x"][i])
-        cy = self.f_cy.value if self.f_cy.value is not None else float(f["y"][j])
+        st = P.mesh_stats(v, zm) if on_mesh else None
+        px, py = (st["x_peak"], st["y_peak"]) if st else (float(f["x"][i]), float(f["y"][j]))
+        cx = self.f_cx.value if self.f_cx.value is not None else px
+        cy = self.f_cy.value if self.f_cy.value is not None else py
         cuts = bool(self.f_cuts.value)
         cmap = None if self.f_cmap.value == "auto" else self.f_cmap.value
         if cmap is None and is_complex and self.f_part.value == "phase":
             cmap = "Twilight"
         self.f_floor.disabled = self.f_scale.value != "dB"
         self.f_sym.disabled = self.f_norm.disabled = self.f_scale.value == "dB"
+        scale = dict(label=label, title=title, cmap=cmap, scale=self.f_scale.value, zmin=self.f_min.value,
+                     zmax=self.f_max.value, symmetric=bool(self.f_sym.value), normalise=bool(self.f_norm.value),
+                     db_floor=float(self.f_floor.value or -40.0), outlines=bool(self.f_outline.value),
+                     window=win if any(w is not None for w in win) else None,
+                     cut_x=cx if cuts else None, cut_y=cy if cuts else None)
         try:
-            self.field_pane.object = P.image_figure(
-                f, z, label=label, title=title, cmap=cmap, scale=self.f_scale.value, zmin=self.f_min.value,
-                zmax=self.f_max.value, symmetric=bool(self.f_sym.value), normalise=bool(self.f_norm.value),
-                db_floor=float(self.f_floor.value or -40.0), smooth=bool(self.f_smooth.value),
-                outlines=bool(self.f_outline.value), arrows=bool(self.f_arrows.value),
-                arrow_stride=int(self.f_stride.value or 8), window=win if any(v is not None for v in win) else None,
-                cut_x=cx if cuts else None, cut_y=cy if cuts else None)
+            if on_mesh:
+                arrows = P._arrow_segments(f, int(self.f_stride.value or 8)) if self.f_arrows.value else None
+                self.field_pane.object = P.mesh_map_figure(v, zm, flat=bool(self.f_flat.value), arrows=arrows, **scale)
+            else:
+                self.field_pane.object = P.image_figure(
+                    f, z, smooth=bool(self.f_smooth.value), arrows=bool(self.f_arrows.value),
+                    arrow_stride=int(self.f_stride.value or 8), **scale)
         except Exception as e:  # noqa: BLE001
             self._field_error(f"**Plot**: {type(e).__name__}: {e}")
             return
@@ -1506,7 +1606,16 @@ class App:
             self.cuts_pane.object = P.cuts_figure(f, z, cx, cy, label=label)
         self.comp_pane.visible = bool(self.f_comp.value)
         if self.f_comp.value:
-            self.comp_pane.object = P.field_components_figure(f)
+            self.comp_pane.object = P.mesh_components_figure(v) if on_mesh else P.field_components_figure(f)
+        if on_mesh:
+            self.field_stats.object = kv_html([
+                ("min", f"{st['min']:.5g}"), ("max", f"{st['max']:.5g}"),
+                ("peak |value| at (x, y)", f"({st['x_peak']:.4g}, {st['y_peak']:.4g}) µm"),
+                ("∫ value dA over the mesh (µm² × units)", f"{st['integral']:.6g}"),
+                ("drawn on", f"{st['triangles']:,} triangles (each cell split into {int(f.get('mesh_level', 1)) ** 2})"
+                 + (", mirrored from the reduced domain" if r.symmetry and unfold else "")),
+            ])
+            return
         integral = float(_trapz(_trapz(zz, f["x"], axis=1), f["y"]))
         self.field_stats.object = kv_html([
             ("min", f"{np.nanmin(z):.5g}"), ("max", f"{np.nanmax(z):.5g}"),
@@ -1709,8 +1818,7 @@ class App:
         p = self.sweep.point_results(int(row["point"]))
         if os.path.exists(p):
             self._refresh_results_list(select=p)
-            if self.tabs is not None:
-                self.tabs.active = 4
+            self._goto("Modes")
 
     def _sweep_csv(self):
         return io.StringIO(self._sweep_filtered().to_csv(index=False) if self.sweep_rows else "")
@@ -1729,7 +1837,9 @@ class App:
         self.ac_sbs.on_click(self._ac_set_sbs)
         self.ac_modes = pn.widgets.IntInput(name="Modes per q", value=12, start=1, end=400, width=110)
         self.ac_degree = pn.widgets.IntSlider(name="Degree (Lagrange)", start=1, end=4, value=2, width=150)
-        self.ac_bc = pn.widgets.Select(name="Outer boundary of the solid", options=["free", "fixed"], width=170)
+        self.ac_bc = pn.widgets.Select(name="Domain edges (default)", options={"free": "free", "clamped": "fixed"},
+                                       width=170)
+        self.ac_bc.param.watch(self._bc_default, "value")
         self.ac_target = pn.widgets.FloatInput(name="Frequency target (GHz, blank = lowest)", value=None, step=0.5,
                                                width=230)
         self.ac_fields = pn.widgets.Checkbox(name="Save displacement fields", value=True)
@@ -1758,8 +1868,27 @@ class App:
         self.ac_arrows = pn.widgets.Checkbox(name="In-plane displacement arrows", value=True, align="end")
         for w in (self.ac_qty, self.ac_arrows):
             w.param.watch(lambda e: self._ac_show_mode(), "value")
+        self.ac_flat = pn.widgets.Checkbox(name="flat triangles", value=False, align="end")
+        self.ac_flat.param.watch(lambda e: self._ac_show_mode(), "value")
         self.ac_tiles = pn.pane.HTML("")
         self.ac_field = pn.pane.Plotly(height=520)
+        # ---- boundary conditions picked on the solid surface
+        self.bc_spec: dict[str, Any] = {"default": "free"}
+        self.bc_mesh: dict[str, np.ndarray] | None = None
+        self.bc_rows: list[dict[str, Any]] = []
+        self.bc_job: M.Job | None = None
+        self.bc_apply = pn.widgets.RadioButtonGroup(options={"clamp (fixed)": "fixed", "free": "free"}, value="fixed",
+                                                    button_type="primary", button_style="outline", width=230)
+        self.bc_find = pn.widgets.Button(name="Find boundary segments", button_type="primary", width=200)
+        self.bc_find.on_click(self._bc_start_mesh)
+        self.bc_reset = pn.widgets.Button(name="Make all free", button_type="light", width=130)
+        self.bc_reset.on_click(self._bc_reset)
+        self.bc_pane = pn.pane.Plotly(height=560, config={"displayModeBar": True, "scrollZoom": True})
+        self.bc_pane.param.watch(self._bc_click, "click_data")
+        self.bc_pane.param.watch(self._bc_select, "selected_data")
+        self.bc_status = pn.pane.HTML("<div class='cx-note'>Press <b>Find boundary segments</b> to mesh the solid and "
+                                      "show its surface.</div>")
+        self.bc_yaml = pn.pane.Markdown("", styles={"font-size": "0.85em"})
         for w in (self.ac_mode, self.ac_fields):
             w.param.watch(lambda e: self._ac_visibility(), "value")
         self._ac_visibility()
@@ -1782,8 +1911,16 @@ class App:
         results = pn.Column(
             card("Acoustic dispersion", self.ac_summary, self.ac_y, self.ac_fig),
             pn.Row(card("Modes (click a row or a point)", self.ac_table),
-                   card("Displacement", pn.Row(self.ac_qty, self.ac_arrows), self.ac_tiles, self.ac_field)))
-        self.tab_acoustic = pn.Column(pn.Row(left, right), results)
+                   card("Displacement", pn.Row(self.ac_qty, self.ac_arrows, self.ac_flat), self.ac_tiles, self.ac_field)))
+        bcs = card("Boundary conditions of the solid (click a segment, or drag a box / lasso over several)",
+                   pn.Row(self.bc_find, pn.pane.HTML("<div class='cx-note' style='padding-top:8px'>then set:</div>",
+                                                     width=60), self.bc_apply, self.bc_reset),
+                   pn.Row(self.bc_pane, pn.Column(self.bc_status, self.bc_yaml, width=330, sizing_mode="fixed")),
+                   note("Segments are the curves of the geometry on the surface of the solid: domain edges it touches and "
+                        "interfaces with void regions (hatched: no material). Blue is traction-free, red is clamped "
+                        "(u = 0). Each picked segment is stored in the input as a point on it "
+                        "(<code>solver.boundary.segments</code>), so the choice survives remeshing."))
+        self.tab_acoustic = pn.Column(pn.Row(left, right), bcs, results)
 
     def _ac_visibility(self) -> None:
         single = self.ac_mode.value == "single q"
@@ -1815,6 +1952,8 @@ class App:
                                           "constants yet; add <code>numbat</code> to <code>materials.library</code> "
                                           "(e.g. SiO2_2013_Laude, Si_2016_Smith) or define <code>acoustic:</code> "
                                           "data inline.</div>")
+            if self.cfg.get("physics") == "acoustic" and "boundary" in (self.cfg.get("solver") or {}):
+                self._bc_set_spec(self.cfg["solver"]["boundary"])
             if self.cfg.get("physics") == "acoustic" and self.cfg.get("wavenumber") is not None:
                 qs = M.wavelengths_of({"wavelength": self.cfg["wavenumber"]})
                 if len(qs) == 1:
@@ -1834,7 +1973,7 @@ class App:
             q = {"start": a, "stop": float(f"{a + (n - 1) * step:.12g}"), "step": float(f"{step:.12g}")}
         grid = (int(self.ac_nx.value), int(self.ac_ny.value)) if self.ac_fields.value else None
         return M.acoustic_input(self.cfg, q, num_modes=int(self.ac_modes.value), degree=int(self.ac_degree.value),
-                                boundary=self.ac_bc.value, frequency_target_GHz=self.ac_target.value, grid=grid)
+                                boundary=self._bc_input(), frequency_target_GHz=self.ac_target.value, grid=grid)
 
     def _ac_start(self, event=None) -> None:
         if self.ac_job and self.ac_job.running:
@@ -1875,6 +2014,9 @@ class App:
             self.ac_summary.object = f"**Could not load** `{path}`: {e}"
             return
         r = self.ac_results
+        b = ((r.data.get("input") or {}).get("solver") or {}).get("boundary")
+        if b is not None:
+            self._bc_set_spec(b)
         self.ac_rows = r.rows()
         self.ac_summary.object = r.summary() + f"\n\n`{r.path}`"
         df = pd.DataFrame(self.ac_rows).drop(columns=["field_file", "solve"], errors="ignore")
@@ -1911,24 +2053,150 @@ class App:
                 tl.append((lab, fmt.format(row[k])))
         self.ac_tiles.object = tiles_html(tl)
         f = self.ac_results.fields(row)
+        v = M.mesh_view(f)
         if f is None:
             self.ac_field.object = None
+        elif v is not None:
+            z = M.displacement_quantity(v, self.ac_qty.value)
+            arrows = P._arrow_segments(f, 6, ("ux", "uy")) if self.ac_arrows.value else None
+            self.ac_field.object = P.mesh_map_figure(v, z, label=self.ac_qty.value, arrows=arrows,
+                                                     flat=bool(self.ac_flat.value), height=520)
         else:
             z = M.displacement_quantity(f, self.ac_qty.value)
             self.ac_field.object = P.image_figure(f, z, label=self.ac_qty.value, arrows=bool(self.ac_arrows.value),
                                                   arrow_keys=("ux", "uy"), height=520)
         self._ac_plot()
 
+    # ------------------------------------------------------------------ boundary conditions (segments)
+    def _bc_input(self) -> Any:
+        spec = B.normalise(self.bc_spec)
+        return spec["default"] if set(spec) == {"default"} else spec
+
+    def _bc_set_spec(self, b: Any) -> None:
+        try:
+            self.bc_spec = B.normalise(b)
+        except ValueError as e:
+            self.bc_status.object = f"<div class='cx-note'>Boundary input ignored: {html.escape(str(e))}</div>"
+            return
+        self._syncing = True
+        try:
+            self.ac_bc.value = self.bc_spec["default"]
+        finally:
+            self._syncing = False
+        self._bc_refresh()
+
+    def _bc_default(self, event) -> None:
+        if self._syncing:
+            return
+        self.bc_spec = {**B.normalise(self.bc_spec), "default": event.new}
+        self._bc_refresh()
+
+    def _bc_reset(self, event=None) -> None:
+        self.bc_spec = {"default": "free"}
+        self._syncing = True
+        try:
+            self.ac_bc.value = "free"
+        finally:
+            self._syncing = False
+        self._bc_refresh()
+
+    def _bc_start_mesh(self, event=None) -> None:
+        if self.bc_job and self.bc_job.running:
+            return
+        cfg = M.acoustic_input(self.cfg, 1.0)
+        try:
+            self.bc_job, self.bc_mesh_path = M.start_mesh(self.workspace, cfg, folder="_bc_mesh")
+        except Exception as e:  # noqa: BLE001
+            self.bc_status.object = f"<div class='cx-note'>Could not mesh: {html.escape(str(e))}</div>"
+            return
+        self.bc_find.disabled = True
+        self.bc_status.object = "<div class='cx-note'>Meshing the cross-section...</div>"
+        self._bc_cb = pn.state.add_periodic_callback(self._bc_poll, period=400)
+
+    def _bc_poll(self) -> None:
+        j = self.bc_job
+        if j is None or j.running:
+            return
+        self._bc_cb.stop()
+        self.bc_find.disabled = False
+        if not j.ok or not os.path.exists(self.bc_mesh_path):
+            self.bc_status.object = ("<div class='cx-note'><b>Meshing failed</b><pre>" + html.escape("\n".join(j.log[-15:]))
+                                     + "</pre></div>")
+            return
+        self.bc_load_mesh(M.load_mesh(self.bc_mesh_path))
+
+    def bc_load_mesh(self, m: dict[str, np.ndarray]) -> None:
+        """Use mesh arrays (``capivarax mesh`` output with ``edge_xy``/``edge_curve``) for picking."""
+        if "edge_xy" not in m:
+            self.bc_status.object = "<div class='cx-note'>This mesh file has no boundary curves; mesh again.</div>"
+            return
+        from ..elastic import is_solid
+
+        mats = dict(zip(m["region_tags"].tolist(), m["region_materials"].tolist()))
+        lib = self.lib
+        solid_tag = {t: (lib is not None and mt in lib and is_solid(lib[mt])) for t, mt in mats.items()}
+        solid = np.array([solid_tag.get(int(t), False) for t in m["cell_tags"]], bool)
+        p = m["points"][:, :2]
+        self.bc_bbox = (float(p[:, 0].min()), float(p[:, 1].min()), float(p[:, 0].max()), float(p[:, 1].max()))
+        diag = float(np.hypot(self.bc_bbox[2] - self.bc_bbox[0], self.bc_bbox[3] - self.bc_bbox[1]))
+        ends = B.solid_surface(p, m["triangles"], solid)
+        curve = B.match_curves(ends, m["edge_xy"], m["edge_curve"], 1e-7 * diag)
+        keep = curve >= 0
+        self.bc_mesh, self.bc_solid, self.bc_ends, self.bc_curve = m, solid, ends[keep], curve[keep]
+        self._bc_refresh()
+
+    def _bc_refresh(self) -> None:
+        spec = B.normalise(self.bc_spec)
+        segs = spec.get("segments", [])
+        txt = yaml.safe_dump({"boundary": self._bc_input()}, sort_keys=False, default_flow_style=None).strip()
+        self.bc_yaml.object = f"Goes into the run input as `solver:`\n```yaml\n{txt}\n```"
+        if self.bc_mesh is None:
+            return
+        try:
+            self.bc_rows = B.segment_table(self.bc_ends, self.bc_curve, spec, self.bc_bbox)
+        except ValueError as e:
+            self.bc_status.object = f"<div class='cx-note cx-bad'>{html.escape(str(e))}</div>"
+            return
+        nfix = sum(r["condition"] == "fixed" for r in self.bc_rows)
+        self.bc_pane.object = P.boundary_figure(self.bc_mesh, self.bc_solid, self.bc_ends, self.bc_rows)
+        rows = [("Surface segments", str(len(self.bc_rows))), ("Clamped", str(nfix)),
+                ("Free", str(len(self.bc_rows) - nfix)), ("Picked entries", str(len(segs)))]
+        self.bc_status.object = kv_html(rows)
+
+    def _bc_apply_to(self, idx: list[int]) -> None:
+        if self.bc_mesh is None:
+            return
+        spec = B.normalise(self.bc_spec)
+        for i in sorted(set(idx)):
+            if 0 <= i < len(self.bc_rows):
+                spec = B.set_segment(spec, self.bc_rows[i]["at"], self.bc_apply.value, self.bc_ends, self.bc_curve,
+                                     self.bc_bbox)
+        self.bc_spec = spec
+        self._bc_refresh()
+
+    def _bc_click(self, event) -> None:
+        pts = (event.new or {}).get("points") or []
+        idx = [int(p["customdata"][0]) for p in pts if p.get("customdata")]
+        if idx:
+            self._bc_apply_to(idx[:1])
+
+    def _bc_select(self, event) -> None:
+        pts = (event.new or {}).get("points") or []
+        idx = [int(p["customdata"][0]) for p in pts if p.get("customdata")]
+        if idx:
+            self._bc_apply_to(idx)
+
     # ================================================================== layout
     def view(self) -> pn.template.FastListTemplate:
-        self.tabs = pn.Tabs(
-            ("Structure", self.tab_structure), ("Materials & orientation", self.tab_orientation), ("Mesh", self.tab_mesh),
-            ("Run & sweeps", self.tab_run), ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion),
-            ("Acoustic modes", self.tab_acoustic), ("Sweeps", self.tab_sweeps), dynamic=False)
+        self.tabs = pn.Tabs(*self._tab_items(), dynamic=False)
+        self._shown_tabs = self._tab_names()
         from .. import __version__
 
+        solver = pn.Column(pn.pane.HTML("<div class='cx-side'><h4 style='margin-top:4px'>Solver</h4></div>"), self.physics,
+                           note("Optical: electromagnetic modes (E, H) at a wavelength. Mechanical: elastic "
+                                "(acoustic) modes at an axial wavenumber; regions without elastic data are void."))
         return pn.template.FastListTemplate(
-            title=f"capivarax {__version__}", main=[self.tabs], sidebar=[self.status], sidebar_width=290,
+            title=f"capivarax {__version__}", main=[self.tabs], sidebar=[solver, self.status], sidebar_width=290,
             accent=ACCENT, header_background=NAVY, theme_toggle=False, main_layout=None, raw_css=[RAW_CSS])
 
 

@@ -366,7 +366,8 @@
                 "pec",
                 "pmc",
                 "free",
-                "fixed"
+                "fixed",
+                "clamped"
               ]
             },
             {
@@ -378,7 +379,8 @@
                     "pec",
                     "pmc",
                     "free",
-                    "fixed"
+                    "fixed",
+                    "clamped"
                   ]
                 },
                 "left": {
@@ -386,7 +388,8 @@
                     "pec",
                     "pmc",
                     "free",
-                    "fixed"
+                    "fixed",
+                    "clamped"
                   ]
                 },
                 "right": {
@@ -394,7 +397,8 @@
                     "pec",
                     "pmc",
                     "free",
-                    "fixed"
+                    "fixed",
+                    "clamped"
                   ]
                 },
                 "top": {
@@ -402,7 +406,8 @@
                     "pec",
                     "pmc",
                     "free",
-                    "fixed"
+                    "fixed",
+                    "clamped"
                   ]
                 },
                 "bottom": {
@@ -410,8 +415,37 @@
                     "pec",
                     "pmc",
                     "free",
-                    "fixed"
+                    "fixed",
+                    "clamped"
                   ]
+                },
+                "segments": {
+                  "description": "Acoustic only: boundary segments of the solid surface, each picked by a point on it; later entries win.",
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "at"
+                    ],
+                    "properties": {
+                      "at": {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        },
+                        "minItems": 2,
+                        "maxItems": 2
+                      },
+                      "condition": {
+                        "enum": [
+                          "free",
+                          "fixed",
+                          "clamped"
+                        ]
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -497,6 +531,10 @@
               },
               "minItems": 2,
               "maxItems": 2
+            },
+            "mesh": {
+              "type": "boolean",
+              "description": "Also store the fields on the FEM triangulation (default true), for exact colour maps."
             }
           }
         }

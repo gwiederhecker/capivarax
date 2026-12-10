@@ -154,4 +154,26 @@ def unfold(fields: dict[str, np.ndarray], info: dict[str, Any]) -> dict[str, np.
             if "region_tag" in out:
                 t = out["region_tag"]
                 out["region_tag"] = np.concatenate([t[::-1, :][: len(y) - skip, :], t], axis=0)
+        if "mesh_tri" in out:  # the triangulation copy: mirror the points and append
+            j = 0 if axis == "x" else 1
+            c0 = xc if axis == "x" else yc
+            key = "mesh_x" if axis == "x" else "mesh_y"
+            other = "mesh_y" if axis == "x" else "mesh_x"
+            n = len(out[key])
+            out[key] = np.concatenate([out[key], 2 * c0 - out[key]])
+            out[other] = np.concatenate([out[other], out[other]])
+            out["mesh_tri"] = np.concatenate([out["mesh_tri"], out["mesh_tri"][:, ::-1] + n])
+            out["mesh_tag"] = np.concatenate([out["mesh_tag"], out["mesh_tag"]])
+            for k in comps:
+                if "mesh_" + k in out:
+                    out["mesh_" + k] = np.concatenate([out["mesh_" + k], par[k] * out["mesh_" + k]])
+            for k in ("mesh_edges", "mesh_void"):
+                if k in out and len(out[k]):
+                    m = np.array(out[k], float)
+                    m[..., j] = 2 * c0 - m[..., j]
+                    both = np.concatenate([out[k], m])
+                    if k == "mesh_edges":  # the symmetry wall is not a boundary of the full section
+                        span = np.ptp(both[..., j]) or 1.0
+                        both = both[~np.all(np.abs(both[..., j] - c0) < 1e-9 * span, axis=1)]
+                    out[k] = both
     return out

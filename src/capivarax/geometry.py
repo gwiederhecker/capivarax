@@ -226,6 +226,29 @@ class MeshBundle:
     cell_tags: Any
     facet_tags: Any
     geometry: Geometry
+    #: line elements of every gmsh curve (outer boundary, interfaces): ``{"xy": (M, 2, 2) end points,
+    #: "curve": (M,) gmsh curve tag}``; used to pick boundary segments (acoustic clamping, UI)
+    edges: dict[str, np.ndarray] | None = None
+
+
+def _curve_edges() -> dict[str, np.ndarray]:
+    """End points (corner nodes) and curve tag of every 1D mesh element of the current gmsh model."""
+    import gmsh
+
+    node_tags, coords, _ = gmsh.model.mesh.getNodes()
+    pos = np.zeros((int(node_tags.max()) + 1 if len(node_tags) else 1, 2))
+    pos[node_tags.astype(np.int64)] = coords.reshape(-1, 3)[:, :2]
+    xy, cv = [], []
+    for _, ctag in gmsh.model.getEntities(1):
+        types, _, nodes = gmsh.model.mesh.getElements(1, ctag)
+        for et, nd in zip(types, nodes):
+            nn = gmsh.model.mesh.getElementProperties(et)[3]
+            ends = np.asarray(nd, np.int64).reshape(-1, nn)[:, :2]
+            xy.append(pos[ends])
+            cv.append(np.full(len(ends), ctag, np.int32))
+    if not xy:
+        return {"xy": np.zeros((0, 2, 2)), "curve": np.zeros(0, np.int32)}
+    return {"xy": np.concatenate(xy), "curve": np.concatenate(cv)}
 
 
 def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str | None = None) -> MeshBundle:
@@ -328,12 +351,13 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
                 gmsh.model.mesh.setOrder(geom.mesh_order)
             if msh_file:
                 gmsh.write(msh_file)
+        edges = comm.bcast(_curve_edges() if comm.rank == 0 else None, root=0)
         data = gmshio.model_to_mesh(gmsh.model, comm, 0, gdim=2)
     finally:
         gmsh.model.remove()
         if initialized_here:
             gmsh.finalize()
-    return MeshBundle(data.mesh, data.cell_tags, data.facet_tags, geom)
+    return MeshBundle(data.mesh, data.cell_tags, data.facet_tags, geom, edges)
 
 
 def mesh_arrays(bundle: MeshBundle) -> dict[str, Any]:
@@ -360,4 +384,5 @@ def mesh_arrays(bundle: MeshBundle) -> dict[str, Any]:
         "region_tags": np.array([r.tag for r in regs], np.int32),
         "region_names": np.array([r.name for r in regs]),
         "region_materials": np.array([r.material for r in regs]),
+        **({"edge_xy": bundle.edges["xy"], "edge_curve": bundle.edges["curve"]} if bundle.edges else {}),
     }
