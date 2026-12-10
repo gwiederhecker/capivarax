@@ -194,6 +194,14 @@
               ],
               "description": "'auto' (default): sigma0 uses k0 sqrt(n_background^2 - n_target^2) for leaky modes (n_target < n_background), else k0 n_background; or a number"
             },
+            "k_transverse": {
+              "type": [
+                "number",
+                "string",
+                "null"
+              ],
+              "description": "physics: acoustic. 'auto' (default): sigma0 uses the smallest transverse wavenumber sqrt((Omega_t/v)^2 - q^2) of the bulk waves of the layer's solids that radiate at solver.frequency_target_GHz; or a number (1/um)"
+            },
             "shape": {
               "enum": [
                 "rectangular",

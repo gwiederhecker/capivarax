@@ -37,6 +37,9 @@ LABELS = {
     "beta1_s_per_m": "β<sub>1</sub> (s/m)",
     "beta_per_m": "β (1/m)",
     "overlap_with_previous": "overlap with previous point",
+    "quality_factor": "quality factor Re Ω / (−2 Im Ω)",
+    "frequency_imag_GHz": "Im frequency (GHz)",
+    "pml_energy_fraction": "energy fraction in the PML",
 }
 
 
@@ -541,7 +544,7 @@ def acoustic_dispersion_figure(rows: list[dict[str, Any]], y: str = "frequency_G
         fig.add_trace(go.Scatter(x=[r["q_per_um"]], y=[r[y]], mode="markers", name="selected", hoverinfo="skip",
                                  marker=dict(size=15, color="rgba(0,0,0,0)", line=dict(width=2, color=INK))))
     fig.update_xaxes(title="axial wavenumber q (1/µm)")
-    fig.update_yaxes(title=label(y))
+    fig.update_yaxes(title=label(y), type="log" if y in ("quality_factor", "loss_dB_per_cm") else None)
     return _layout(fig, title, height=height)
 
 

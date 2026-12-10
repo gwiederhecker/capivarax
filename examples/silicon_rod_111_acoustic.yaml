@@ -1,0 +1,27 @@
+# Anisotropic elastic modes: a 1 um diameter silicon rod whose axis is the [111] crystal direction.
+# The lab-frame stiffness is full (no zero entries, extension-twist coupling), as the Materials &
+# orientation tab shows in Mechanical mode. Long-wave check (validation/anisotropic_rod_acoustic.py):
+# the extensional mode travels at sqrt(E_111/rho) = 8976.2 m/s, E_111 = 187.65 GPa.
+name: silicon rod along [111], acoustic modes
+physics: acoustic
+materials:
+  library: [builtin, numbat]          # Si_2016_Smith: cubic c11 165.6, c12 63.9, c44 79.5 GPa
+geometry:
+  domain: {shape: rectangle, center: [0, 0], width: 1.2, height: 1.2, material: Vacuum}
+  regions:
+    - name: rod
+      shape: circle
+      center: [0, 0]
+      radius: 0.5
+      material: Si_2016_Smith
+      # rotate crystal [111] onto the lab z axis: axis [1,-1,0]/sqrt2, angle arccos(1/sqrt3)
+      orientation: {axis_angle: {axis: [0.70710678, -0.70710678, 0.0], angle_deg: 54.7356103}}
+  mesh: {size: 0.06, order: 2}
+wavenumber: {start: 0.5, stop: 12.0, step: 0.5}
+solver:
+  num_modes: 12
+  element: {degree: 2}
+  boundary: free
+output:
+  directory: out_si_rod_111
+  fields: {grid: [81, 81]}

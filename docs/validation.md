@@ -23,12 +23,21 @@ Run everything: `pytest` (about 30 s on 4 cores). `pytest -m "not slow"` runs on
 | PML Jacobian = gradient of its complex map (both shapes) | `test_pml::test_pml_jacobian_is_gradient_of_map` | 1e-20 |
 
 | acoustic: free silica rod vs exact Pochhammer-Chree (L, T, F, n = 2, 3), group velocity vs d Omega/dq of the exact root, rotated isotropic / cubic-about-z invariance, clamped side, runner + UI helpers | `test_elastic` | 1e-4 (coarse mesh), v_g 1e-5 |
+| acoustic anisotropy: hexagonal CdS rod vs exact layered solution; Si rods along [111]/[110] vs Young's modulus (long-wave limit) | `test_elastic_aniso_pml` | 3e-6, 1e-6 |
+| acoustic PML: leaky anti-resonant capillary (silica ring in Si3N4) vs exact, left-vector group velocity (mirror and non-mirror crystal) vs finite difference, runner + UI round trip | `test_elastic_aniso_pml` | Re 1e-5, Im 2 %, v_g 1e-4 |
 
 ## Acoustic modes (`validation/silica_rod_acoustic.py`)
 1 um silica rod in vacuum, q = 0.25-12 /um, every mode below 10 GHz (2139 FEM eigenpairs, azimuthal
 orders 0-7): all matched to an exact Pochhammer-Chree root of the order the solver assigns, none
 missing. P2, h = 0.05 um: max relative frequency error 1.5e-4 (n <= 4), median 5e-6 to 4e-5; P3 reaches
 1e-7 at h = 0.05 um and 4e-9 at h = 0.025 um. See `validation/silica_rod_acoustic_results.md`.
+
+## Anisotropic elastic modes and acoustic PML (`validation/anisotropic_rod_acoustic.py`, `validation/capillary_acoustic_pml.py`)
+CdS rod (hexagonal, c-axis on the axis) vs exact transversely isotropic cylinder: 144 modes, q = 1-12
+/um, P3 max error 3.6e-7. Si rods along [100], [110], [111]: long-wave extensional velocity vs
+sqrt(E/rho) to 1.4e-7. Leaky anti-resonant capillary (silica ring t = 0.3 um around a 5 um Si3N4 core,
+in Si3N4) with a circular PML: P2 Re f 4e-7, Im f 2e-4; P3 1e-9 / 4e-6; quality factor vs wall
+thickness (anti-resonance) matched at 6 thicknesses. See `validation/acoustic_anisotropy_pml_results.md`.
 
 ## Dispersion and nonlinearity
 See `docs/dispersion.md`: silica nanowire vs exact HE11 (n_eff 1e-7, n_g 4e-6, beta_2/beta_3 0.04 %),

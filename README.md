@@ -33,7 +33,9 @@ GPL-3.0-or-later.
 * Acoustic (elastic) modes, `physics: acoustic`: given the axial wavenumber, eigenfrequencies,
   phase and group velocities and displacement fields of the solid regions (traction-free surfaces),
   full anisotropic stiffness; validated against the exact Pochhammer-Chree modes of a silica rod
-  (`docs/acoustic.md`, `validation/silica_rod_acoustic.py`).
+  (`docs/acoustic.md`, `validation/silica_rod_acoustic.py`), an exact hexagonal CdS rod and silicon
+  rods along [100]/[110]/[111]; acoustic PML for leaky modes (complex frequency at real q), validated
+  against the exact anti-resonant silica capillary in Si3N4 (`validation/capillary_acoustic_pml.py`).
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
 ## Install

@@ -292,7 +292,7 @@ def build_elastic_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None):
     from .elastic import ElasticModeSolver, ElasticSettings
 
     geo = cfg.get("geometry") or {}
-    for key in ("pml", "twist", "symmetry"):
+    for key in ("twist", "symmetry"):
         if geo.get(key):
             raise ValueError(f"physics: acoustic does not support geometry.{key} yet")
     if (cfg.get("solver") or {}).get("transform"):
@@ -360,6 +360,9 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
     void), ``wavenumber`` (number, list or ``{start, stop, step}``), ``solver`` (``num_modes``,
     ``element.degree``, ``boundary: free | fixed | {default, left, ...}``,
     ``frequency_target_GHz``, ``center``), ``output`` (``directory``, ``fields.grid``).
+    ``geometry.pml`` (rectangular or circular, as for optics) makes the problem non-Hermitian: leaky
+    modes get a complex frequency at real ``q``; ``solver.frequency_target_GHz`` is then required
+    (it sets the PML strength through the transverse wavenumber of the radiated bulk waves).
     """
     t0 = time.time()
     solver = build_elastic_problem(cfg, base_dir)
@@ -392,7 +395,9 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
         },
         "solver": {
             "driver": "fixed_wavenumber",
-            "eigenproblem": "generalised Hermitian in Omega^2 (SLEPc EPS), shift-and-invert",
+            "eigenproblem": ("generalised Hermitian in Omega^2 (SLEPc EPS), shift-and-invert" if solver.pml is None
+                             else "generalised non-Hermitian in Omega^2 (SLEPc EPS, PML), shift-and-invert; "
+                                  "complex Omega at real q"),
             "boundary": dict(solver.settings.boundary),
             "tolerance": solver.settings.tol,
             "num_modes_requested": num_modes,
@@ -415,6 +420,12 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
         } for r in solver.solid_regions],
         "solves": [],
     }
+    if solver.pml is not None:
+        results["conventions"]["leaky_modes"] = (
+            "PML: real q, complex Omega = 2 pi (f - i f_imag'), frequency_imag_GHz = Im(Omega)/2pi < 0 for a "
+            "decaying mode; quality_factor = Re/(-2 Im); attenuation_per_m = -Im(Omega)/v_g (amplitude), "
+            "loss_dB_per_cm = 8.686 x attenuation/100. Integrals (normalisation, fractions) cover the "
+            "physical region only.")
     rows = []
     for q in _wavenumbers(cfg):
         ts = time.time()
@@ -428,13 +439,20 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
                 p["field_file"] = fn
             entry["modes"].append(p)
             rows.append([q, md.index, p["frequency_GHz"], p["phase_velocity_m_per_s"], p["group_velocity_m_per_s"],
-                         p["azimuthal_order"], p["torsional_fraction"], p["axial_fraction"]])
+                         p["azimuthal_order"], p["torsional_fraction"], p["axial_fraction"]]
+                        + ([p["frequency_imag_GHz"], p["quality_factor"], p["loss_dB_per_cm"], p["pml_energy_fraction"]]
+                           if solver.pml is not None else []))
         entry["solve_time_s"] = time.time() - ts
+        if solver.pml is not None:
+            entry["pml"] = solver.pml_describe()
+            results["solver"]["pml"] = entry["pml"]
         results["solves"].append(entry)
         if verbose:
             print(f"q={q:.6g}/um: f[GHz]=" + ", ".join(f"{m['frequency_GHz']:.5f}{m['family']}" for m in entry["modes"]))
     keys = ["wavenumber_per_um", "mode", "frequency_GHz", "phase_velocity_m_per_s", "group_velocity_m_per_s",
             "azimuthal_order", "torsional_fraction", "axial_fraction"]
+    if solver.pml is not None:
+        keys += ["frequency_imag_GHz", "quality_factor", "loss_dB_per_cm", "pml_energy_fraction"]
     arr = np.asarray(rows, float).reshape(-1, len(keys))
     results["acoustic_dispersion"] = {k: arr[:, i].tolist() for i, k in enumerate(keys)}
     results["elapsed_s"] = time.time() - t0
