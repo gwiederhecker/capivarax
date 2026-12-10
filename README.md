@@ -87,11 +87,12 @@ output: {directory: out, fields: {grid: [201, 126]}}
 capivarax ui                              # opens http://localhost:5006, runs stored under ./runs
 capivarax ui --workspace ~/sims           # another workspace
 ```
-Seven tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, region
-table, PEC/PMC symmetry planes to solve half or a quarter of the domain), **Materials &
+Eight tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, region
+table, twist), **Materials &
 orientation** (per-region crystal cut, typed rotation or Euler angles, with R, eps_crystal, eps_lab
 and a 3D view of the crystal axes), **Mesh** (gmsh mesh, quality statistics, finite-element unknown
-counts), **Run & sweeps** (wavelength sweeps, tracked-mode dispersion, and nested sweeps of any
+counts), **Boundaries** (outer wall, PEC/PMC symmetry planes to solve half or a quarter of the
+domain, PML), **Run & sweeps** (wavelength sweeps, tracked-mode dispersion, and nested sweeps of any
 numeric input such as a crystal angle or a width), **Modes** (solver and DOF information, mode
 table, field viewer for any expression of the field components of one or two modes with full
 control of colour scale, window and line cuts), **Dispersion** (n_eff, n_g, beta2, D, gamma ...

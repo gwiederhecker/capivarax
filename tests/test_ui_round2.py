@@ -170,7 +170,7 @@ def test_app_round2(tmp_path):
     assert S.get_param(a.cfg, "@rotate/ridge/y") == 12.34
     a._sweep_this_angle()
     lv = a.ps_levels[0]
-    assert lv["on"].value and lv["par"].value == "@rotate/ridge/y" and a.tabs.active == 3
+    assert lv["on"].value and lv["par"].value == "@rotate/ridge/y" and a._tab_names()[a.tabs.active] == "Run & sweeps"
     a.ps_levels[1]["on"].value = True
     a.ps_levels[1]["par"].value = "geometry.regions.ridge.top_width"
     a.ps_levels[1]["vals"].value = "0.8, 1.0"

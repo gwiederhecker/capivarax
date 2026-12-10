@@ -566,6 +566,72 @@ def backward_sbs_wavenumber(neff: float, wavelength_um: float) -> float:
     return 4 * np.pi * float(neff) / float(wavelength_um)
 
 
+# Physics-specific parts of an input.  Name, materials and geometry are shared by both solvers.
+OPTICAL_KEYS = ("wavelength", "wavelengths", "dispersion")
+OPTICAL_GEOMETRY_KEYS = ("pml", "twist", "symmetry", "clip")
+ACOUSTIC_KEYS = ("wavenumber", "wavenumbers")
+DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
+    "optical": {"wavelength": 1.55,
+                "solver": {"num_modes": 4, "element": {"family": "N1curl", "degree": 2}},
+                "output": {"fields": {"grid": [161, 101]}}},
+    "acoustic": {"wavenumber": {"start": 0.5, "stop": 12.0, "step": 0.5},
+                 "solver": {"num_modes": 12, "element": {"degree": 2}, "boundary": "free"},
+                 "output": {"fields": {"grid": [121, 121]}}},
+}
+
+
+def physics_of(cfg: dict[str, Any]) -> str:
+    """``'acoustic'`` or ``'optical'`` (the default when ``physics`` is absent)."""
+    return "acoustic" if str(cfg.get("physics", "optical")).lower() == "acoustic" else "optical"
+
+
+def physics_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """The part of ``cfg`` that belongs to its solver only (wavelengths or wavenumbers, solver,
+    output, and for optics the PML / twist / symmetry of the geometry), to be restored later."""
+    phys = physics_of(cfg)
+    keys = OPTICAL_KEYS if phys == "optical" else ACOUSTIC_KEYS
+    out: dict[str, Any] = {k: copy.deepcopy(cfg[k]) for k in (*keys, "solver", "output") if k in cfg}
+    if phys == "optical":
+        g = cfg.get("geometry") or {}
+        geo = {k: copy.deepcopy(g[k]) for k in OPTICAL_GEOMETRY_KEYS if k in g}
+        if geo:
+            out["geometry"] = geo
+    return out
+
+
+def convert_physics(cfg: dict[str, Any], target: str, saved: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``cfg`` rewritten for the ``target`` solver (``'optical'`` or ``'acoustic'``).
+
+    Name, materials and geometry are kept; the settings of the other solver are dropped and the
+    target's settings are taken from ``saved`` (a :func:`physics_settings` of an earlier input
+    for that solver) or from :data:`DEFAULT_SETTINGS`.  So an acoustic example can be solved
+    optically (and back) without editing the YAML by hand."""
+    target = "acoustic" if target in ("acoustic", "mechanical") else "optical"
+    out = copy.deepcopy(cfg)
+    for k in (*OPTICAL_KEYS, *ACOUSTIC_KEYS, "physics", "solver"):
+        out.pop(k, None)
+    directory = (cfg.get("output") or {}).get("directory")
+    out.pop("output", None)
+    g = out.get("geometry")
+    if isinstance(g, dict):
+        for k in OPTICAL_GEOMETRY_KEYS:
+            g.pop(k, None)
+    settings = copy.deepcopy(saved) if saved else copy.deepcopy(DEFAULT_SETTINGS[target])
+    geo = settings.pop("geometry", None)
+    if geo and isinstance(g, dict):
+        g.update(geo)
+    if directory and isinstance(settings.get("output"), dict):
+        settings["output"] = {"directory": directory,
+                              **{k: v for k, v in settings["output"].items() if k != "directory"}}
+    # readable key order: name, physics, materials, geometry, ..., then the solver settings
+    ordered: dict[str, Any] = {"name": out.pop("name")} if "name" in out else {}
+    if target == "acoustic":
+        ordered["physics"] = "acoustic"
+    ordered.update(out)
+    ordered.update(settings)
+    return ordered
+
+
 def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, degree: int = 2,
                    boundary: Any = "free", frequency_target_GHz: float | None = None,
                    grid: tuple[int, int] | None = (121, 121)) -> dict[str, Any]:
@@ -582,12 +648,18 @@ def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, de
         g.pop(k, None)
     out["geometry"] = g
     out["wavenumber"] = wavenumber
-    s: dict[str, Any] = {"num_modes": int(num_modes), "element": {"degree": int(degree)},
-                         "boundary": copy.deepcopy(boundary)}
+    acoustic = physics_of(cfg) == "acoustic"
+    s: dict[str, Any] = copy.deepcopy(cfg.get("solver") or {}) if acoustic else {}  # keeps e.g. solver.center
+    s.update({"num_modes": int(num_modes), "element": {"degree": int(degree)}, "boundary": copy.deepcopy(boundary)})
     if frequency_target_GHz:
         s["frequency_target_GHz"] = float(frequency_target_GHz)
+    else:
+        s.pop("frequency_target_GHz", None)
     out["solver"] = s
-    out["output"] = {"fields": {"grid": [int(grid[0]), int(grid[1])]}} if grid else {}
+    o: dict[str, Any] = {k: v for k, v in (cfg.get("output") or {}).items() if k == "directory"} if acoustic else {}
+    if grid:
+        o["fields"] = {"grid": [int(grid[0]), int(grid[1])]}
+    out["output"] = o
     return out
 
 
