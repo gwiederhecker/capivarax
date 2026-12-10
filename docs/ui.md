@@ -18,12 +18,28 @@ conda environment as the solver (`panel`, `plotly` and `pandas` are in `environm
   (field expressions) and `ui/plots.py` (Plotly figures) do not import Panel, so they can be reused from Jupyter or another front end.
 
 ## Optical and mechanical solver
-The sidebar switch chooses the solver. *Optical* shows Run & sweeps, Modes, Dispersion and Sweeps;
-*Mechanical* shows **Mechanical modes** (axial wavenumber, solver, run, boundary conditions,
-acoustic dispersion and displacement maps) and hides the optical-only structure cards (symmetry,
-twist, PML). In mechanical mode regions without elastic data have no material: they are drawn grey
-and hatched in the structure, mesh, boundary and field views. Loading results switches to the
-solver that wrote them.
+The sidebar switch chooses the solver, and both solvers use the same tabs in the same order:
+
+| | Optical | Mechanical |
+|---|---|---|
+| Structure, Materials & orientation, Mesh | shared (twist card optical only) | shared; void regions hatched |
+| Boundaries | outer wall (PEC/PMC), symmetry planes, PML | domain edges (free/clamped), solid and void, picked surface segments |
+| Boundaries | outer boundary (PEC/PMC), **domain symmetry** (PEC/PMC wall on the vertical and/or horizontal mirror plane; the discarded part is shaded), **PML** (rectangular or circular); mechanical: domain edges, solid/void list and picked clamped segments |
+| Run & sweeps | wavelength(s), tracked-mode dispersion, cascaded parameter sweeps, solver, output, run | axial wavenumber(s) q, q = 2β helper, solver, output, run |
+| Modes | results list, mode table, field viewer | acoustic results list, mode table, displacement maps |
+| Dispersion | n_eff, n_g, β₂, D, γ, D_int vs λ or f | frequency, phase and group velocity vs q |
+| Sweeps | parameter-sweep explorer | (not yet) |
+
+**Switching converts the input.** The YAML is always for the solver shown. Moving the switch keeps
+`name`, `materials` and `geometry`, puts the other solver's settings aside (wavelengths, dispersion,
+PML, symmetry and twist for optics; `physics: acoustic`, `wavenumber`, elastic solver settings for
+mechanics) and restores them on switching back; when there are none, defaults are used
+(`wavelength: 1.55`, N1curl degree 2; or q = 0.5 to 12 /um, 12 modes, free surfaces). So an
+acoustic example such as `silica_rod_acoustic.yaml` can be solved optically right away. Loading an
+input file or example moves the switch to its `physics`; loading results by path or upload moves it
+to the solver that wrote them. The forms of the hidden solver never write into the input, and the
+optical Run refuses an acoustic input. In mechanical mode regions without elastic data have no
+material: they are drawn grey and hatched in the structure, mesh, boundary and field views.
 
 **Boundary conditions (mechanical).** *Find boundary segments* meshes the cross-section and shows
 the surface of the solid, one line per geometric segment (blue free, red clamped). Click a segment,
@@ -35,7 +51,7 @@ or drag a box or lasso over several, to apply the chosen condition; the result i
 ## Tabs
 | Tab | What it does |
 |---|---|
-| Structure | YAML editor (schema-validated as you type), geometry preview in input order, **domain symmetry** (PEC/PMC wall on the vertical and/or horizontal mirror plane; the discarded part is shaded), **twist** (period or rate, handedness, axis; greyed out when any material is anisotropic, and it switches symmetry off), region table with editable material and mesh sizes; open/save input files and examples |
+| Structure | YAML editor (schema-validated as you type), geometry preview in input order, **twist** (period or rate, handedness, axis; greyed out when any material is anisotropic, and it switches symmetry off), region table with editable material and mesh sizes; open/save input files and examples |
 | Materials & orientation | per region: material and orientation as *cut + rotation* (a named cut, then a rotation about a lab axis with a typed or dragged angle), *Euler angles* (sequence and three typed angles) or any orientation spec; shows R, eps_crystal, eps_lab at a chosen wavelength, the crystal axes in the lab frame and principal indices versus wavelength. *Sweep this angle* sends the rotation to the sweep form |
 | Mesh | global size and geometric order; runs `capivarax mesh` (the reduced domain when symmetry is on); triangle, vertex and edge counts, edge lengths and shape quality; **finite-element unknowns** of the mixed space for the chosen element (transverse, longitudinal, total) and for the other element choices on the same mesh |
 | Run & sweeps | wavelength: single or sweep (uniform in wavelength or frequency), tracked-mode dispersion with optional ring resonator; **parameter sweeps**: up to three nested levels over any numeric input; solver and output settings; progress, log and cancel |
@@ -128,3 +144,7 @@ CAPIVARAX_WORKSPACE=/srv/capivarax panel serve "$(python -c 'import capivarax.ui
 Everyone connected shares the workspace. Panel's `--basic-auth` or `--oauth-provider` options add
 authentication, and a reverse proxy can add TLS. Long runs are separate processes, so
 they can also be handed to a batch system later by replacing `model.Job`.
+
+![mechanical boundaries](screenshots/physics-switch/m2_boundaries.png)
+![optical boundaries](screenshots/physics-switch/o4_boundaries.png)
+![acoustic example solved optically](screenshots/physics-switch/o3_modes.png)

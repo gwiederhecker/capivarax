@@ -186,7 +186,9 @@ class App:
         self.physics = pn.widgets.RadioButtonGroup(options={"Optical": "optical", "Mechanical": "mechanical"},
                                                    value="optical", button_type="primary", button_style="outline",
                                                    sizing_mode="stretch_width")
-        self.physics.param.watch(lambda e: self._apply_physics(), "value")
+        self.physics.param.watch(self._on_physics, "value")
+        # settings of the solver that is not shown, restored when switching back (see M.physics_settings)
+        self._saved_settings: dict[str, dict[str, Any] | None] = {"optical": None, "acoustic": None}
         self.examples = _examples(self.workspace)
         self.status = pn.pane.HTML("", css_classes=["cx-side"])
         self._build_structure()
@@ -209,7 +211,7 @@ class App:
         try:
             if source != "editor":
                 self.editor.value = M.dump_input(cfg)
-            if source != "forms":
+            if source != "forms" and M.physics_of(cfg) == "optical":
                 self._cfg_to_forms(cfg)
             if source != "mesh":
                 g = cfg.get("geometry", {}).get("mesh", {}) or {}
@@ -237,8 +239,12 @@ class App:
         sym_problems = self._symmetry_problems(cfg)
         problems += self._twist_problems(cfg)
         self.problems = problems
-        if source in ("init", "editor", "file") and cfg.get("physics") == "acoustic":
-            self.physics.value = "mechanical"
+        # the Optical | Mechanical switch always shows the solver the current input is for
+        if source == "file":  # a new input: settings put aside for the other solver belonged to the old one
+            self._saved_settings = {"optical": None, "acoustic": None}
+        want = "mechanical" if M.physics_of(cfg) == "acoustic" else "optical"
+        if self.physics.value != want:
+            self.physics.value = want
         self.void_mats = self._void_materials()
         allp = problems + sym_problems
         self.messages.object = ("**Check the input**\n\n" + "\n".join(f"* {p}" for p in allp)) if allp else "Input is valid."
@@ -246,7 +252,7 @@ class App:
         self._refresh_geometry()
         self._refresh_region_table()
         if hasattr(self, "ac_solids"):
-            self._ac_refresh_solids()
+            self._ac_refresh_solids(from_cfg=source != "ac_forms")
         names = [r["name"] for r in M.region_list(cfg)]
         cur = self.or_region.value
         self.or_region.options = names
@@ -290,12 +296,13 @@ class App:
         txt = (f"<h4>Input</h4><div><b>{html.escape(str(cfg.get('name') or 'unnamed'))}</b> · "
                f"<span class='{'cx-ok' if ok else 'cx-bad'}'>{'valid' if ok else 'needs attention'}</span></div>"
                + kv_html(rows))
-        j = self.job
+        mech = M.physics_of(cfg) == "acoustic"
+        j, jdir = (self.ac_job, self.ac_job_dir) if mech else (self.job, self.job_dir)
         if j is not None:
             state = "running" if j.running else ("finished" if j.ok else "failed or cancelled")
             txt += f"<h4>Last job</h4>" + kv_html([("State", state), ("Kind", "parameter sweep" if j.kind == "batch" else "run"),
-                                                  ("Directory", os.path.basename(self.job_dir or ""))])
-        r = self.results
+                                                  ("Directory", os.path.basename(jdir or ""))])
+        r = self.ac_results if mech else self.results
         if r is not None:
             m = r.data.get("mesh", {})
             rr = [("Name", r.name)]
@@ -341,21 +348,21 @@ class App:
                                                  selectable=1, theme="simple")
         self.region_table.on_edit(self._on_region_edit)
         self.region_table.param.watch(self._on_region_select, "selection")
+        self.sym_card = card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note)
         self.optical_only = [
-            card("Domain symmetry", pn.Row(self.sym_x, self.sym_y), self.sym_note),
             card("Twist (helicoidal coordinates)", pn.Row(self.tw_mode, self.tw_value, self.tw_cx, self.tw_cy), self.tw_note),
-            card("Absorbing boundary", self.pml_on, pn.Row(self.pml_shape, self.pml_d, self.pml_order, self.pml_R),
+        ]
+        self.pml_card = card("Absorbing boundary (PML)", self.pml_on, pn.Row(self.pml_shape, self.pml_d, self.pml_order, self.pml_R),
                      note("Complex coordinate stretch in the outer part of the domain, so leaky modes get a complex "
                           "n<sub>eff</sub> and a loss. <b>Rectangular</b>: frame of a rectangular domain. "
                           "<b>Circular</b>: radial stretch in the annulus of a circular domain (or r &gt; min(w, h)/2 "
                           "&minus; d in a rectangle); better suited to round structures. For leaky modes set "
-                          "<b>n target</b> (Solver tab) just below the cladding index: the PML strength is tuned to the "
-                          "grazing radiation of such modes. A rectangular frame is not applied on symmetry planes.")),
-        ]
-        self.mech_note = pn.pane.Alert("Mechanical solver: symmetry, twist and PML are optical-only and are not used. "
+                          "<b>n target</b> (<b>Run &amp; sweeps</b>) just below the cladding index: the PML strength is tuned to the "
+                          "grazing radiation of such modes. A rectangular frame is not applied on symmetry planes."))
+        self.mech_note = pn.pane.Alert("Mechanical solver: twist, symmetry and PML are optical-only and are not used. "
                                        "Hatched regions have no elastic data (no material): they are left out and the "
                                        "solid surface next to them is traction-free unless clamped in "
-                                       "<b>Mechanical modes</b>.", alert_type="info", visible=False)
+                                       "<b>Boundaries</b>.", alert_type="info", visible=False)
         self.tab_structure = pn.Row(
             card("Input file", pn.Row(self.example, load_ex), pn.Row(self.file_in, self.download), self.editor,
                  note("Same YAML as <code>capivarax run</code>. The forms in the other tabs write into it."),
@@ -364,8 +371,6 @@ class App:
                 self.messages,
                 card("Cross-section", self.geom_pane),
                 self.optical_only[0],
-                self.optical_only[1],
-                self.optical_only[2],
                 self.mech_note,
                 card("Regions", self.region_table,
                      note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
@@ -505,6 +510,16 @@ class App:
         return {r.get("material") for r in M.region_list(self.cfg)
                 if r.get("material") in self.lib and not is_solid(self.lib[r.get("material")])}
 
+    def _on_physics(self, event=None) -> None:
+        """The switch was moved: convert the input to the chosen solver (geometry and materials are
+        kept, the other solver's settings are put aside and come back when switching back)."""
+        target = "acoustic" if self.physics.value == "mechanical" else "optical"
+        cur = M.physics_of(self.cfg)
+        if cur != target:
+            self._saved_settings[cur] = M.physics_settings(self.cfg)
+            self._set_cfg(M.convert_physics(self.cfg, target, self._saved_settings.get(target)), source="physics")
+        self._apply_physics()
+
     def _apply_physics(self) -> None:
         """Optical or mechanical solver: the tabs that belong to it, void regions marked in the views."""
         self.void_mats = self._void_materials()
@@ -525,16 +540,19 @@ class App:
         self._refresh_status()
 
     def _tab_items(self) -> list[tuple[str, Any]]:
+        """The tabs of the chosen solver.  Both solvers use the same names in the same order
+        (structure, materials, mesh, boundaries, run, modes, dispersion), so switching keeps the place."""
         common = [("Structure", self.tab_structure), ("Materials & orientation", self.tab_orientation),
                   ("Mesh", self.tab_mesh)]
         if self.physics.value == "mechanical":
-            items = common + [("Mechanical modes", self.tab_acoustic)]
+            items = common + [("Boundaries", self.tab_ac_boundaries), ("Run & sweeps", self.tab_ac_run),
+                              ("Modes", self.tab_ac_modes), ("Dispersion", self.tab_ac_dispersion)]
         else:
-            items = common + [("Run & sweeps", self.tab_run), ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion),
-                              ("Sweeps", self.tab_sweeps)]
-        # Tabs take their titles from the objects' (constant) names when the list is replaced: wrap once
+            items = common + [("Boundaries", self.tab_boundaries), ("Run & sweeps", self.tab_run),
+                              ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion), ("Sweeps", self.tab_sweeps)]
+        # Tabs take their titles from the objects' (constant) names when the list is replaced: wrap each once
         wraps = self.__dict__.setdefault("_tab_wraps", {})
-        return [(n, wraps.setdefault(n, pn.Column(obj, name=n, sizing_mode="stretch_width"))) for n, obj in items]
+        return [(n, wraps.setdefault(id(obj), pn.Column(obj, name=n, sizing_mode="stretch_width"))) for n, obj in items]
 
     def _tab_names(self) -> list[str]:
         return [n for n, _ in self._tab_items()]
@@ -547,6 +565,8 @@ class App:
         try:
             self.geom_pane.object = P.geometry_figure(self.cfg, highlight=self.or_region.value, height=440,
                                                       void_materials=self.void_mats)
+            if hasattr(self, "bnd_geom_pane"):
+                self.bnd_geom_pane.object = self.geom_pane.object
         except Exception as e:  # noqa: BLE001
             self.messages.object += f"\n\nGeometry preview: {e}"
 
@@ -966,12 +986,22 @@ class App:
                       "<code>capivarax batch &lt;dir&gt;</code>.")),
         )
         right = pn.Column(
-            card("Solver", pn.Row(self.so_modes, self.so_target), pn.Row(self.so_family, self.so_degree, self.so_bc),
-                 note("Symmetry walls are set in <b>Structure</b>; unknown counts are in <b>Mesh</b>.")),
+            card("Solver", pn.Row(self.so_modes, self.so_target), pn.Row(self.so_family, self.so_degree),
+                 note("Outer boundary, symmetry walls and PML are set in <b>Boundaries</b>; unknown counts are in "
+                      "<b>Mesh</b>.")),
             card("Output", self.so_ng, self.so_fields, pn.Row(self.so_nx, self.so_ny)),
             card("Run", pn.Row(self.run_btn, self.cancel_btn), self.run_progress, self.run_status, self.run_log),
             width=470, sizing_mode="fixed")
         self.tab_run = pn.Row(left, right)
+        # ---- 4 boundaries (optical): outer wall, mirror planes, absorbing layer
+        self.bnd_geom_pane = pn.pane.Plotly(height=440)
+        self.tab_boundaries = pn.Row(
+            pn.Column(
+                card("Outer boundary", self.so_bc,
+                     note("Condition on the edges of the domain: <b>pec</b> (n × E = 0, perfect electric conductor) or "
+                          "<b>pmc</b> (n × H = 0). Put the edges far enough from the guided field, or add a PML.")),
+                self.sym_card, self.pml_card, width=730, sizing_mode="fixed"),
+            card("Cross-section (solved part unshaded, PML shown)", self.bnd_geom_pane))
 
     def _sweep_text(self, cfg: dict[str, Any]) -> str:
         wls = M.wavelengths_of(cfg)
@@ -1067,7 +1097,7 @@ class App:
         self.pml_shape.disabled = not self.pml_on.value
 
     def _on_forms(self, event) -> None:
-        if self._syncing:
+        if self._syncing or M.physics_of(self.cfg) != "optical":  # optical forms never write an acoustic input
             return
         self._update_form_visibility()
         cfg = copy.deepcopy(self.cfg)
@@ -1217,6 +1247,10 @@ class App:
     def _start_run(self, event=None) -> None:
         if self.job and self.job.running:
             return
+        if M.physics_of(self.cfg) != "optical":
+            self.run_status.object = ("The input is for the **mechanical** solver (`physics: acoustic`). Choose "
+                                      "**Optical** in the sidebar: the input is converted and keeps its geometry.")
+            return
         problems = M.validate_input(self.cfg)
         if problems and not ("dispersion" in self.cfg and all("dispersion" in p or "wavelength" in p for p in problems)):
             self.run_status.object = "**Fix the input first:**\n" + "\n".join(f"* {p}" for p in problems)
@@ -1288,7 +1322,7 @@ class App:
         refresh.on_click(lambda e: self._refresh_results_list())
         self.res_path = pn.widgets.TextInput(name="or a path to results.json / its directory", width=380)
         load = pn.widgets.Button(name="Load", width=80, button_type="primary", align="end")
-        load.on_click(lambda e: self._load_results(self.res_path.value.strip()))
+        load.on_click(lambda e: self._load_results(self.res_path.value.strip(), switch=True))
         self.res_upload = pn.widgets.FileInput(accept=".json", multiple=False, width=230, align="end")
         self.res_upload.param.watch(self._on_res_upload, "value")
         self.res_summary = pn.pane.Markdown("No results loaded.")
@@ -1373,10 +1407,15 @@ class App:
                 labels[sw.point_results(pt["index"])] = (
                     f"{os.path.basename(sd)} · point {pt['index']}: "
                     + ", ".join(f"{lab} = {v:g}" for lab, v in zip(sw.labels, pt["values"])))
-        opts = {}
+        opts, ac_opts = {}, {}
         for p in paths:
             d = os.path.dirname(p)
-            opts[labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)] = p
+            lab = labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)
+            (ac_opts if M.AcousticResults.is_acoustic(p) else opts)[lab] = p
+        if hasattr(self, "ac_res_select"):
+            self._refresh_ac_results_list(ac_opts, select if select and select in ac_opts.values() else None)
+            if select in ac_opts.values():
+                select = None
         self.res_select.options = opts
         if not select and opts and self.res_select.value not in opts.values():
             # pick the newest here, so the browser does not pick it while the page is still being built
@@ -1386,6 +1425,23 @@ class App:
             if self.results is None or self.results.path != os.path.abspath(select):
                 self._load_results(select)
 
+    def _refresh_ac_results_list(self, opts: dict[str, str], select: str | None = None) -> None:
+        self._syncing = True  # options are set first; loading happens below, once
+        try:
+            self.ac_res_select.options = opts
+        finally:
+            self._syncing = False
+        if not select and opts and self.ac_res_select.value not in opts.values():
+            select = next(iter(opts.values()))
+        if select:
+            self._syncing = True
+            try:
+                self.ac_res_select.value = select
+            finally:
+                self._syncing = False
+            if self.ac_results is None or self.ac_results.path != os.path.abspath(select):
+                self._load_acoustic(select)
+
     def _on_res_upload(self, event) -> None:
         if not event.new:
             return
@@ -1394,20 +1450,24 @@ class App:
         p = os.path.join(d, "results.json")
         with open(p, "wb") as fh:
             fh.write(event.new)
-        self._load_results(p)
+        self._load_results(p, switch=True)
 
-    def _load_results(self, path: str) -> None:
+    def _load_results(self, path: str, switch: bool = False) -> None:
+        """Show results; acoustic ones go to the mechanical tabs.  ``switch`` (a file the user picked)
+        also moves the Optical | Mechanical switch to the solver of the results."""
         if os.path.isdir(path):
             for cand in (os.path.join(path, "results.json"), os.path.join(path, "out", "results.json")):
                 if os.path.exists(cand):
                     path = cand
                     break
         if M.AcousticResults.is_acoustic(path):
-            self.physics.value = "mechanical"
+            if switch:
+                self.physics.value = "mechanical"
             self._load_acoustic(path)
-            self._goto("Mechanical modes")
+            self._goto("Modes")
             return
-        self.physics.value = "optical"
+        if switch:
+            self.physics.value = "optical"
         try:
             self.results = M.Results(path)
         except Exception as e:  # noqa: BLE001
@@ -1852,7 +1912,15 @@ class App:
         self.ac_cancel.on_click(lambda e: self.ac_job and self.ac_job.cancel())
         self.ac_status = pn.pane.Markdown("Idle.")
         self.ac_solids = pn.pane.HTML("")
-        self.ac_summary = pn.pane.Markdown("Run, or load acoustic results from the **Modes** tab list.")
+        self.ac_summary = pn.pane.Markdown("No acoustic results loaded. Run in **Run & sweeps**, or pick a result above.")
+        self.ac_log = pn.pane.Markdown("", styles={"font-size": "0.82em", "overflow-y": "auto"}, height=330)
+        self.ac_progress = pn.indicators.Progress(value=-1, max=100, active=False, bar_color="primary", height=10,
+                                                  visible=False)
+        self.ac_res_select = pn.widgets.Select(name="Acoustic results in the workspace (newest first)", options={},
+                                               width=560)
+        self.ac_res_select.param.watch(lambda e: e.new and not self._syncing and self._load_acoustic(e.new), "value")
+        ac_refresh = pn.widgets.Button(name="Refresh", width=90, align="end")
+        ac_refresh.on_click(lambda e: self._refresh_results_list())
         self.ac_y = pn.widgets.Select(name="Plot", options={"frequency (GHz)": "frequency_GHz",
                                                            "phase velocity (m/s)": "phase_velocity_m_per_s",
                                                            "group velocity (m/s)": "group_velocity_m_per_s"},
@@ -1892,35 +1960,52 @@ class App:
         for w in (self.ac_mode, self.ac_fields):
             w.param.watch(lambda e: self._ac_visibility(), "value")
         self._ac_visibility()
+        # Same tab order as the optical solver: Boundaries, Run & sweeps, Modes, Dispersion
+        self.tab_ac_boundaries = pn.Column(
+            pn.Row(
+                card("Domain edges", self.ac_bc,
+                     note("Default for every surface segment of the solid that touches the domain edge: "
+                          "<b>free</b> (traction-free) or <b>clamped</b> (u = 0). Surfaces next to void regions are "
+                          "free unless picked below."), width=440, sizing_mode="fixed"),
+                card("Solid and void", self.ac_solids,
+                     note("Geometry and materials come from <b>Structure</b>. Regions whose material has a density and "
+                          "a stiffness tensor (<code>acoustic: {density, stiffness_voigt}</code>) are solid; the others "
+                          "(vacuum, air) are left out, so the solid surface is traction-free. The full anisotropic "
+                          "stiffness and the crystal orientations of <b>Materials &amp; orientation</b> are used. PML, "
+                          "twist and symmetry are optical-only for now."))),
+            card("Boundary conditions of the solid (click a segment, or drag a box / lasso over several)",
+                 pn.Row(self.bc_find, pn.pane.HTML("<div class='cx-note' style='padding-top:8px'>then set:</div>",
+                                                   width=60), self.bc_apply, self.bc_reset),
+                 pn.Row(self.bc_pane, pn.Column(self.bc_status, self.bc_yaml, width=330, sizing_mode="fixed")),
+                 note("Segments are the curves of the geometry on the surface of the solid: domain edges it touches and "
+                      "interfaces with void regions (hatched: no material). Blue is traction-free, red is clamped "
+                      "(u = 0). Each picked segment is stored in the input as a point on it "
+                      "(<code>solver.boundary.segments</code>), so the choice survives remeshing.")))
         left = pn.Column(
             card("Axial wavenumber", self.ac_mode, self.ac_q, pn.Row(self.ac_q0, self.ac_q1, self.ac_nq),
                  pn.Row(self.ac_neff, self.ac_wl, self.ac_sbs),
                  note("Elastic modes at fixed axial wavenumber q: displacement u exp(i(qz − Ωt)); the solver returns "
-                      "the frequencies Ω/2π. Backward Brillouin scattering couples to q = 2β = 4π n<sub>eff</sub>/λ.")),
-            card("Solid and void", self.ac_solids,
-                 note("Geometry and materials come from <b>Structure</b>. Regions whose material has a density and a "
-                      "stiffness tensor (<code>acoustic: {density, stiffness_voigt}</code>) are solid; the others "
-                      "(vacuum, air) are left out, so the solid surface is traction-free. The full anisotropic "
-                      "stiffness and the crystal orientations of <b>Materials &amp; orientation</b> are used. PML, twist "
-                      "and symmetry are optical-only for now and are dropped.")),
+                      "the frequencies Ω/2π. Backward Brillouin scattering couples to q = 2β = 4π n<sub>eff</sub>/λ. "
+                      "A sweep over q gives the dispersion curves (<b>Dispersion</b> tab).")),
         )
         right = pn.Column(
-            card("Solver", pn.Row(self.ac_modes, self.ac_degree), pn.Row(self.ac_bc, self.ac_target),
-                 self.ac_fields, pn.Row(self.ac_nx, self.ac_ny)),
-            card("Run", pn.Row(self.ac_run, self.ac_cancel), self.ac_status), width=470, sizing_mode="fixed")
-        results = pn.Column(
-            card("Acoustic dispersion", self.ac_summary, self.ac_y, self.ac_fig),
-            pn.Row(card("Modes (click a row or a point)", self.ac_table),
+            card("Solver", pn.Row(self.ac_modes, self.ac_degree), self.ac_target,
+                 note("Domain edges and clamped surfaces are set in <b>Boundaries</b>; unknown counts are in "
+                      "<b>Mesh</b>.")),
+            card("Output", self.ac_fields, pn.Row(self.ac_nx, self.ac_ny)),
+            card("Run", pn.Row(self.ac_run, self.ac_cancel), self.ac_progress, self.ac_status, self.ac_log),
+            width=470, sizing_mode="fixed")
+        self.tab_ac_run = pn.Row(left, right)
+        self.tab_ac_modes = pn.Column(
+            card("Results", pn.Row(self.ac_res_select, ac_refresh), self.ac_summary),
+            pn.Row(card("Modes (click a row)", self.ac_table),
                    card("Displacement", pn.Row(self.ac_qty, self.ac_arrows, self.ac_flat), self.ac_tiles, self.ac_field)))
-        bcs = card("Boundary conditions of the solid (click a segment, or drag a box / lasso over several)",
-                   pn.Row(self.bc_find, pn.pane.HTML("<div class='cx-note' style='padding-top:8px'>then set:</div>",
-                                                     width=60), self.bc_apply, self.bc_reset),
-                   pn.Row(self.bc_pane, pn.Column(self.bc_status, self.bc_yaml, width=330, sizing_mode="fixed")),
-                   note("Segments are the curves of the geometry on the surface of the solid: domain edges it touches and "
-                        "interfaces with void regions (hatched: no material). Blue is traction-free, red is clamped "
-                        "(u = 0). Each picked segment is stored in the input as a point on it "
-                        "(<code>solver.boundary.segments</code>), so the choice survives remeshing."))
-        self.tab_acoustic = pn.Column(pn.Row(left, right), bcs, results)
+        self.tab_ac_dispersion = pn.Column(
+            card("Acoustic dispersion (click a point to show the mode in Modes)", self.ac_y, self.ac_fig))
+        # the acoustic forms write into the input, so the YAML editor always shows what Run solves
+        for w in (self.ac_mode, self.ac_q, self.ac_q0, self.ac_q1, self.ac_nq, self.ac_modes, self.ac_degree,
+                  self.ac_target, self.ac_fields, self.ac_nx, self.ac_ny):
+            w.param.watch(self._on_ac_forms, "value")
 
     def _ac_visibility(self) -> None:
         single = self.ac_mode.value == "single q"
@@ -1936,7 +2021,44 @@ class App:
         self.ac_mode.value = "single q"
         self.ac_q.value = round(M.backward_sbs_wavenumber(self.ac_neff.value, self.ac_wl.value), 6)
 
-    def _ac_refresh_solids(self) -> None:
+    def _on_ac_forms(self, event=None) -> None:
+        """Acoustic forms (and picked boundaries) -> the input, while it is an acoustic one."""
+        if self._syncing or M.physics_of(self.cfg) != "acoustic":
+            return
+        self._ac_visibility()
+        try:
+            cfg = self._ac_input()
+        except Exception as e:  # noqa: BLE001  (e.g. a blank number while typing)
+            self.ac_status.object = f"Input not updated: {e}"
+            return
+        self._set_cfg(cfg, source="ac_forms")
+
+    def _ac_cfg_to_forms(self, cfg: dict[str, Any]) -> None:
+        """An acoustic input -> the acoustic forms (without writing back)."""
+        s = cfg.get("solver") or {}
+        self._syncing = True
+        try:
+            if cfg.get("wavenumber") is not None:
+                qs = M.wavelengths_of({"wavelength": cfg["wavenumber"]})
+                if len(qs) == 1:
+                    self.ac_mode.value, self.ac_q.value = "single q", qs[0]
+                elif qs:
+                    self.ac_mode.value = "sweep"
+                    self.ac_q0.value, self.ac_q1.value, self.ac_nq.value = qs[0], qs[-1], len(qs)
+            self.ac_modes.value = int(s.get("num_modes", 12))
+            self.ac_degree.value = int((s.get("element") or {}).get("degree", 2))
+            self.ac_target.value = s.get("frequency_target_GHz")
+            g = ((cfg.get("output") or {}).get("fields") or {}).get("grid")
+            self.ac_fields.value = bool(g)
+            if g:
+                self.ac_nx.value, self.ac_ny.value = int(g[0]), int(g[1])
+        finally:
+            self._syncing = False
+        if "boundary" in s:
+            self._bc_set_spec(s["boundary"])
+        self._ac_visibility()
+
+    def _ac_refresh_solids(self, from_cfg: bool = True) -> None:
         try:
             lib = M.library_of(self.cfg, self.workspace)
             from ..elastic import is_solid
@@ -1952,15 +2074,8 @@ class App:
                                           "constants yet; add <code>numbat</code> to <code>materials.library</code> "
                                           "(e.g. SiO2_2013_Laude, Si_2016_Smith) or define <code>acoustic:</code> "
                                           "data inline.</div>")
-            if self.cfg.get("physics") == "acoustic" and "boundary" in (self.cfg.get("solver") or {}):
-                self._bc_set_spec(self.cfg["solver"]["boundary"])
-            if self.cfg.get("physics") == "acoustic" and self.cfg.get("wavenumber") is not None:
-                qs = M.wavelengths_of({"wavelength": self.cfg["wavenumber"]})
-                if len(qs) == 1:
-                    self.ac_mode.value, self.ac_q.value = "single q", qs[0]
-                elif qs:
-                    self.ac_mode.value = "sweep"
-                    self.ac_q0.value, self.ac_q1.value, self.ac_nq.value = qs[0], qs[-1], len(qs)
+            if from_cfg and M.physics_of(self.cfg) == "acoustic":
+                self._ac_cfg_to_forms(self.cfg)
         except Exception as e:  # noqa: BLE001
             self.ac_solids.object = f"<div class='cx-note'>Materials could not be checked: {html.escape(str(e))}</div>"
 
@@ -1978,13 +2093,23 @@ class App:
     def _ac_start(self, event=None) -> None:
         if self.ac_job and self.ac_job.running:
             return
+        if M.physics_of(self.cfg) != "acoustic":
+            self.ac_status.object = "Choose **Mechanical** in the sidebar first."
+            return
+        cfg = self._ac_input()
+        problems = M.validate_input(cfg)
+        if problems:
+            self.ac_status.object = "**Fix the input first:**\n" + "\n".join(f"* {p}" for p in problems)
+            return
         try:
-            self.ac_job, self.ac_job_dir = M.start_run(self.workspace, self._ac_input())
+            self.ac_job, self.ac_job_dir = M.start_run(self.workspace, cfg)
         except Exception as e:  # noqa: BLE001
             self.ac_status.object = f"**Could not start:** {e}"
             return
         self.ac_run.disabled, self.ac_cancel.disabled = True, False
+        self.ac_progress.visible, self.ac_progress.active = True, True
         self.ac_status.object = f"Running in `{os.path.relpath(self.ac_job_dir, self.workspace)}`"
+        self._refresh_status()
         self._ac_cb = pn.state.add_periodic_callback(self._ac_poll, period=500)
 
     def _ac_poll(self) -> None:
@@ -1993,19 +2118,21 @@ class App:
             return
         rel = os.path.relpath(self.ac_job_dir, self.workspace)
         last = next((ln for ln in reversed(j.log) if ln.startswith("q=")), "")
+        self.ac_log.object = "```\n" + "\n".join(j.log[-200:]) + "\n```"
         if j.running:
             self.ac_status.object = f"Running in `{rel}` ({time.time() - j.started:.0f} s) {html.escape(last[:90])}"
             return
         self._ac_cb.stop()
         self.ac_run.disabled, self.ac_cancel.disabled = False, True
+        self.ac_progress.visible, self.ac_progress.active = False, False
         res = os.path.join(self.ac_job_dir, "out", "results.json")
         if j.ok and os.path.exists(res):
-            self.ac_status.object = f"Finished in {time.time() - j.started:.0f} s."
-            self._load_acoustic(res)
-            self._refresh_results_list()
+            self.ac_status.object = (f"Finished in {time.time() - j.started:.0f} s. Results are loaded in **Modes** "
+                                     "and **Dispersion**.")
+            self._refresh_results_list(select=res)
         else:
-            self.ac_status.object = (f"**Run failed or was cancelled** (exit code {j.returncode}).\n\n```\n"
-                                     + "\n".join(j.log[-25:]) + "\n```")
+            self.ac_status.object = f"**Run failed or was cancelled** (exit code {j.returncode}). Log below."
+        self._refresh_status()
 
     def _load_acoustic(self, path: str) -> None:
         try:
@@ -2013,10 +2140,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.ac_summary.object = f"**Could not load** `{path}`: {e}"
             return
-        r = self.ac_results
-        b = ((r.data.get("input") or {}).get("solver") or {}).get("boundary")
-        if b is not None:
-            self._bc_set_spec(b)
+        r = self.ac_results  # the input (and its boundary conditions) is not changed by viewing results
         self.ac_rows = r.rows()
         self.ac_summary.object = r.summary() + f"\n\n`{r.path}`"
         df = pd.DataFrame(self.ac_rows).drop(columns=["field_file", "solve"], errors="ignore")
@@ -2090,6 +2214,7 @@ class App:
             return
         self.bc_spec = {**B.normalise(self.bc_spec), "default": event.new}
         self._bc_refresh()
+        self._on_ac_forms()
 
     def _bc_reset(self, event=None) -> None:
         self.bc_spec = {"default": "free"}
@@ -2099,6 +2224,7 @@ class App:
         finally:
             self._syncing = False
         self._bc_refresh()
+        self._on_ac_forms()
 
     def _bc_start_mesh(self, event=None) -> None:
         if self.bc_job and self.bc_job.running:
@@ -2173,6 +2299,7 @@ class App:
                                      self.bc_bbox)
         self.bc_spec = spec
         self._bc_refresh()
+        self._on_ac_forms()
 
     def _bc_click(self, event) -> None:
         pts = (event.new or {}).get("points") or []
@@ -2194,7 +2321,9 @@ class App:
 
         solver = pn.Column(pn.pane.HTML("<div class='cx-side'><h4 style='margin-top:4px'>Solver</h4></div>"), self.physics,
                            note("Optical: electromagnetic modes (E, H) at a wavelength. Mechanical: elastic "
-                                "(acoustic) modes at an axial wavenumber; regions without elastic data are void."))
+                                "(acoustic) modes at an axial wavenumber; regions without elastic data are void. "
+                                "Switching converts the input: geometry and materials are kept, and each solver's "
+                                "settings come back when you switch back."))
         return pn.template.FastListTemplate(
             title=f"capivarax {__version__}", main=[self.tabs], sidebar=[solver, self.status], sidebar_width=290,
             accent=ACCENT, header_background=NAVY, theme_toggle=False, main_layout=None, raw_css=[RAW_CSS])

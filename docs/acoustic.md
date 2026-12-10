@@ -31,7 +31,7 @@ The same blocks are quadratic in `q` at fixed `Omega`, ready for a fixed-frequen
   solid surface (a geometric curve: a domain edge, an interface with a void region), picked by a point
   on it: `{default: free, segments: [{at: [0, -0.8], condition: clamped}]}`. Later entries win; the
   point must lie within 2 % of the domain diagonal of the surface, so the input survives remeshing.
-  In the UI (*Mechanical modes* > *Boundary conditions*) segments are clicked or box/lasso-selected.
+  In the UI (Mechanical > *Boundaries*) segments are clicked or box/lasso-selected.
   Code: `capivarax/boundary.py`; example `examples/silica_rib_acoustic.yaml`.
 * **No material.** NumBAT's `Air` carries elastic data, so it is meshed as a (shear-free) solid; use
   `Vacuum` (or any material without `acoustic:` data) for regions that should be void.
