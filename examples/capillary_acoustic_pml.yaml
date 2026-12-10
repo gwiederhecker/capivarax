@@ -1,0 +1,27 @@
+# Acoustic anti-resonant capillary: a thin silica ring (t = 0.3 um) around a 5 um radius core of a
+# FASTER solid (Si3N4, v_s = 6090 m/s > silica's 3751/5950 m/s), embedded in the same Si3N4.
+# Core-guided modes travel faster than the cladding's shear waves, so they leak (like the air-core
+# mode of an anti-resonant fibre); the circular PML absorbs the radiated shear waves and the modes
+# get a complex frequency at real q. Exact reference: capivarax.elastic_layers
+# (validation/capillary_acoustic_pml.py): F(1) mode 3.914413 - 0.001875i GHz at q = 4/um.
+name: acoustic anti-resonant capillary (silica ring in Si3N4), circular PML
+physics: acoustic
+materials:
+  library: [builtin, numbat]        # Si3N4_2014_Wolff (isotropic), SiO2_2013_Laude
+geometry:
+  domain: {shape: circle, center: [0, 0], radius: 11.3, material: Si3N4_2014_Wolff}
+  regions:
+    - {name: ring, shape: circle, center: [0, 0], radius: 5.3, material: SiO2_2013_Laude,
+       mesh_size: 0.08, edge_mesh_size: 0.08, edge_distance: 1.0}
+    - {name: core, shape: circle, center: [0, 0], radius: 5.0, material: Si3N4_2014_Wolff}
+  pml: {shape: circular, thickness: 4.0, order: 2, reflection: 1.0e-8}   # k_transverse: auto
+  mesh: {size: 0.4, order: 2}
+wavenumber: 4.0                     # axial q, 1/um
+solver:
+  num_modes: 24                     # the ring wall also guides (slower) modes near the target
+  frequency_target_GHz: 3.94        # required with a PML: modes nearest this frequency
+  element: {degree: 2}
+  boundary: free
+output:
+  directory: out_capillary_acoustic
+  fields: {grid: [121, 121]}

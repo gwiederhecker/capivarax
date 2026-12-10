@@ -107,16 +107,27 @@ class ElasticMode:
     residual: float
     u: fem.Function  # displacement, normalised to int rho~ |u|^2 dA = 1 (scaled density)
     data: dict[str, Any] = field(default_factory=dict)
+    omega_imag: float = 0.0  # rad/s; < 0 for a leaky (decaying) mode with a PML
 
     @property
     def frequency_GHz(self) -> float:
         return self.omega / (2 * np.pi) / 1e9
 
+    @property
+    def omega_complex(self) -> complex:
+        return complex(self.omega, self.omega_imag)
 
-def _voigt_strains(u):
-    """(S_t, S_z) as UFL 6-vectors (engineering shear strains, Voigt order xx yy zz yz xz xy)."""
+
+def _voigt_strains(u, Jinv=None):
+    """(S_t, S_z) as UFL 6-vectors (engineering shear strains, Voigt order xx yy zz yz xz xy).
+
+    ``Jinv`` (2x2 UFL matrix): transverse derivatives in complex-stretched coordinates (PML),
+    ``d/dx~_j = sum_k d/dxi_k (J^{-1})_{kj}``."""
     ux, uy, uz = u[0], u[1], u[2]
-    St = ufl.as_vector([ux.dx(0), uy.dx(1), 0 * ux, uz.dx(1), uz.dx(0), ux.dx(1) + uy.dx(0)])
+    G = ufl.grad(u)  # 3x2, G[i, k] = d u_i / d xi_k
+    if Jinv is not None:
+        G = G * Jinv
+    St = ufl.as_vector([G[0, 0], G[1, 1], 0 * ux, G[2, 1], G[2, 0], G[0, 1] + G[1, 0]])
     Sz = ufl.as_vector([0 * ux, 0 * ux, uz, uy, ux, 0 * ux])
     return St, Sz
 
@@ -163,19 +174,41 @@ class ElasticModeSolver:
         self.V = fem.functionspace(msh, el)
         self.C_fn = fem.Function(fem.functionspace(msh, ("DG", 0, (6, 6))), name="C")
         self.rho_fn = fem.Function(fem.functionspace(msh, ("DG", 0)), name="rho")
-        self.dx = ufl.Measure("dx", domain=msh, subdomain_data=self.cell_tags)
         self._x = ufl.SpatialCoordinate(msh)
+        self.pml = bundle.geometry.pml_transform()
+        md = None
+        if self.pml is not None:
+            self.pml.setup(msh)
+            qd = getattr(self.pml, "quadrature_degree", None)
+            md = {"quadrature_degree": int(qd or 2 * s.degree + 2 * (msh.geometry.cmap.degree - 1) + 2)}
+        self.dx = ufl.Measure("dx", domain=msh, subdomain_data=self.cell_tags, metadata=md)
         self._fill_materials()
+        if self.pml is not None:
+            self._check_pml_materials()
 
         u, v = ufl.TrialFunction(self.V), ufl.TestFunction(self.V)
-        Stu, Szu = _voigt_strains(u)
-        Stv, Szv = _voigt_strains(v)
         C, rho, dx = self.C_fn, self.rho_fn, self.dx
+        if self.pml is None:
+            Stu, Szu = _voigt_strains(u)
+            Stv, Szv = _voigt_strains(v)
+            w = 1.0
+            self.w_phys = 1.0
+        else:
+            # Complex stretch: grad~ = grad J^{-1}, dA~ = det J dA.  The sesquilinear forms use the
+            # test function's conjugate, so its derivatives carry conj(J^{-1}): the matrices are
+            # then the (complex-symmetric-type) discretisation of the stretched operator.
+            J = self.pml.jacobian(self._x)
+            J2 = ufl.as_matrix(((J[0, 0], J[0, 1]), (J[1, 0], J[1, 1])))
+            Ji = ufl.inv(J2)
+            Stu, Szu = _voigt_strains(u, Ji)
+            Stv, Szv = _voigt_strains(v, ufl.conj(Ji))
+            w = ufl.det(J2)
+            self.w_phys = self.pml.physical_weight(self._x)
         forms = {
-            "K0": ufl.inner(C * Stu, Stv) * dx,
-            "K1": (1j * ufl.inner(C * Szu, Stv) - 1j * ufl.inner(C * Stu, Szv)) * dx,
-            "K2": ufl.inner(C * Szu, Szv) * dx,
-            "M": rho * ufl.inner(u, v) * dx,
+            "K0": w * ufl.inner(C * Stu, Stv) * dx,
+            "K1": w * (1j * ufl.inner(C * Szu, Stv) - 1j * ufl.inner(C * Stu, Szv)) * dx,
+            "K2": w * ufl.inner(C * Szu, Szv) * dx,
+            "M": w * rho * ufl.inner(u, v) * dx,
         }
         self._forms = {k: fem.form(f) for k, f in forms.items()}
         self.bcs = self._make_bcs()
@@ -216,6 +249,105 @@ class ElasticModeSolver:
             raise RuntimeError("some solid cells have no stiffness")
         self.C_fn.x.scatter_forward()
         self.rho_fn.x.scatter_forward()
+
+    # -------------------------------------------------------------- PML
+    def _cells_in_pml(self) -> np.ndarray:
+        """Boolean per local cell: midpoint inside the absorbing layer."""
+        from dolfinx.mesh import compute_midpoints
+
+        msh = self.mesh
+        tdim = msh.topology.dim
+        n = msh.topology.index_map(tdim).size_local
+        mid = compute_midpoints(msh, tdim, np.arange(n, dtype=np.int32))
+        p = self.pml
+        if hasattr(p, "r0"):
+            return np.hypot(mid[:, 0] - p.center[0], mid[:, 1] - p.center[1]) > p.r0
+        x0, y0, x1, y1 = p.inner
+        return (mid[:, 0] < x0) | (mid[:, 0] > x1) | (mid[:, 1] < y0) | (mid[:, 1] > y1)
+
+    def _check_pml_materials(self) -> None:
+        """Record the solid regions reaching into the PML (their bulk waves set sigma0)."""
+        inside = self._cells_in_pml()
+        ct = self.cell_tags
+        tags = set(np.unique(ct.values[np.isin(ct.indices, np.flatnonzero(inside))]).tolist())
+        tags = set(self.mesh.comm.allreduce(sorted(tags)))  # list concat over ranks
+        self.pml_regions = [r for r in self.solid_regions if r.tag in tags]
+        if not self.pml_regions:
+            raise ValueError("acoustic PML: no solid material in the layer (the domain material must be a solid "
+                             "with density and stiffness; a void outer region needs no PML)")
+
+    def bulk_velocities(self, region, direction=(1.0, 0.0, 0.0)) -> np.ndarray:
+        """Bulk (Christoffel) phase velocities (m/s, ascending) of a region along ``direction``."""
+        C = self.region_stiffness(region)
+        nvec = np.asarray(direction, float) / np.linalg.norm(direction)
+        from .rotations import _VOIGT
+
+        idx = {pair: I for I, pair in enumerate(_VOIGT)}
+
+        def voigt(i, j):
+            return idx[(min(i, j), max(i, j))]
+
+        G = np.zeros((3, 3))
+        for i in range(3):
+            for k in range(3):
+                G[i, k] = sum(C[voigt(i, j), voigt(k, l)] * nvec[j] * nvec[l] for j in range(3) for l in range(3))
+        return np.sqrt(np.sort(np.linalg.eigvalsh(G)) / self.region_density(region))
+
+    def pml_transverse_wavenumber(self, q: float, omega_target: float) -> tuple[float, str]:
+        """Transverse wavenumber (1/um) of the radiation reaching the layer, for ``sigma0``.
+
+        Leaky elastic modes radiate bulk waves at grazing incidence (as leaky optical modes do): a
+        bulk wave of velocity ``v`` has transverse wavenumber ``k_t = sqrt((Omega/v)^2 - q^2)``.  The
+        smallest ``k_t`` among the bulk waves (in-plane directions x and y) of the materials in the
+        layer that radiate at the target frequency sets ``sigma0`` (floored at ``0.05 Omega/v``); if
+        none radiates (guided regime) ``Omega / v_slowest`` is used."""
+        spec = self.bundle.geometry.pml or {}
+        kt_user = spec.get("k_transverse", "auto")
+        if kt_user not in (None, "auto"):
+            return float(kt_user), "user"
+        ks, kmax = [], 0.0
+        for r in self.pml_regions:
+            for d in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)):
+                for v in self.bulk_velocities(r, d):
+                    k = omega_target / v * UM  # 1/um
+                    kmax = max(kmax, k)
+                    if k > abs(q):
+                        ks.append(max(np.sqrt(k * k - q * q), 0.05 * k))
+        if ks:
+            return float(min(ks)), "grazing leaky radiation"
+        return float(kmax), "guided (no radiating bulk wave at the target)"
+
+    def set_pml(self, q: float, omega_target: float) -> None:
+        p = self.pml
+        if p is None:
+            return
+        if p.strength is not None:
+            p.sigma0 = p.strength
+            p.k_t_used = None
+        else:
+            kt, why = self.pml_transverse_wavenumber(q, omega_target)
+            p.k_t_used, p.k_t_reason = kt, why
+            p.sigma0 = (p.order + 1) * np.log(1 / p.reflection) / (2 * kt * p.d)
+        p._s0.value = p.sigma0
+
+    def pml_describe(self) -> dict[str, Any]:
+        d = self.pml.describe()
+        for k in ("n_background", "n_transverse", "n_transverse_used"):
+            d.pop(k, None)
+        d["k_transverse"] = (self.bundle.geometry.pml or {}).get("k_transverse", "auto")
+        d["k_transverse_used_per_um"] = getattr(self.pml, "k_t_used", None)
+        d["k_transverse_reason"] = getattr(self.pml, "k_t_reason", None)
+        d["regions_in_layer"] = [r.name for r in self.pml_regions]
+        return d
+
+    def _target_omega(self, q: float, ft: float | None) -> float:
+        if ft is not None:
+            return 2 * np.pi * ft * 1e9
+        if self.pml is not None and self.pml.strength is None and \
+                (self.bundle.geometry.pml or {}).get("k_transverse", "auto") in (None, "auto"):
+            raise ValueError("acoustic PML: set solver.frequency_target_GHz (near the leaky modes sought), "
+                             "or geometry.pml.k_transverse / strength")
+        return 0.0
 
     @property
     def omega_scale(self) -> float:
@@ -284,15 +416,14 @@ class ElasticModeSolver:
             sigma = -((1e-2 * om_ref / ws) ** 2)
         else:
             sigma = (2 * np.pi * ft * 1e9 / ws) ** 2
+        if self.pml is not None:
+            self.set_pml(q, self._target_omega(q, ft))
         lam_ref = (self.shear_velocity_min() / UM * max(abs(q), 1.0) / ws) ** 2
         big = 1e6 * max(lam_ref, abs(sigma), 1.0)
-        m = self.assemble(diag={"K0": big, "K1": 0.0, "K2": 0.0, "M": 1.0})
-        A = m["K0"].copy()
-        A.axpy(q, m["K1"])
-        A.axpy(q * q, m["K2"])
+        A, m = self._operator(q, big)
         eps = SLEPc.EPS().create(self.mesh.comm)
         eps.setOperators(A, m["M"])
-        eps.setProblemType(SLEPc.EPS.ProblemType.GHEP)
+        eps.setProblemType(SLEPc.EPS.ProblemType.GHEP if self.pml is None else SLEPc.EPS.ProblemType.GNHEP)
         eps.setType(SLEPc.EPS.Type.KRYLOVSCHUR)
         eps.setDimensions(nev=num_modes, ncv=self.settings.ncv or max(2 * num_modes + 10, 24))
         eps.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
@@ -310,14 +441,19 @@ class ElasticModeSolver:
         modes = []
         for i in range(eps.getConverged()):
             u = fem.Function(self.V)
-            lam = eps.getEigenpair(i, u.x.petsc_vec)
+            lam = complex(eps.getEigenpair(i, u.x.petsc_vec))
             u.x.scatter_forward()
-            lam = complex(lam).real
-            if lam > 0.5 * big:
+            if abs(lam) > 0.5 * big:
                 continue  # constrained-row eigenvalue
-            om = float(np.sqrt(max(lam, 0.0)) * ws)
+            if self.pml is None:
+                lam = lam.real
+                om = complex(np.sqrt(max(lam, 0.0)) * ws)
+            else:
+                om = complex(np.sqrt(lam) * ws)  # principal root: Re > 0; Im < 0 for decaying modes
             res = eps.computeError(i, SLEPc.EPS.ErrorType.RELATIVE)
-            modes.append(ElasticMode(i, q, om, float(res), u, {"eigenvalue_scaled": lam}))
+            md = ElasticMode(i, q, float(om.real), float(res), u, {"eigenvalue_scaled": lam})
+            md.omega_imag = float(om.imag)
+            modes.append(md)
         eps.destroy()
         A.destroy()
         modes.sort(key=lambda md: abs(md.data["eigenvalue_scaled"] - sigma))
@@ -329,6 +465,13 @@ class ElasticModeSolver:
             self._normalise(md)
         return modes
 
+    def _operator(self, q: float, big: float):
+        m = self.assemble(diag={"K0": big, "K1": 0.0, "K2": 0.0, "M": 1.0})
+        A = m["K0"].copy()
+        A.axpy(q, m["K1"])
+        A.axpy(q * q, m["K2"])
+        return A, m
+
     def track(self, q_values, num_modes: int = 8) -> list[list[ElasticMode]]:
         return [self.solve_wavenumber(q, num_modes) for q in q_values]
 
@@ -339,7 +482,7 @@ class ElasticModeSolver:
 
     def _normalise(self, md: ElasticMode) -> None:
         """Scale to int rho~ |u|^2 dA = 1 (rho~ = rho / rho_ref, lengths in um) and fix the phase."""
-        n2 = self._scalar(self.rho_fn * ufl.inner(md.u, md.u) * self.dx).real
+        n2 = self._scalar(self.w_phys * self.rho_fn * ufl.inner(md.u, md.u) * self.dx).real
         if n2 > 0:
             md.u.x.array[:] /= np.sqrt(n2)
         arr = md.u.x.array
@@ -358,19 +501,87 @@ class ElasticModeSolver:
         A.mult(x, y)
         return complex(y.dot(x))
 
+    def _z_mirror_symmetric(self) -> bool:
+        """Every lab stiffness invariant under z -> -z (no coupling of yz/xz to xx/yy/zz/xy strains)."""
+        odd, even = [3, 4], [0, 1, 2, 5]
+        for r in self.solid_regions:
+            C = self.region_stiffness(r)
+            if np.abs(C[np.ix_(odd, even)]).max() > 1e-9 * np.abs(C).max():
+                return False
+        return True
+
+    def _left_vector(self, md: ElasticMode):
+        """Left eigenvector ``y`` (``y^T A = lambda y^T M``) of a PML mode.
+
+        ``K(q)^T = K(-q)``; with z-mirror symmetry ``K(-q) = P K(q) P`` (``P u = (u_x, u_y, -u_z)``),
+        so ``y = P u``.  Otherwise ``y`` is the right eigenvector at ``-q`` with the same eigenvalue
+        (one extra shift-and-invert solve)."""
+        if self._z_mirror_symmetric():
+            y = md.u.x.petsc_vec.copy()
+            y.array[2::3] *= -1
+            return y
+        lam = complex(md.data["eigenvalue_scaled"])
+        big = 1e6 * max(abs(lam), 1.0)
+        A, m = self._operator(-md.q, big)
+        eps = SLEPc.EPS().create(self.mesh.comm)
+        eps.setOperators(A, m["M"])
+        eps.setProblemType(SLEPc.EPS.ProblemType.GNHEP)
+        eps.setDimensions(nev=1, ncv=24)
+        eps.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
+        eps.setTarget(lam)
+        eps.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
+        st = eps.getST()
+        st.setType(SLEPc.ST.Type.SINVERT)
+        st.getKSP().setType("preonly")
+        st.getKSP().getPC().setType("lu")
+        st.getKSP().getPC().setFactorSolverType("mumps")
+        eps.solve()
+        y = md.u.x.petsc_vec.copy()
+        best = None
+        for i in range(eps.getConverged()):
+            v = md.u.x.petsc_vec.copy()
+            mu = complex(eps.getEigenpair(i, v))
+            if best is None or abs(mu - lam) < best:
+                best = abs(mu - lam)
+                y = v
+        eps.destroy()
+        A.destroy()
+        self.assemble()
+        if best is None or best > 1e-6 * max(abs(lam), 1.0):
+            return None
+        return y
+
+    def _bilinear(self, A: PETSc.Mat, y, x) -> complex:
+        """``y^T A x`` (no conjugation)."""
+        ax = x.duplicate()
+        A.mult(x, ax)
+        return complex(self.mesh.comm.allreduce(np.sum(y.array * ax.array)))
+
+    def dlambda_dq(self, md: ElasticMode) -> complex:
+        """d lambda / d q (scaled units) by Hellmann-Feynman (left vector when non-Hermitian)."""
+        m = self.mats or self.assemble()
+        if self.pml is None:
+            num = self._quad(m["K1"], md.u) + 2 * md.q * self._quad(m["K2"], md.u)
+            return complex((num / self._quad(m["M"], md.u)).real)
+        y = self._left_vector(md)
+        if y is None:
+            return complex("nan")
+        x = md.u.x.petsc_vec
+        num = self._bilinear(m["K1"], y, x) + 2 * md.q * self._bilinear(m["K2"], y, x)
+        return num / self._bilinear(m["M"], y, x)
+
     def group_velocity(self, md: ElasticMode) -> float:
-        """d Omega / d q (m/s) by Hellmann-Feynman: u^H (K1 + 2 q K2) u / (2 Omega u^H M u)."""
+        """d Omega / d q (m/s) by Hellmann-Feynman: u^H (K1 + 2 q K2) u / (2 Omega u^H M u)
+        (Re of the complex derivative for a leaky mode)."""
         if md.omega <= 0:
             return float("nan")
-        m = self.mats or self.assemble()
-        num = self._quad(m["K1"], md.u) + 2 * md.q * self._quad(m["K2"], md.u)
-        den = self._quad(m["M"], md.u)
-        dlam_dq = (num / den).real  # scaled lambda per (1/um)
+        dlam_dq = self.dlambda_dq(md)
         # Omega^2 = lambda ws^2; q[1/m] = q[1/um] / UM
-        return float(dlam_dq * self.omega_scale**2 * UM / (2 * md.omega))
+        return float((dlam_dq * self.omega_scale**2 * UM / (2 * md.omega_complex)).real)
 
     def mode_properties(self, md: ElasticMode) -> dict[str, Any]:
-        u, dx, rho = md.u, self.dx, self.rho_fn
+        u, dx = md.u, self.dx
+        rho = self.rho_fn * self.w_phys  # integrals over the physical region (PML excluded)
         xc, yc = self.settings.center
         X, Y = self._x[0] - xc, self._x[1] - yc
         tot = self._scalar(rho * ufl.inner(u, u) * dx).real
@@ -409,6 +620,17 @@ class ElasticModeSolver:
             "energy_fraction": frac,
             "residual": md.residual,
         }
+        if self.pml is not None:
+            alltot = self._scalar(self.rho_fn * ufl.inner(u, u) * dx).real
+            out["pml_energy_fraction"] = 1 - tot / alltot if alltot else float("nan")
+            wi = md.omega_imag
+            out["frequency_imag_GHz"] = wi / (2 * np.pi) / 1e9
+            out["quality_factor"] = md.omega / (-2 * wi) if wi < 0 else float("inf")
+            vg = out["group_velocity_m_per_s"]
+            # amplitude decay in space alpha = -Im(Omega)/v_g (1/m); power in dB: 20 log10(e) alpha
+            alpha = -wi / vg if np.isfinite(vg) and vg != 0 else float("nan")
+            out["attenuation_per_m"] = alpha
+            out["loss_dB_per_cm"] = 20 / np.log(10) * alpha / 100
         out["family"] = classify(out)
         md.data.update(out)
         return out

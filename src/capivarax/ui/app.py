@@ -127,6 +127,32 @@ N_LEVELS = 3
 _trapz = getattr(np, "trapezoid", None) or np.trapz  # NumPy 2 renamed trapz
 
 
+def _stiffness_text(mat, spec) -> str:
+    """Crystal and lab-frame stiffness (GPa), density and the bulk velocities along z, for the
+    mechanical solver; flags a stiffness labelled isotropic that is not (c44 != (c11 - c12)/2)."""
+    if mat.stiffness is None or mat.density is None:
+        return "No elastic data (density, stiffness): this region is void for the mechanical solver."
+    from ..rotations import rotate_voigt_stiffness
+
+    C = np.asarray(mat.stiffness, float)
+    Cl = rotate_voigt_stiffness(C, mat.rotation(spec))
+    rho = float(mat.density)
+    G = np.array([[Cl[4, 4], Cl[4, 3], Cl[4, 2]], [Cl[3, 4], Cl[3, 3], Cl[3, 2]], [Cl[2, 4], Cl[2, 3], Cl[2, 2]]])
+    v = np.sqrt(np.sort(np.linalg.eigvalsh(G)) / rho)
+    def table(A):  # compact Markdown table (a 6x6 code block wraps in the narrow card)
+        head = "| " + " | ".join(str(i) for i in range(1, 7)) + " |\n" + "|---:" * 6 + "|\n"
+        return head + "\n".join("| " + " | ".join(f"{x:.1f}" if abs(x) > 5e-3 else "0" for x in r) + " |" for r in A)
+
+    txt = (f"**C crystal** (GPa), ρ = {rho:g} kg/m³:\n\n{table(C / 1e9)}\n\n"
+           f"**C lab** = M C Mᵀ (Bond matrix of R, GPa):\n\n{table(Cl / 1e9)}\n\n"
+           f"Bulk velocities along z (lab): {', '.join(f'{x:.1f}' for x in v)} m/s")
+    iso = abs(C[3, 3] - 0.5 * (C[0, 0] - C[0, 1])) / max(abs(C[3, 3]), 1.0)
+    if str(mat.crystal_class or "").lower() == "isotropic" and iso > 1e-3:
+        txt += (f"\n\n**Note**: labelled isotropic but c44 = {C[3, 3] / 1e9:.4g} GPa differs from (c11 − c12)/2 = "
+                f"{0.5 * (C[0, 0] - C[0, 1]) / 1e9:.4g} GPa ({100 * iso:.1f} %): the solver uses the full (cubic) tensor.")
+    return txt
+
+
 def _fmt_matrix(A: np.ndarray, digits: int = 6) -> str:
     A = np.asarray(A)
     rows = []
@@ -359,7 +385,8 @@ class App:
                           "&minus; d in a rectangle); better suited to round structures. For leaky modes set "
                           "<b>n target</b> (<b>Run &amp; sweeps</b>) just below the cladding index: the PML strength is tuned to the "
                           "grazing radiation of such modes. A rectangular frame is not applied on symmetry planes."))
-        self.mech_note = pn.pane.Alert("Mechanical solver: twist, symmetry and PML are optical-only and are not used. "
+        self.mech_note = pn.pane.Alert("Mechanical solver: twist and symmetry are optical-only and are not used "
+                                       "(the acoustic PML is in <b>Boundaries</b>). "
                                        "Hatched regions have no elastic data (no material): they are left out and the "
                                        "solid surface next to them is traction-free unless clamped in "
                                        "<b>Boundaries</b>.", alert_type="info", visible=False)
@@ -761,6 +788,8 @@ class App:
                        f"**ε lab** = R ε Rᵀ:\n{_fmt_matrix(el)}")
         except Exception as e:  # noqa: BLE001
             eps_txt = f"ε at {wl:g} µm: {e}"
+        if self.physics.value == "mechanical":
+            eps_txt = _stiffness_text(mat, spec)
         spec_txt = yaml.safe_dump({"orientation": spec}, default_flow_style=None, sort_keys=False).strip()
         self.or_spec_md.object = (f"**Spec**\n```yaml\n{spec_txt}\n```\n**R** (columns = crystal X, Y, Z in lab):\n"
                                   f"{_fmt_matrix(R)}")
@@ -1902,6 +1931,13 @@ class App:
         self.ac_bc.param.watch(self._bc_default, "value")
         self.ac_target = pn.widgets.FloatInput(name="Frequency target (GHz, blank = lowest)", value=None, step=0.5,
                                                width=230)
+        self.ac_pml_on = pn.widgets.Checkbox(name="Perfectly matched layer (PML) inside the domain edges", value=False)
+        self.ac_pml_shape = pn.widgets.Select(name="Shape", options=["rectangular", "circular"], value="circular",
+                                              width=130)
+        self.ac_pml_d = pn.widgets.FloatInput(name="Thickness (µm)", value=2.0, start=1e-3, step=0.1, width=130)
+        self.ac_pml_order = pn.widgets.IntInput(name="Profile order", value=2, start=0, end=6, width=110)
+        self.ac_pml_R = pn.widgets.Select(name="Target reflection", options=PML_REFLECTIONS, value="1e-8", width=130)
+        self.ac_pml_kt = pn.widgets.FloatInput(name="k_t (1/µm, blank = auto)", value=None, step=0.1, width=170)
         self.ac_fields = pn.widgets.Checkbox(name="Save displacement fields", value=True)
         self.ac_nx = pn.widgets.IntInput(name="grid nx", value=121, start=2, width=100)
         self.ac_ny = pn.widgets.IntInput(name="ny", value=121, start=2, width=100)
@@ -1923,8 +1959,11 @@ class App:
         ac_refresh.on_click(lambda e: self._refresh_results_list())
         self.ac_y = pn.widgets.Select(name="Plot", options={"frequency (GHz)": "frequency_GHz",
                                                            "phase velocity (m/s)": "phase_velocity_m_per_s",
-                                                           "group velocity (m/s)": "group_velocity_m_per_s"},
-                                      width=200)
+                                                           "group velocity (m/s)": "group_velocity_m_per_s",
+                                                           "loss (dB/cm, PML)": "loss_dB_per_cm",
+                                                           "quality factor (PML)": "quality_factor",
+                                                           "Im frequency (GHz, PML)": "frequency_imag_GHz"},
+                                      width=220)
         self.ac_y.param.watch(lambda e: self._ac_plot(), "value")
         self.ac_fig = pn.pane.Plotly(height=480)
         self.ac_fig.param.watch(self._ac_click, "click_data")
@@ -1960,6 +1999,15 @@ class App:
         for w in (self.ac_mode, self.ac_fields):
             w.param.watch(lambda e: self._ac_visibility(), "value")
         self._ac_visibility()
+        self.ac_pml_card = card(
+            "Absorbing boundary (PML)", self.ac_pml_on,
+            pn.Row(self.ac_pml_shape, self.ac_pml_d, self.ac_pml_order, self.ac_pml_R), self.ac_pml_kt,
+            note("Complex coordinate stretch of the elastic equations in the outer part of the domain, which must be a "
+                 "solid (the cladding the modes leak into). The problem becomes non-Hermitian: at real q, leaky modes "
+                 "get a complex frequency, reported with its quality factor, a loss in dB/cm (−Im Ω / v<sub>g</sub>) "
+                 "and the fraction of energy in the layer. Set the <b>Frequency target</b> (<b>Run &amp; sweeps</b>) "
+                 "near the modes sought: the PML strength is tuned to the grazing bulk waves those modes radiate "
+                 "(k<sub>t</sub> = √((Ω/v)² − q²), slowest radiating wave of the cladding), or give k<sub>t</sub>."))
         # Same tab order as the optical solver: Boundaries, Run & sweeps, Modes, Dispersion
         self.tab_ac_boundaries = pn.Column(
             pn.Row(
@@ -1971,8 +2019,9 @@ class App:
                      note("Geometry and materials come from <b>Structure</b>. Regions whose material has a density and "
                           "a stiffness tensor (<code>acoustic: {density, stiffness_voigt}</code>) are solid; the others "
                           "(vacuum, air) are left out, so the solid surface is traction-free. The full anisotropic "
-                          "stiffness and the crystal orientations of <b>Materials &amp; orientation</b> are used. PML, "
-                          "twist and symmetry are optical-only for now."))),
+                          "stiffness and the crystal orientations of <b>Materials &amp; orientation</b> are used. Twist "
+                          "and symmetry are optical-only for now."))),
+            self.ac_pml_card,
             card("Boundary conditions of the solid (click a segment, or drag a box / lasso over several)",
                  pn.Row(self.bc_find, pn.pane.HTML("<div class='cx-note' style='padding-top:8px'>then set:</div>",
                                                    width=60), self.bc_apply, self.bc_reset),
@@ -2004,7 +2053,8 @@ class App:
             card("Acoustic dispersion (click a point to show the mode in Modes)", self.ac_y, self.ac_fig))
         # the acoustic forms write into the input, so the YAML editor always shows what Run solves
         for w in (self.ac_mode, self.ac_q, self.ac_q0, self.ac_q1, self.ac_nq, self.ac_modes, self.ac_degree,
-                  self.ac_target, self.ac_fields, self.ac_nx, self.ac_ny):
+                  self.ac_target, self.ac_fields, self.ac_nx, self.ac_ny, self.ac_pml_on, self.ac_pml_shape,
+                  self.ac_pml_d, self.ac_pml_order, self.ac_pml_R, self.ac_pml_kt):
             w.param.watch(self._on_ac_forms, "value")
 
     def _ac_visibility(self) -> None:
@@ -2013,6 +2063,10 @@ class App:
         for w in (self.ac_q0, self.ac_q1, self.ac_nq):
             w.visible = not single
         self.ac_nx.disabled = self.ac_ny.disabled = not self.ac_fields.value
+        for w in (self.ac_pml_shape, self.ac_pml_d, self.ac_pml_order, self.ac_pml_R, self.ac_pml_kt):
+            w.disabled = not self.ac_pml_on.value
+        self.ac_target.name = ("Frequency target (GHz, required with a PML)" if self.ac_pml_on.value
+                               else "Frequency target (GHz, blank = lowest)")
 
     def _ac_set_sbs(self, event=None) -> None:
         if not self.ac_neff.value or not self.ac_wl.value:
@@ -2048,6 +2102,18 @@ class App:
             self.ac_modes.value = int(s.get("num_modes", 12))
             self.ac_degree.value = int((s.get("element") or {}).get("degree", 2))
             self.ac_target.value = s.get("frequency_target_GHz")
+            pml = (cfg.get("geometry") or {}).get("pml") or {}
+            self.ac_pml_on.value = bool(pml)
+            if pml:
+                self.ac_pml_shape.value = str(pml.get("shape", "rectangular")).lower()
+                self.ac_pml_d.value = float(pml.get("thickness", 2.0))
+                self.ac_pml_order.value = int(pml.get("order", 2))
+                r = f"{float(pml.get('reflection', 1e-8)):.0e}".replace("e-0", "e-")
+                if r not in self.ac_pml_R.options:
+                    self.ac_pml_R.options = [*PML_REFLECTIONS, r]
+                self.ac_pml_R.value = r
+                kt = pml.get("k_transverse", "auto")
+                self.ac_pml_kt.value = None if kt in (None, "auto") else float(kt)
             g = ((cfg.get("output") or {}).get("fields") or {}).get("grid")
             self.ac_fields.value = bool(g)
             if g:
@@ -2087,8 +2153,21 @@ class App:
             step = (b - a) / (n - 1)
             q = {"start": a, "stop": float(f"{a + (n - 1) * step:.12g}"), "step": float(f"{step:.12g}")}
         grid = (int(self.ac_nx.value), int(self.ac_ny.value)) if self.ac_fields.value else None
+        pml = None
+        if self.ac_pml_on.value:
+            pml = dict(((self.cfg.get("geometry") or {}).get("pml") or {}) if M.physics_of(self.cfg) == "acoustic" else {})
+            if pml.get("shape", "rectangular") != self.ac_pml_shape.value:
+                for k in ("sides", "center", "inner_radius"):
+                    pml.pop(k, None)
+            pml.update(shape=self.ac_pml_shape.value, thickness=float(self.ac_pml_d.value or 2.0),
+                       order=int(self.ac_pml_order.value), reflection=float(self.ac_pml_R.value))
+            if self.ac_pml_kt.value:
+                pml["k_transverse"] = float(self.ac_pml_kt.value)
+            else:
+                pml.pop("k_transverse", None)
         return M.acoustic_input(self.cfg, q, num_modes=int(self.ac_modes.value), degree=int(self.ac_degree.value),
-                                boundary=self._bc_input(), frequency_target_GHz=self.ac_target.value, grid=grid)
+                                boundary=self._bc_input(), frequency_target_GHz=self.ac_target.value, grid=grid,
+                                pml=pml)
 
     def _ac_start(self, event=None) -> None:
         if self.ac_job and self.ac_job.running:
@@ -2172,7 +2251,11 @@ class App:
               ("Family", row.get("family") or "-")]
         for k, lab, fmt in (("azimuthal_order", "azimuthal order", "{:.3f}"), ("phase_velocity_m_per_s", "v_p (m/s)", "{:.1f}"),
                             ("group_velocity_m_per_s", "v_g (m/s)", "{:.1f}"), ("axial_fraction", "axial |u_z|² fraction", "{:.3f}"),
-                            ("torsional_fraction", "torsional |u_θ|² fraction", "{:.3f}")):
+                            ("torsional_fraction", "torsional |u_θ|² fraction", "{:.3f}"),
+                            ("frequency_imag_GHz", "Im frequency (GHz)", "{:.4e}"),
+                            ("quality_factor", "quality factor", "{:.4g}"),
+                            ("loss_dB_per_cm", "leakage loss (dB/cm)", "{:.4g}"),
+                            ("pml_energy_fraction", "energy in the PML", "{:.3f}")):
             if row.get(k) is not None:
                 tl.append((lab, fmt.format(row[k])))
         self.ac_tiles.object = tiles_html(tl)

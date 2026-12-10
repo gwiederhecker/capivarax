@@ -17,8 +17,8 @@ K0 = (C S_t u, S_t v),  K1 = i (C S_z u, S_t v) - i (C S_t u, S_z v),  K2 = (C S
 
 with `(a, b) = int a . conj(b)` and `C` the full 6x6 lab-frame stiffness `M_R C_crystal M_R^T`
 (Bond matrix of the region's orientation). Nothing in the formulation assumes isotropy, so
-anisotropic and rotated crystals are already handled (checked by invariance tests, not yet against an
-external anisotropic benchmark). All blocks are Hermitian for real symmetric `C`: at fixed `q` this is
+anisotropic and rotated crystals are handled; validated against an exact hexagonal (CdS) rod and the
+Young's moduli of silicon rods along [100], [110], [111] (`validation/anisotropic_rod_acoustic.py`). All blocks are Hermitian for real symmetric `C`: at fixed `q` this is
 a generalised Hermitian eigenproblem in `Omega^2` (SLEPc EPS, Krylov-Schur, shift-and-invert, MUMPS).
 The same blocks are quadratic in `q` at fixed `Omega`, ready for a fixed-frequency driver like the optical PEP.
 
@@ -39,8 +39,35 @@ The same blocks are quadratic in `q` at fixed `Omega`, ready for a fixed-frequen
   rigid-body modes have `Omega = 0`). `solver.frequency_target_GHz` targets a window instead.
 * **Units.** Lengths and `q` in um and 1/um, `C` in Pa, `rho` in kg/m^3. Internally `C` and `rho`
   are scaled by their largest values.
-* Not yet: PML / leaky acoustic modes, twist (helicoidal elastic metric), symmetry planes, viscous
-  loss (`viscosity_voigt` is read but unused), photoelastic overlaps / Brillouin gain.
+* **PML / leaky modes.** `geometry.pml` (rectangular or circular, as for optics) stretches the
+  transverse coordinates of the elastic equations: `grad -> grad J^-1`, `dA -> det J dA` in all
+  blocks (the test function's derivatives carry `conj(J^-1)`, so the sesquilinear forms discretise
+  the stretched operator). The stretch does not depend on the frequency, so at fixed real `q` the
+  problem stays linear in `Omega^2`, now non-Hermitian (SLEPc GNHEP): leaky modes get a **complex
+  frequency at real q** (`Im Omega < 0`). Reported per mode: `frequency_imag_GHz`, `quality_factor
+  = Re/(-2 Im)`, `attenuation_per_m = -Im Omega / v_g` (amplitude), `loss_dB_per_cm`,
+  `pml_energy_fraction`; integrals (normalisation, fractions, azimuthal order) cover the physical
+  region only. `v_g` is Hellmann-Feynman with the left eigenvector (`K(q)^T = K(-q)`: the mirrored
+  mode `(u_x, u_y, -u_z)` when every stiffness is z-mirror symmetric, otherwise one extra solve at
+  `-q`). Why complex `Omega` rather than complex `q`: it keeps the fixed-wavenumber driver and a
+  linear eigenproblem; complex `q` at real `Omega` needs the fixed-frequency (quadratic in `q`)
+  driver, and the two agree through `Im q = -Im Omega / v_g` for `Q >> 1`.
+  The layer must lie in a solid (the cladding the modes leak into). Its strength `sigma0 = (m+1)
+  ln(1/R) / (2 k_t d)` uses the transverse wavenumber `k_t = sqrt((Omega_t/v)^2 - q^2)` of the
+  slowest bulk wave of the layer's solids that radiates at `solver.frequency_target_GHz` (required
+  with a PML), along x and y (Christoffel velocities): leaky modes radiate at grazing incidence, and
+  tuning for normal incidence (`k_t = Omega/v`) gives a 17 % loss error on the capillary benchmark.
+  Override with `geometry.pml.k_transverse` (1/um) or `strength`.
+  Benchmark: anti-resonant silica capillary in Si3N4 (`validation/capillary_acoustic_pml.py`,
+  `examples/capillary_acoustic_pml.yaml`), exact reference `capivarax.elastic_layers`.
+* **Exact layered reference** (`capivarax.elastic_layers`): concentric layers of transversely
+  isotropic solids (isotropic, or hexagonal with the c-axis on the axis), free or radiating outer
+  boundary, any azimuthal order; complex secant root polishing (`find_mode`).
+* **Pitfall:** some NumBAT files labelled isotropic are not (`Si3N4_2021_Steel`: `c44 = 108`,
+  `(c11 - c12)/2 = 119` GPa; `SiO2_2016_Smith` slightly; `Si_2016_Smith` is the cubic silicon tensor). The solver uses the full
+  tensor, so results differ from isotropic analytic formulas; the UI's Materials tab flags them.
+* Not yet: twist (helicoidal elastic metric), symmetry planes, viscous loss (`viscosity_voigt` is
+  read but unused), photoelastic overlaps / Brillouin gain, fixed-frequency (complex q) driver.
 
 ## Output
 Per `q` and mode (`results.json`, `acoustic_dispersion.csv`, `fields_q*_m*.npz` with `ux, uy, uz`):

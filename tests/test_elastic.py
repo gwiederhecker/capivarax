@@ -171,8 +171,8 @@ def test_runner_acoustic(tmp_path):
     assert len(d["acoustic_dispersion"]["frequency_GHz"]) == 8
     fz = np.load(tmp_path / "out" / md["field_file"])
     assert np.isnan(fz["ux"][0, 0]) and np.isfinite(fz["ux"][10, 10])
-    with pytest.raises(ValueError, match="does not support geometry.pml"):
-        cfg2 = dict(cfg, geometry=dict(cfg["geometry"], pml={"thickness": 0.1}))
+    with pytest.raises(ValueError, match="does not support geometry.twist"):
+        cfg2 = dict(cfg, geometry=dict(cfg["geometry"], twist={"period": 1000.0}))
         run(cfg2, write=False)
 
 

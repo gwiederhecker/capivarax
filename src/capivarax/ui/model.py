@@ -570,6 +570,7 @@ def backward_sbs_wavenumber(neff: float, wavelength_um: float) -> float:
 OPTICAL_KEYS = ("wavelength", "wavelengths", "dispersion")
 OPTICAL_GEOMETRY_KEYS = ("pml", "twist", "symmetry", "clip")
 ACOUSTIC_KEYS = ("wavenumber", "wavenumbers")
+ACOUSTIC_GEOMETRY_KEYS = ("pml",)  # each solver keeps its own PML (thickness and strength differ)
 DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "optical": {"wavelength": 1.55,
                 "solver": {"num_modes": 4, "element": {"family": "N1curl", "degree": 2}},
@@ -587,15 +588,16 @@ def physics_of(cfg: dict[str, Any]) -> str:
 
 def physics_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     """The part of ``cfg`` that belongs to its solver only (wavelengths or wavenumbers, solver,
-    output, and for optics the PML / twist / symmetry of the geometry), to be restored later."""
+    output, and the solver's own geometry keys: PML / twist / symmetry for optics, PML for
+    acoustics), to be restored later."""
     phys = physics_of(cfg)
     keys = OPTICAL_KEYS if phys == "optical" else ACOUSTIC_KEYS
     out: dict[str, Any] = {k: copy.deepcopy(cfg[k]) for k in (*keys, "solver", "output") if k in cfg}
-    if phys == "optical":
-        g = cfg.get("geometry") or {}
-        geo = {k: copy.deepcopy(g[k]) for k in OPTICAL_GEOMETRY_KEYS if k in g}
-        if geo:
-            out["geometry"] = geo
+    g = cfg.get("geometry") or {}
+    geo = {k: copy.deepcopy(g[k]) for k in (OPTICAL_GEOMETRY_KEYS if phys == "optical" else ACOUSTIC_GEOMETRY_KEYS)
+           if k in g}
+    if geo:
+        out["geometry"] = geo
     return out
 
 
@@ -634,10 +636,11 @@ def convert_physics(cfg: dict[str, Any], target: str, saved: dict[str, Any] | No
 
 def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, degree: int = 2,
                    boundary: Any = "free", frequency_target_GHz: float | None = None,
-                   grid: tuple[int, int] | None = (121, 121)) -> dict[str, Any]:
+                   grid: tuple[int, int] | None = (121, 121), pml: dict[str, Any] | None = None) -> dict[str, Any]:
     """An acoustic run from the current (optical) input: same name, materials and geometry, with
     ``physics: acoustic``, the wavenumber(s) and elastic solver settings.  Optical-only keys
-    (wavelength, dispersion, PML, twist, symmetry, Nedelec element) are dropped."""
+    (wavelength, dispersion, twist, symmetry, Nedelec element, the optical PML) are dropped;
+    ``pml`` (a ``geometry.pml`` block) adds the acoustic PML."""
     name = str(cfg.get("name") or "run")
     out: dict[str, Any] = {"name": name if cfg.get("physics") == "acoustic" else f"{name} (acoustic)",
                            "physics": "acoustic"}
@@ -646,6 +649,8 @@ def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, de
     g = copy.deepcopy(cfg.get("geometry") or {})
     for k in ("pml", "twist", "symmetry", "clip"):
         g.pop(k, None)
+    if pml:
+        g["pml"] = copy.deepcopy(pml)
     out["geometry"] = g
     out["wavenumber"] = wavenumber
     acoustic = physics_of(cfg) == "acoustic"
@@ -700,6 +705,9 @@ class AcousticResults:
                     "axial_fraction": m.get("axial_fraction"), "torsional_fraction": m.get("torsional_fraction"),
                     "residual": m.get("residual"), "field_file": m.get("field_file"),
                 })
+                if "frequency_imag_GHz" in m:  # PML: leaky modes
+                    rows[-1].update({k: m.get(k) for k in ("frequency_imag_GHz", "quality_factor", "loss_dB_per_cm",
+                                                           "pml_energy_fraction")})
         return rows
 
     def summary(self) -> str:
@@ -714,6 +722,11 @@ class AcousticResults:
         sv = self.data.get("solver", {})
         if sv.get("void_regions"):
             parts.append("void (traction-free): " + ", ".join(sv["void_regions"]))
+        if sv.get("pml"):
+            pm = sv["pml"]
+            kt = pm.get("k_transverse_used_per_um")
+            parts.append(f"PML {pm.get('shape', '')} {pm.get('thickness_um', '?')} µm"
+                         + (f", k_t = {kt:.3g} /µm" if kt else "") + " (leaky modes: complex frequency)")
         if "elapsed_s" in self.data:
             parts.append(f"{self.data['elapsed_s']:.1f} s")
         return " · ".join(parts)

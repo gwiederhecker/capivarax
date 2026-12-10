@@ -47,7 +47,10 @@ def main(argv: list[str] | None = None) -> int:
                 for md in s["modes"]:
                     print(f"q={s['wavenumber_per_um']:.6g}/um mode {md['index']}: f={md['frequency_GHz']:.6f} GHz"
                           f"  v_p={md['phase_velocity_m_per_s']:.1f}  v_g={md['group_velocity_m_per_s']:.1f} m/s"
-                          f"  n={md['azimuthal_order']:.2f} ({md['family']})")
+                          f"  n={md['azimuthal_order']:.2f} ({md['family']})"
+                          + (f"  Im f={md['frequency_imag_GHz']:.4e} GHz  Q={md['quality_factor']:.4g}"
+                             f"  loss={md['loss_dB_per_cm']:.4g} dB/cm  PML {md['pml_energy_fraction']:.3f}"
+                             if "frequency_imag_GHz" in md else ""))
             return 0
         for s in res["solves"]:
             key = f"wl={s['wavelength_um']}" if "wavelength_um" in s else f"beta={s['beta_per_um']}"
