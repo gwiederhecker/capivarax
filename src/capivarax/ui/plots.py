@@ -503,16 +503,18 @@ def dispersion_figure(series: dict[str, dict[str, np.ndarray]], y: str, x: str =
         xv, yv = d[x], d[y]
         o = np.argsort(xv)
         name = b if not b.isdigit() else f"mode {b}"
-        fig.add_trace(go.Scatter(x=xv[o], y=yv[o], mode="lines+markers", name=name,
+        # customdata per point: [solve, mode, tracked, wavelength], so a click can find the point's fields
+        nan = np.full(len(xv), np.nan)
+        cd = np.column_stack([d.get("_solve", nan), d.get("_mode", nan), d.get("_tracked", nan),
+                              d.get("wavelength_um", nan)])[o]
+        hx = ("f = %{x:.4f} THz (λ = %{customdata[3]:.5f} µm)" if x == "frequency_THz" else "λ = %{x:.5f} µm")
+        fig.add_trace(go.Scatter(x=xv[o], y=yv[o], mode="lines+markers", name=name, customdata=cd,
+                                 hovertemplate=hx + "<br>%{y:.6g}<extra>" + name + "</extra>",
                                  line=dict(color=PALETTE[i % len(PALETTE)]), marker=dict(size=5)))
     if y in ("beta2_ps2_per_km", "D_ps_per_nm_km", "beta3_ps3_per_km", "beta4_ps4_per_km"):
         fig.add_hline(y=0, line=dict(color="grey", width=1, dash="dot"))
     fig.update_xaxes(title=label(x))
     fig.update_yaxes(title=label(y))
-    if x == "frequency_THz":  # secondary wavelength ticks on top would need a second axis; keep a hint in hover
-        fig.update_traces(hovertemplate="f=%{x:.4f} THz (λ=%{customdata:.5f} µm)<br>%{y:.6g}<extra></extra>")
-        for tr in fig.data:
-            tr.customdata = C_UM_THZ / np.asarray(tr.x)
     return _layout(fig, title, height=480)
 
 
