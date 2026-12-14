@@ -532,7 +532,11 @@
           ],
           "properties": {
             "grid": {
-              "type": "array",
+              "type": [
+                "array",
+                "null"
+              ],
+              "description": "Also sample on a regular nx x ny grid (fields_*.npz); null: native FEM file only.",
               "items": {
                 "type": "integer",
                 "minimum": 2
@@ -543,6 +547,10 @@
             "mesh": {
               "type": "boolean",
               "description": "Also store the fields on the FEM triangulation (default true), for exact colour maps."
+            },
+            "fem": {
+              "type": "boolean",
+              "description": "Write the native FEM field (fem_*.npz: nodes, triangles, nodal values; default true)."
             }
           }
         }

@@ -336,6 +336,17 @@ class Results:
         fn = md.get("field_file") if md else None
         return os.path.join(self.dir, fn) if fn else None
 
+    def fem_file(self, solve: int, mode: int) -> str | None:
+        """Native FEM field file (``fem_*.npz``, :mod:`capivarax.femfield`) of a table row, if written."""
+        if not self.solves and self.is_dispersion_run():
+            files = self.dispersion.get("fem_files") or []
+            fn = files[solve] if solve < len(files) else None
+        else:
+            md = self._mode(solve, mode)
+            fn = md.get("fem_file") if md else None
+        p = os.path.join(self.dir, fn) if fn else None
+        return p if p and os.path.exists(p) else None
+
     @property
     def symmetry(self) -> dict[str, Any] | None:
         s = self.data.get("symmetry")
@@ -704,6 +715,7 @@ class AcousticResults:
                     "group_velocity_m_per_s": m.get("group_velocity_m_per_s"),
                     "axial_fraction": m.get("axial_fraction"), "torsional_fraction": m.get("torsional_fraction"),
                     "residual": m.get("residual"), "field_file": m.get("field_file"),
+                    "fem_file": m.get("fem_file"),
                 })
                 if "frequency_imag_GHz" in m:  # PML: leaky modes
                     rows[-1].update({k: m.get(k) for k in ("frequency_imag_GHz", "quality_factor", "loss_dB_per_cm",
@@ -730,6 +742,12 @@ class AcousticResults:
         if "elapsed_s" in self.data:
             parts.append(f"{self.data['elapsed_s']:.1f} s")
         return " · ".join(parts)
+
+    def fem_file(self, row: dict[str, Any]) -> str | None:
+        """Native FEM field file (``fem_*.npz``) of a row, if written."""
+        fn = row.get("fem_file")
+        p = os.path.join(self.dir, fn) if fn else None
+        return p if p and os.path.exists(p) else None
 
     def fields(self, row: dict[str, Any]) -> dict[str, np.ndarray] | None:
         fn = row.get("field_file")

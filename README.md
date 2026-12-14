@@ -116,6 +116,7 @@ res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"
 * `docs/materials.md`: material file format, dispersion models, NumBAT data and export, provenance.
 * `docs/formulation.md`: weak form, drivers, boundary handling, group index, extension to twist/PML.
 * `docs/dispersion.md`: GVD, D_int and gamma: method, input, output, validation.
+* `docs/fem_fields.md`: saved mode fields in native FEM form (`fem_*.npz`: nodes, triangles, nodal values) and how to read, evaluate and integrate them.
 * `docs/twist.md`: helically twisted guides (helicoidal coordinates), angular momentum, PCF example.
 * `docs/validation.md`: what is validated, to what accuracy, and what is not.
 
