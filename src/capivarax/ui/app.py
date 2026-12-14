@@ -523,6 +523,22 @@ class App:
             return
         self._set_cfg(cfg, source="file")
 
+    def _fem_download(self):
+        """The native FEM field file of the selected optical mode (``fem_*.npz``)."""
+        p = getattr(self, "_fem_row", None)
+        if not p:
+            return None
+        self.f_save.filename = os.path.basename(p)
+        return p
+
+    def _ac_fem_download(self):
+        """The native FEM displacement file of the selected acoustic mode (``fem_*.npz``)."""
+        p = getattr(self, "_ac_fem_row", None)
+        if not p:
+            return None
+        self.ac_save.filename = os.path.basename(p)
+        return p
+
     def _download_input(self):
         name = M._SAFE.sub("_", str(self.cfg.get("name") or "input")).strip("_") or "input"
         self.download.filename = f"{name}.yaml"
@@ -960,7 +976,8 @@ class App:
         self.so_target = pn.widgets.FloatInput(name="n target (blank = max index)", value=None, step=0.01, width=200)
         self.so_bc = pn.widgets.Select(name="Outer boundary", options=["pec", "pmc"], width=120)
         self.so_ng = pn.widgets.Checkbox(name="Group index per mode", value=True)
-        self.so_fields = pn.widgets.Checkbox(name="Save sampled fields (every wavelength and every sweep point)", value=True)
+        self.so_fields = pn.widgets.Checkbox(name="Save fields: native FEM file + grid samples (every wavelength and sweep point)",
+                                          value=True)
         self.so_nx = pn.widgets.IntInput(name="Field grid nx", value=161, start=2, width=110)
         self.so_ny = pn.widgets.IntInput(name="ny", value=101, start=2, width=110)
         self._form_widgets = [self.sw_mode, self.sw_wl, self.sw_start, self.sw_stop, self.sw_n, self.sw_spacing, self.sw_disp,
@@ -1395,6 +1412,12 @@ class App:
                   self.f_norm, self.f_smooth, self.f_on, self.f_flat, self.f_outline, self.f_arrows, self.f_stride, self.f_unfold, *self.f_win,
                   self.f_cuts, self.f_cx, self.f_cy, self.f_comp):
             w.param.watch(lambda e: self._show_field(), "value")
+        self.f_save = pn.widgets.FileDownload(callback=self._fem_download, filename="fem_field.npz", embed=False,
+                                              label="Save field (FEM triangles, .npz)", button_type="primary",
+                                              width=260, disabled=True)
+        self.f_save_note = note("Nodes, triangles and nodal values of E and Z₀H at the element order, so the "
+                                "field keeps its FEM interpolation. Read with <code>capivarax.femfield.load</code> "
+                                "(NumPy only); format in <code>docs/fem_fields.md</code>.")
         self.field_pane = pn.pane.Plotly(height=560)
         self.cuts_pane = pn.pane.Plotly(height=280)
         self.comp_pane = pn.pane.Plotly(height=330)
@@ -1420,7 +1443,8 @@ class App:
                    card("Discretisation and solver", self.res_info, width=400, sizing_mode="fixed")),
             self.mode_tiles,
             pn.Row(controls,
-                   pn.Column(card("Field", self.field_msg, self.field_pane, self.field_stats),
+                   pn.Column(card("Field", self.field_msg, self.field_pane, self.field_stats,
+                                  pn.Row(self.f_save, self.f_save_note)),
                              card("Line cuts", self.cuts_pane), card("Components", self.comp_pane),
                              card("Region tensors of this solve", self.region_eps))))
 
@@ -1528,7 +1552,7 @@ class App:
         first = [c for c in ("solve", "mode", "wavelength_um", "neff", "neff_imag", "neff_lab_estimate",
                              "angular_momentum_jz", "circular_polarisation", "group_index", "te_fraction",
                              "loss_dB_per_cm", "effective_area_um2", "beta2_ps2_per_km", "D_ps_per_nm_km") if c in df]
-        drop = [c for c in df.columns if c in ("field_file",)]
+        drop = [c for c in df.columns if c in ("field_file", "fem_file")]
         df = df[first + [c for c in df.columns if c not in first and c not in drop]]
         self._syncing = True
         try:
@@ -1610,6 +1634,10 @@ class App:
                              f"diag ε<sub>lab</sub> = {', '.join(f'{v.real:.5f}' for v in np.diag(e))}"
                              + (f", off-diagonal max {off:.2e}" if off > 1e-12 else ""))
             self.region_eps.object = "\n\n".join(lines)
+        self._fem_row = r.fem_file(si, mi)
+        self.f_save.disabled = self._fem_row is None
+        self.f_save.label = ("Save field (FEM triangles, .npz)" if self._fem_row
+                             else "No FEM field file for this mode (run again)")
         unfold = bool(self.f_unfold.value)
         f = r.fields(si, mi, unfold=unfold)
         if f is None:
@@ -1938,7 +1966,7 @@ class App:
         self.ac_pml_order = pn.widgets.IntInput(name="Profile order", value=2, start=0, end=6, width=110)
         self.ac_pml_R = pn.widgets.Select(name="Target reflection", options=PML_REFLECTIONS, value="1e-8", width=130)
         self.ac_pml_kt = pn.widgets.FloatInput(name="k_t (1/µm, blank = auto)", value=None, step=0.1, width=170)
-        self.ac_fields = pn.widgets.Checkbox(name="Save displacement fields", value=True)
+        self.ac_fields = pn.widgets.Checkbox(name="Save displacement fields: native FEM file + grid samples", value=True)
         self.ac_nx = pn.widgets.IntInput(name="grid nx", value=121, start=2, width=100)
         self.ac_ny = pn.widgets.IntInput(name="ny", value=121, start=2, width=100)
         self.ac_run = pn.widgets.Button(name="Run acoustic modes", button_type="success", width=190, height=40)
@@ -1970,6 +1998,9 @@ class App:
         self.ac_table = pn.widgets.Tabulator(pd.DataFrame(), height=300, show_index=False, disabled=True,
                                              selectable=1, pagination=None, layout="fit_data_table")
         self.ac_table.param.watch(lambda e: self._ac_show_mode(), "selection")
+        self.ac_save = pn.widgets.FileDownload(callback=self._ac_fem_download, filename="fem_displacement.npz",
+                                               embed=False, label="Save displacement (FEM triangles, .npz)",
+                                               button_type="primary", width=300, disabled=True)
         self.ac_qty = pn.widgets.Select(name="Show", options=["|u|", "|u_t|", "|u_z|", "Re u_x", "Re u_y", "Re u_z"],
                                         width=130)
         self.ac_arrows = pn.widgets.Checkbox(name="In-plane displacement arrows", value=True, align="end")
@@ -2048,7 +2079,10 @@ class App:
         self.tab_ac_modes = pn.Column(
             card("Results", pn.Row(self.ac_res_select, ac_refresh), self.ac_summary),
             pn.Row(card("Modes (click a row)", self.ac_table),
-                   card("Displacement", pn.Row(self.ac_qty, self.ac_arrows, self.ac_flat), self.ac_tiles, self.ac_field)))
+                   card("Displacement", pn.Row(self.ac_qty, self.ac_arrows, self.ac_flat), self.ac_tiles, self.ac_field,
+                        pn.Row(self.ac_save, note("Nodes, triangles and nodal values of u in the solver's own Lagrange "
+                                                  "space (exact). Read with <code>capivarax.femfield.load</code>; "
+                                                  "format in <code>docs/fem_fields.md</code>.")))))
         self.tab_ac_dispersion = pn.Column(
             card("Acoustic dispersion (click a point to show the mode in Modes)", self.ac_y, self.ac_fig))
         # the acoustic forms write into the input, so the YAML editor always shows what Run solves
@@ -2222,7 +2256,7 @@ class App:
         r = self.ac_results  # the input (and its boundary conditions) is not changed by viewing results
         self.ac_rows = r.rows()
         self.ac_summary.object = r.summary() + f"\n\n`{r.path}`"
-        df = pd.DataFrame(self.ac_rows).drop(columns=["field_file", "solve"], errors="ignore")
+        df = pd.DataFrame(self.ac_rows).drop(columns=["field_file", "fem_file", "solve"], errors="ignore")
         self._syncing = True
         try:
             self.ac_table.value = df
@@ -2259,6 +2293,10 @@ class App:
             if row.get(k) is not None:
                 tl.append((lab, fmt.format(row[k])))
         self.ac_tiles.object = tiles_html(tl)
+        self._ac_fem_row = self.ac_results.fem_file(row)
+        self.ac_save.disabled = self._ac_fem_row is None
+        self.ac_save.label = ("Save displacement (FEM triangles, .npz)" if self._ac_fem_row
+                              else "No FEM field file for this mode (run again)")
         f = self.ac_results.fields(row)
         v = M.mesh_view(f)
         if f is None:
