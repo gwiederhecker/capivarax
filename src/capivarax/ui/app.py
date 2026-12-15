@@ -34,6 +34,7 @@ from . import expr as X
 from . import model as M
 from . import plots as P
 from . import sweeps as S
+from .contextclick import ContextClickPlot
 
 # Columns with a fixed width but content-driven height are intended; silence Bokeh's W-1005 about them.
 from bokeh.core.validation import silence  # noqa: E402
@@ -1412,6 +1413,9 @@ class App:
                   self.f_norm, self.f_smooth, self.f_on, self.f_flat, self.f_outline, self.f_arrows, self.f_stride, self.f_unfold, *self.f_win,
                   self.f_cuts, self.f_cx, self.f_cy, self.f_comp):
             w.param.watch(lambda e: self._show_field(), "value")
+        for w in (self.f_expr, self.f_part, self.f_cmap, self.f_scale, self.f_min, self.f_max, self.f_floor, self.f_sym,
+                  self.f_norm, self.f_flat, self.f_outline, self.f_unfold, *self.f_win):
+            w.param.watch(lambda e: self._refresh_insets(), "value")  # dispersion insets borrow these settings
         self.f_save = pn.widgets.FileDownload(callback=self._fem_download, filename="fem_field.npz", embed=False,
                                               label="Save field (FEM triangles, .npz)", button_type="primary",
                                               width=260, disabled=True)
@@ -1753,6 +1757,24 @@ class App:
             w.param.watch(lambda e: self._plot_dispersion(), "value")
         self.d_fig1 = pn.pane.Plotly(height=470)
         self.d_fig2 = pn.pane.Plotly(height=470)
+        # right-click a point: a small mode-profile inset, drawn with the Modes tab's plot settings
+        self._insets: list[dict[str, Any]] = []
+        self._inset_cache: dict[tuple, Any] = {}
+        self.d_wrap = []
+        for fig in (self.d_fig1, self.d_fig2):
+            ins = {"title": pn.pane.HTML("", margin=(0, 26, 0, 4), styles={"font-size": "12px"}),
+                   "msg": pn.pane.HTML("", margin=(2, 4), visible=False, styles={"font-size": "12px"}),
+                   "pane": pn.pane.Plotly(height=300, width=364, visible=False, margin=0,
+                                          config={"displayModeBar": False}),
+                   "point": None}
+            ins["box"] = pn.Column(ins["title"], ins["msg"], ins["pane"], width=368, margin=0)
+            wrap = ContextClickPlot(plot=fig, inset=ins["box"], inset_width=380, sizing_mode="stretch_width",
+                                    on_point=lambda msg, i=len(self._insets): self._on_dispersion_point(i, msg))
+            ins["wrap"] = wrap
+            self._insets.append(ins)
+            self.d_wrap.append(wrap)
+        self.d_hint = note("Right-click a point to see its mode profile, drawn with the plot settings of the "
+                           "<b>Modes</b> tab (quantity, part, colour map and scale, view).", visible=False)
         self.d_dint = pn.pane.Plotly(height=470)
         self.d_dint_card = card("Integrated dispersion of the resonator", self.d_dint, visible=False)
         self.d_note = pn.pane.Markdown("Load results from a wavelength sweep to see dispersion curves.")
@@ -1760,8 +1782,8 @@ class App:
                                              width=160, align="end")
         self.tab_dispersion = pn.Column(
             card("Curves of the loaded results", pn.Row(self.d_x, self.d_y1, self.d_y2, self.d_csv), self.d_branches,
-                 self.d_note),
-            pn.Row(card("", self.d_fig1), card("", self.d_fig2)), self.d_dint_card)
+                 self.d_note, self.d_hint),
+            pn.Row(card("", self.d_wrap[0]), card("", self.d_wrap[1])), self.d_dint_card)
 
     def _update_dispersion(self) -> None:
         r = self.results
@@ -1788,6 +1810,11 @@ class App:
                                   "crossings. Enable *Track one mode and compute dispersion* for β₂, D and γ.")
         else:
             self.d_note.object = "Single wavelength: run a wavelength sweep to see dispersion curves."
+        self._inset_cache.clear()
+        for ins in self._insets:
+            ins["point"] = None
+            ins["wrap"].open = False
+        self.d_hint.visible = self._any_saved_fields()
         res = r.resonator()
         self.d_dint_card.visible = res is not None
         if res is not None:
@@ -1804,12 +1831,111 @@ class App:
         if self.d_y2.value:
             self.d_fig2.object = P.dispersion_figure(ser, self.d_y2.value, self.d_x.value, br)
 
+    def _any_saved_fields(self) -> bool:
+        r = self.results
+        if r is None:
+            return False
+        d = r.dispersion or {}
+        if any(d.get(k) for k in ("fem_files", "field_files")):
+            return True
+        return any(md.get("fem_file") or md.get("field_file") for s in r.solves for md in s.get("modes", []))
+
+    def _on_dispersion_point(self, which: int, msg: dict[str, Any]) -> None:
+        """Right-click on a dispersion point: open the inset of that plot for the point's mode."""
+        pt = next((p for p in msg.get("points", []) if isinstance(p.get("customdata"), list)
+                   and len(p["customdata"]) >= 3 and p["customdata"][0] is not None), None)
+        if pt is None:
+            return
+        cd = pt["customdata"]
+        self._insets[which]["point"] = {"solve": int(cd[0]), "mode": int(cd[1]), "tracked": bool(cd[2]),
+                                        "wavelength_um": cd[3] if len(cd) > 3 else None,
+                                        "branch": pt.get("name") or "", "y": pt.get("y")}
+        self._show_inset(which)
+        self._insets[which]["wrap"].open = True
+
+    def _refresh_insets(self) -> None:
+        for i, ins in enumerate(self._insets):
+            if ins["point"] is not None and ins["wrap"].open:
+                self._show_inset(i)
+
+    def _inset_message(self, ins: dict[str, Any], text: str) -> None:
+        ins["msg"].object = f"<div class='cx-note'>{text}</div>"
+        ins["msg"].visible = True
+        ins["pane"].visible = False
+        ins["pane"].object = None
+
+    def _show_inset(self, which: int) -> None:
+        ins, r = self._insets[which], self.results
+        p = ins["point"]
+        if r is None or p is None:
+            return
+        wl = p.get("wavelength_um")
+        ylab = self.d_y1.value if which == 0 else self.d_y2.value
+        yv = p.get("y")
+        ins["title"].object = (f"<b>{html.escape(p['branch'])}</b> · λ = {wl:.5g} µm"
+                               + (f" · {P.LABELS.get(ylab) or html.escape(str(ylab))} = {yv:.6g}" if isinstance(yv, (int, float)) else "")
+                               if isinstance(wl, (int, float)) else f"<b>{html.escape(p['branch'])}</b>")
+        unfold = bool(self.f_unfold.value)
+        key = (r.path, p["solve"], p["mode"], p["tracked"], unfold)
+        if key not in self._inset_cache:
+            try:
+                self._inset_cache[key] = r.point_view(p["solve"], p["mode"], p["tracked"], unfold=unfold)
+            except Exception as e:  # noqa: BLE001
+                self._inset_cache[key] = f"Could not read the field file: {type(e).__name__}: {e}"
+        v = self._inset_cache[key]
+        if isinstance(v, str):
+            self._inset_message(ins, html.escape(v))
+            return
+        if v is None:
+            fem, grid = r.point_files(p["solve"], p["mode"], p["tracked"])
+            self._inset_message(ins, "Fields were not saved for this point." if not grid else
+                                "Only a sampled grid without the FEM mesh was saved for this point; open it in "
+                                "the <b>Modes</b> tab.")
+            return
+        expression = (self.f_expr.value or "").strip() or "E2"
+        if re.search(r"\b[A-Za-z]\w*_b\b", expression):
+            self._inset_message(ins, f"The Modes tab expression <code>{html.escape(expression)}</code> uses a second "
+                                     "mode (_b), which the inset cannot show.")
+            return
+        try:
+            z = X.evaluate(expression, v)
+        except Exception as e:  # noqa: BLE001
+            self._inset_message(ins, f"Expression <code>{html.escape(expression)}</code>: {html.escape(str(e))}")
+            return
+        label = expression if len(expression) <= 20 else expression[:17] + "…"
+        part = self.f_part.value
+        is_complex = np.iscomplexobj(z) and np.abs(np.imag(z)).max() > 1e-14 * max(np.abs(z).max(), 1e-300)
+        if is_complex:
+            z = PART_FUN[part](z)
+            label = {"aligned": "Re", "abs": "abs", "real": "Re", "imag": "Im", "phase": "arg"}[part] + f"({label})"
+        cmap = None if self.f_cmap.value == "auto" else self.f_cmap.value
+        if cmap is None and is_complex and part == "phase":
+            cmap = "Twilight"
+        win = tuple(w.value for w in self.f_win)
+        try:
+            fig = P.mesh_map_figure(
+                v, np.real(z).astype(float), label=label, cmap=cmap, scale=self.f_scale.value, zmin=self.f_min.value,
+                zmax=self.f_max.value, symmetric=bool(self.f_sym.value), normalise=bool(self.f_norm.value),
+                db_floor=float(self.f_floor.value or -40.0), flat=bool(self.f_flat.value),
+                outlines=bool(self.f_outline.value), window=win if any(w is not None for w in win) else None,
+                height=300)
+        except Exception as e:  # noqa: BLE001
+            self._inset_message(ins, f"Plot: {html.escape(type(e).__name__)}: {html.escape(str(e))}")
+            return
+        fig.update_layout(margin=dict(l=2, r=2, t=2, b=2), showlegend=False,
+                          scene=dict(xaxis=dict(title_text="", showticklabels=False),
+                                     yaxis=dict(title_text="", showticklabels=False)))  # a quick look: no ticks
+        fig.update_traces(selector=dict(type="mesh3d"), colorbar=dict(thickness=10, len=0.85, title=dict(font=dict(size=11))))
+        ins["msg"].visible = False
+        ins["pane"].object = fig
+        ins["pane"].visible = True
+
     def _dispersion_csv(self):
         if self.results is None:
             return io.StringIO("")
         frames = []
         for b, d in self.results.series().items():
-            df = pd.DataFrame({k: v for k, v in d.items() if len(v) == len(d["wavelength_um"])})
+            df = pd.DataFrame({k: v for k, v in d.items() if len(v) == len(d["wavelength_um"]) and k not in M.POINT_ID_KEYS})
             df.insert(0, "branch", b)
             frames.append(df)
         return io.StringIO(pd.concat(frames).to_csv(index=False) if frames else "")

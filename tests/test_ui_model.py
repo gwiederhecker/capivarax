@@ -148,3 +148,37 @@ def test_app_builds(tmp_path):
     ridge = M.region_list(a.cfg)[-1]
     assert ridge["orientation"] == {"sequence": ["x-cut-y-prop", {"axis_angle": {"axis": "y", "angle_deg": 30.0}}]}
     assert "orientation" in a.editor.value and "angle_deg: 30.0" in a.editor.value
+
+
+def test_dispersion_points_carry_ids_and_fem_view(tmp_path):
+    """Dispersion points know their (solve, mode); their FEM file becomes a mesh view for the inset."""
+    import json
+
+    from capivarax.ui import model as M
+    from capivarax.ui import plots as P
+
+    # a P1 "FEM" file on two triangles: Ex = x, so the refined view can be checked exactly
+    np.savez(tmp_path / "fem_a.npz", format="capivarax-fem/1", kind="optical", fields=np.array(["E", "H"]), degree=1,
+             continuous=True, ref_points=np.array([[0, 0], [1, 0], [0, 1]], float),
+             x=np.array([0.0, 1, 0, 1]), y=np.array([0.0, 0, 1, 1]), cells=np.array([[0, 1, 2], [1, 3, 2]]),
+             cell_tag=np.array([1, 2]), mesh_nodes=np.array([[0.0, 0], [1, 0], [0, 1], [1, 1]]),
+             mesh_cells=np.array([[0, 1, 2], [1, 3, 2]]), meta="{}",
+             **{k: (np.array([0.0, 1, 0, 1]) if k == "Ex" else np.zeros(4)).astype(complex)
+                for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")})
+    res = {"solves": [{"wavelength_um": 1.5, "modes": [{"index": 0, "neff": [1.5, 0], "fem_file": "fem_a.npz"},
+                                                       {"index": 1, "neff": [1.4, 0]}]},
+                      {"wavelength_um": 1.6, "modes": [{"index": 0, "neff": [1.45, 0]}]}]}
+    (tmp_path / "results.json").write_text(json.dumps(res))
+    r = M.Results(str(tmp_path / "results.json"))
+    s = r.series()
+    assert list(s["0"]["_solve"]) == [0, 1] and list(s["1"]["_mode"]) == [1]
+    assert "_solve" not in r.quantities()
+    cd = P.dispersion_figure(s, "neff").data[0].customdata
+    assert cd[0][:3].tolist() == [0, 0, 0]
+    assert r.point_files(0, 0)[0].endswith("fem_a.npz") and r.point_files(1, 0) == (None, None)
+    assert r.point_view(1, 0) is None
+    v = r.point_view(0, 0)
+    assert np.allclose(v["Ex"].real, v["x"]) and len(v["edges"]) == 5  # 4 outer sides + the region interface
+    sym = {"planes": {"x": "pec"}, "center": [0.0, 0.0], "factor": 2}
+    vm = M.fem_view(str(tmp_path / "fem_a.npz"), sym)
+    assert len(vm["x"]) == 2 * len(v["x"]) and np.allclose(vm["Ex"].real, np.abs(vm["x"]))  # Ex even for a PEC x-wall

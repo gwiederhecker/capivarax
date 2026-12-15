@@ -436,7 +436,7 @@ class Results:
         key = self.branch_key()
         acc: dict[str, dict[str, list[float]]] = {}
         qty_keys: set[str] = set()
-        for s in self.solves:
+        for si, s in enumerate(self.solves):
             wl = s.get("wavelength_um")
             for i, md in enumerate(s.get("modes", [])):
                 w = md.get("wavelength_um", wl)
@@ -446,16 +446,18 @@ class Results:
                 for k, v in md.items():
                     if k not in _NOT_QUANTITIES and _real(v) is not None:
                         qty_keys.add(k)
-                acc.setdefault(b, {"_rows": []})["_rows"].append((float(w), md))
+                acc.setdefault(b, {"_rows": []})["_rows"].append((float(w), md, si, md.get("index", i)))
         out: dict[str, dict[str, np.ndarray]] = {}
         for b, d in acc.items():
             rows = sorted(d["_rows"], key=lambda t: t[0])
-            arr = {"wavelength_um": np.array([w for w, _ in rows])}
+            arr = {"wavelength_um": np.array([t[0] for t in rows])}
             for k in sorted(qty_keys):
-                arr[k] = np.array([(_real(md.get(k)) if _real(md.get(k)) is not None else np.nan) for _, md in rows])
+                arr[k] = np.array([(_real(t[1].get(k)) if _real(t[1].get(k)) is not None else np.nan) for t in rows])
             if "neff" in qty_keys:
-                arr["neff_imag"] = np.array([md["neff"][1] if isinstance(md.get("neff"), (list, tuple)) else np.nan for _, md in rows])
+                arr["neff_imag"] = np.array([t[1]["neff"][1] if isinstance(t[1].get("neff"), (list, tuple)) else np.nan
+                                             for t in rows])
             arr["frequency_THz"] = C_UM_THZ / arr["wavelength_um"]
+            arr.update(_point_ids([t[2] for t in rows], [t[3] for t in rows], tracked=False))
             out[b] = arr
         disp = self.data.get("dispersion")
         if isinstance(disp, dict) and isinstance(disp.get("table"), dict):
@@ -470,6 +472,8 @@ class Results:
                     tab[k] = a
             if "wavelength_um" in tab:
                 tab.setdefault("frequency_THz", C_UM_THZ / tab["wavelength_um"])
+                n = len(tab["wavelength_um"])
+                tab.update(_point_ids(range(n), [int(disp.get("track_mode", 0))] * n, tracked=True))
                 out[f"tracked mode {disp.get('track_mode', 0)}"] = tab
         return dict(sorted(out.items(), key=lambda kv: (len(kv[0]), kv[0])))
 
@@ -477,11 +481,46 @@ class Results:
         """Plot quantities available in this result, most useful first."""
         keys: set[str] = set()
         for d in self.series().values():
-            keys.update(k for k, a in d.items() if k not in ("wavelength_um", "frequency_THz") and np.isfinite(a).any())
+            keys.update(k for k, a in d.items() if k not in ("wavelength_um", "frequency_THz", *POINT_ID_KEYS)
+                        and np.isfinite(a).any())
         first = [k for k in ("neff", "group_index", "beta2_ps2_per_km", "D_ps_per_nm_km", "beta3_ps3_per_km",
                              "beta4_ps4_per_km", "gamma_per_W_per_m", "loss_dB_per_cm", "effective_area_um2",
                              "te_fraction", "overlap_with_previous") if k in keys]
         return first + sorted(keys - set(first) - {"omega_rad_per_s"})
+
+    def point_files(self, solve: int, mode: int, tracked: bool = False) -> tuple[str | None, str | None]:
+        """``(fem_file, grid_file)`` of a point of :meth:`series` (its ``_solve``, ``_mode``, ``_tracked``),
+        each ``None`` when it was not saved.  Tracked points index ``dispersion.fem_files`` / ``field_files``."""
+        if tracked:
+            d = self.dispersion or {}
+            out = []
+            for key in ("fem_files", "field_files"):
+                files = d.get(key) or []
+                fn = files[solve] if 0 <= solve < len(files) else None
+                p = os.path.join(self.dir, fn) if fn else None
+                out.append(p if p and os.path.exists(p) else None)
+            return out[0], out[1]
+        if not self.solves:
+            return None, None
+        ff = self.field_file(solve, mode)
+        return self.fem_file(solve, mode), (ff if ff and os.path.exists(ff) else None)
+
+    def point_view(self, solve: int, mode: int, tracked: bool = False, unfold: bool = True,
+                   level: int | None = None) -> dict[str, np.ndarray] | None:
+        """Mesh view (as :func:`mesh_view`) of a dispersion point, from its native FEM file when
+        there is one (:func:`fem_view`), else from the triangulation copy in its grid file."""
+        fem, grid = self.point_files(solve, mode, tracked)
+        sym = self.symmetry if unfold else None
+        if fem:
+            return fem_view(fem, sym, level)
+        if grid:
+            f = load_fields(grid)
+            if sym:
+                from ..symmetry import unfold as _unfold
+
+                f = _unfold(f, sym)
+            return mesh_view(f)
+        return None
 
     @property
     def dispersion(self) -> dict[str, Any] | None:
@@ -518,6 +557,58 @@ def dof_estimate(num_vertices: int, num_cells: int, family: str = "N1curl", degr
 def load_fields(path: str) -> dict[str, np.ndarray]:
     with np.load(path, allow_pickle=False) as d:
         return {k: d[k] for k in d.files}
+
+
+#: per-point identifiers that :meth:`Results.series` adds to every branch (not plot quantities)
+POINT_ID_KEYS = ("_solve", "_mode", "_tracked")
+
+
+def _point_ids(solves, modes, tracked: bool) -> dict[str, np.ndarray]:
+    solves = np.asarray(list(solves), float)
+    return {"_solve": solves, "_mode": np.asarray(list(modes), float),
+            "_tracked": np.full(len(solves), 1.0 if tracked else 0.0)}
+
+
+def fem_view(path: str, symmetry: dict[str, Any] | None = None, level: int | None = None) -> dict[str, np.ndarray]:
+    """A native FEM field file (``fem_*.npz``, :mod:`capivarax.femfield`) as a mesh view (the dict of
+    :func:`mesh_view`): every cell split into ``level**2`` sub-triangles (default: the degree) with
+    the field evaluated by its own FEM interpolation, region outlines from the gmsh cells, and the
+    cross-section mirrored back to full size for symmetry-reduced solves."""
+    from ..femfield import FEMField
+    from ..meshfields import region_edges
+
+    ff = FEMField.load(path)
+    X, Y, tri, vals = ff.refine(level)
+    v: dict[str, np.ndarray] = {"x": np.asarray(X, float), "y": np.asarray(Y, float), "tri": np.asarray(tri, np.int64)}
+    npc = len(X) // max(len(ff.cells), 1)
+    v["tag"] = np.repeat(ff.cell_tag, npc)
+    v.update({k: np.asarray(a) for k, a in vals.items()})
+    nodes = np.asarray(ff.data.get("mesh_nodes", np.zeros((0, 2))), float)
+    mc = np.asarray(ff.data.get("mesh_cells", np.zeros((0, 3))), np.int64)
+    v["edges"] = region_edges(nodes[:, :2], mc[:, :3], ff.cell_tag) if len(mc) else np.zeros((0, 2, 2))
+    v["void"] = np.zeros((0, 3, 2))
+    if symmetry and symmetry.get("planes"):
+        from ..symmetry import PARITY
+
+        xc, yc = symmetry["center"]
+        for axis, kind in symmetry["planes"].items():
+            j, c0 = (0, xc) if axis == "x" else (1, yc)
+            key, other = ("x", "y") if axis == "x" else ("y", "x")
+            n = len(v[key])
+            v[key] = np.concatenate([v[key], 2 * c0 - v[key]])
+            v[other] = np.concatenate([v[other], v[other]])
+            v["tri"] = np.concatenate([v["tri"], v["tri"][:, ::-1] + n])
+            v["tag"] = np.concatenate([v["tag"], v["tag"]])
+            for k, par in PARITY[(axis, kind)].items():
+                if k in v:
+                    v[k] = np.concatenate([v[k], par * v[k]])
+            if len(v["edges"]):
+                m = np.array(v["edges"], float)
+                m[..., j] = 2 * c0 - m[..., j]
+                both = np.concatenate([v["edges"], m])
+                span = np.ptp(both[..., j]) or 1.0  # the symmetry wall is not a boundary of the full section
+                v["edges"] = both[~np.all(np.abs(both[..., j] - c0) < 1e-9 * span, axis=1)]
+    return v
 
 
 def mesh_view(f: dict[str, np.ndarray] | None) -> dict[str, np.ndarray] | None:
