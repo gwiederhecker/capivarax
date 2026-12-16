@@ -47,6 +47,13 @@ effective_area_um2, loss_dB_per_cm, overlap_with_previous`; `["resonator"]`: `FS
 D1_over_2pi_Hz, D2_over_2pi_Hz, D3_over_2pi_Hz, mu, Dint_over_2pi_GHz_exact,
 Dint_over_2pi_GHz_taylor`. The same data go to `dispersion.csv` and `dint.csv`.
 
+The pump and ring do not need to be fixed before the run: any tracked sweep stores `beta(omega)` and
+`beta_1..beta_3` in its table, so the UI's Dispersion tab (or `capivarax.ui.model.Results.resonator_at`)
+recomputes D1-D3 and D_int for any pump inside the swept band and any radius, in ~10 ms. A pump between
+sweep samples uses cubic splines of those columns; a pump outside the band is clamped to its edge.
+
+![D_int with the pump moved to 1.70 um and a 50 um ring](screenshots/dint-pump/dint_pump_1p70_r50.png)
+
 ## Validation (tests/test_dispersion.py, validation/silica_nanowire.py)
 * **Air-clad pure-silica nanowire**, radius 0.5 um (index contrast 0.44, Malitson Sellmeier),
   1.2-1.8 um in 25 nm steps, against the exact vector HE11 eigenvalue equation: n_eff within

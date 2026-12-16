@@ -550,15 +550,24 @@ def acoustic_dispersion_figure(rows: list[dict[str, Any]], y: str = "frequency_G
     return _layout(fig, title, height=height)
 
 
-def dint_figure(res: dict[str, Any]) -> go.Figure:
+def dint_figure(res: dict[str, Any], reference: dict[str, Any] | None = None) -> go.Figure:
+    """D_int(mu), exact and Taylor; ``reference`` (e.g. the D_int the run saved, at its own pump)
+    is drawn faintly underneath for comparison."""
     mu = np.asarray(res["mu"], float)
     fig = go.Figure()
+    if reference is not None and reference.get("Dint_over_2pi_GHz_exact") is not None:
+        pr = reference.get("pump_wavelength_um")
+        fig.add_trace(go.Scatter(x=np.asarray(reference["mu"], float),
+                                 y=np.asarray(reference["Dint_over_2pi_GHz_exact"], float), mode="markers",
+                                 name="as run" + (f" (pump {float(pr):.5g} µm)" if pr is not None else ""),
+                                 marker=dict(size=5, color="#c3cad5"), hoverinfo="skip"))
     if res.get("Dint_over_2pi_GHz_exact") is not None:
         fig.add_trace(go.Scatter(x=mu, y=np.asarray(res["Dint_over_2pi_GHz_exact"], float), mode="markers",
-                                 name="exact (from sweep)"))
+                                 name="exact (from sweep)", marker=dict(color=PALETTE[0]),
+                                 hovertemplate="µ = %{x}<br>D<sub>int</sub>/2π = %{y:.5g} GHz<extra></extra>"))
     if res.get("Dint_over_2pi_GHz_taylor") is not None:
         fig.add_trace(go.Scatter(x=mu, y=np.asarray(res["Dint_over_2pi_GHz_taylor"], float), mode="lines",
-                                 name="Taylor (D2, D3)"))
+                                 name="Taylor (D2, D3)", line=dict(color=PALETTE[1])))
     fig.add_hline(y=0, line=dict(color="grey", width=1, dash="dot"))
     fig.update_xaxes(title="relative mode number µ")
     fig.update_yaxes(title="D<sub>int</sub>/2π (GHz)")
@@ -567,6 +576,14 @@ def dint_figure(res: dict[str, Any]) -> go.Figure:
         if res.get(k) is not None:
             t.append(f"{k.replace('_over_2pi', '/2π').split('_')[0]} = {float(res[k]):.5g} {unit}")
     return _layout(fig, "Integrated dispersion · " + ", ".join(t), height=480)
+
+
+def mark_pump(fig: go.Figure, pump_wavelength_um: float, x: str = "wavelength_um") -> go.Figure:
+    """Dashed vertical line at the pump on a dispersion plot (wavelength or frequency axis)."""
+    xv = float(pump_wavelength_um) if x == "wavelength_um" else C_UM_THZ / float(pump_wavelength_um)
+    fig.add_vline(x=xv, line=dict(color="#e45756", width=1.5, dash="dash"),
+                  annotation=dict(text="pump", font=dict(size=11, color="#e45756")), annotation_position="top")
+    return fig
 
 
 # ----------------------------------------------------------------------------- crystal axes

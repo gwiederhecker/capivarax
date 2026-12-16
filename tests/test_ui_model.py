@@ -182,3 +182,61 @@ def test_dispersion_points_carry_ids_and_fem_view(tmp_path):
     sym = {"planes": {"x": "pec"}, "center": [0.0, 0.0], "factor": 2}
     vm = M.fem_view(str(tmp_path / "fem_a.npz"), sym)
     assert len(vm["x"]) == 2 * len(v["x"]) and np.allclose(vm["Ex"].real, np.abs(vm["x"]))  # Ex even for a PEC x-wall
+
+
+def _ring_results(tmp_path, with_resonator=True):
+    from capivarax.dispersion import dispersion_table, resonator_dispersion
+
+    wl = np.linspace(1.3, 1.8, 26)
+    n = 1.9 + 0.05 * (wl - 1.55) - 0.08 * (wl - 1.55) ** 2 + 0.03 * (wl - 1.55) ** 3
+    dn = 0.05 - 0.16 * (wl - 1.55) + 0.09 * (wl - 1.55) ** 2
+    tab = dispersion_table(wl, 2 * np.pi * n / wl, n - wl * dn)
+    d = {"track_mode": 0, "table": {k: np.asarray(v).tolist() for k, v in tab.items()}}
+    if with_resonator:
+        d["resonator"] = resonator_dispersion(tab, 1.55, radius_um=100, mu_max=60)
+    p = tmp_path / "results.json"
+    p.write_text(json.dumps({"name": "ring", "solves": [], "dispersion": d}))
+    return M.Results(str(p)), tab
+
+
+def test_resonator_at_new_pump_without_solving(tmp_path):
+    from capivarax.dispersion import resonator_dispersion
+
+    r, tab = _ring_results(tmp_path)
+    assert r.pump_range() == pytest.approx((1.3, 1.8))
+    dfl = r.resonator_defaults()
+    assert dfl["pump_wavelength_um"] == 1.55 and dfl["radius_um"] == pytest.approx(100) and dfl["mu_max"] == 60
+    # same pump and ring as the run: the saved D_int back
+    same = r.resonator_at(1.55, 100, 60)
+    assert np.allclose(same["Dint_over_2pi_GHz_exact"], r.resonator()["Dint_over_2pi_GHz_exact"], equal_nan=True)
+    assert not same["clamped"]
+    # pump between sweep samples (grid step 0.02 um) and another ring
+    new = r.resonator_at(1.4137, 250, 80)
+    ref = resonator_dispersion(tab, 1.4137, radius_um=250, mu_max=80)
+    assert new["FSR_GHz"] == pytest.approx(ref["FSR_GHz"]) and new["D2_over_2pi_Hz"] == pytest.approx(ref["D2_over_2pi_Hz"])
+    assert np.allclose(new["Dint_over_2pi_GHz_exact"], ref["Dint_over_2pi_GHz_exact"], equal_nan=True)
+    assert new["FSR_GHz"] < same["FSR_GHz"] * 100 / 250 * 1.05
+    # outside the band: clamped to the edge, still finite
+    out = r.resonator_at(2.5, 100, 20)
+    assert out["clamped"] and out["pump_wavelength_um"] == pytest.approx(1.8)
+    assert np.isfinite(out["D2_over_2pi_Hz"])
+
+
+def test_app_dint_controls(tmp_path):
+    pytest.importorskip("panel")
+    from capivarax.ui.app import App
+
+    r, _ = _ring_results(tmp_path, with_resonator=False)  # no resonator in the run: defaults, still adjustable
+    a = App(str(tmp_path))
+    a.view()
+    a.results = r
+    a._update_dispersion()
+    assert a.d_dint_card.visible and not a.d_pump.disabled
+    assert a.d_pump.value == pytest.approx(1.55) and a.d_radius.value == 100
+    a.d_pump.value = 1.62
+    assert "1.6200 µm" in a.d_dint_info.object
+    assert "1.62" in a.d_dint.object.layout.title.text
+    assert any(s.x0 == pytest.approx(1.62) for s in a.d_fig1.object.layout.shapes)
+    a.d_radius.value = 50.0
+    csv = a._dint_csv().getvalue()
+    assert "pump_wavelength_um=1.62" in csv and csv.count("\n") == 2 + 2 * a.d_mumax.value + 1

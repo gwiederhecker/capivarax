@@ -255,6 +255,10 @@ BRANCH_KEYS = ("track_id", "branch", "family", "tracked_index", "index")
 _NOT_QUANTITIES = {"index", "track_id", "branch", "family", "tracked_index", "wavelength_um", "k0_per_um"}
 
 
+# dispersion-table columns that D_int needs (resonator_at): present in every tracked run's results.json
+RESONATOR_TABLE_KEYS = ("omega_rad_per_s", "beta_per_m", "beta1_s_per_m", "beta2_ps2_per_km", "beta3_ps3_per_km")
+
+
 class Results:
     """A ``results.json`` and the field files next to it."""
 
@@ -534,6 +538,45 @@ class Results:
 
     def is_dispersion_run(self) -> bool:
         return bool(self.dispersion and self.dispersion.get("table"))
+
+    def pump_range(self) -> tuple[float, float] | None:
+        """Swept wavelength band (um) of a tracked dispersion run: where a pump can be placed."""
+        t = self.dispersion.get("table") if self.is_dispersion_run() else None
+        if not t or not all(k in t for k in RESONATOR_TABLE_KEYS):
+            return None
+        wl = np.asarray(t.get("wavelength_um", []), float)
+        wl = wl[np.isfinite(wl)]
+        return (float(wl.min()), float(wl.max())) if len(wl) >= 4 else None
+
+    def resonator_defaults(self) -> dict[str, float]:
+        """Pump, ring radius and mu_max of the run's own D_int, or sensible ones when the run had none
+        (band centre, 100 um, 100)."""
+        lo, hi = self.pump_range() or (np.nan, np.nan)
+        res = self.resonator() or {}
+        L = res.get("round_trip_length_um")
+        return {"pump_wavelength_um": float(res.get("pump_wavelength_um", (lo + hi) / 2)),
+                "radius_um": float(L) / (2 * np.pi) if L else 100.0,
+                "mu_max": int(len(res["mu"]) // 2) if res.get("mu") else 100}
+
+    def resonator_at(self, pump_wavelength_um: float, radius_um: float, mu_max: int = 100) -> dict[str, Any]:
+        """D_1..D_3 and D_int(mu) recomputed from the saved sweep for another pump or ring radius,
+        without solving again (:func:`capivarax.dispersion.resonator_dispersion` on the stored
+        table: values between sweep samples come from cubic splines of beta(omega) and beta_k).
+        The pump is clamped to the swept band; ``clamped`` in the result says when that happened."""
+        from ..dispersion import resonator_dispersion
+
+        band = self.pump_range()
+        if band is None:
+            raise ValueError("D_int needs a tracked dispersion run with at least 4 wavelengths")
+        eps = 1e-9 * (band[1] - band[0])  # stay inside the band after the um -> rad/s round trip
+        p = float(min(max(float(pump_wavelength_um), band[0] + eps), band[1] - eps))
+        t = self.dispersion["table"]
+        tab = {k: np.asarray(t[k], float) for k in RESONATOR_TABLE_KEYS}
+        o = np.argsort(tab["omega_rad_per_s"])
+        tab = {k: v[o] for k, v in tab.items()}
+        out = resonator_dispersion(tab, p, radius_um=float(radius_um), mu_max=int(mu_max))
+        out["clamped"] = abs(p - float(pump_wavelength_um)) > 2 * eps
+        return out
 
 
 def dof_estimate(num_vertices: int, num_cells: int, family: str = "N1curl", degree: int = 2,

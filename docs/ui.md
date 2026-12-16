@@ -9,7 +9,9 @@ conda environment as the solver (`panel`, `plotly` and `pandas` are in `environm
   `capivarax mesh input.yaml`, `capivarax run input.yaml` and `capivarax batch <sweep dir>` in a subprocess. Results come back
   through `results.json` and the sampled-field `.npz` files. Material and orientation previews call
   `capivarax.materials` and `capivarax.rotations` directly. No physics lives in `capivarax.ui`;
-  dispersion quantities (beta2, D, gamma, D_int) are displayed exactly as the solver wrote them.
+  dispersion quantities (beta2, D, gamma, D_int) are displayed exactly as the solver wrote them. The one
+  exception is D_int at another pump or ring radius, which the Dispersion tab recomputes from the saved
+  sweep with the solver's own `capivarax.dispersion.resonator_dispersion`.
 * **Subprocess per job.** The server never imports DOLFINx/PETSc, stays responsive during a solve,
   can cancel a run, and isolates gmsh/MPI state between users.
 * **Reproducible runs.** Each run gets `runs/<timestamp>_<name>/` in the workspace with its
@@ -56,7 +58,7 @@ or drag a box or lasso over several, to apply the chosen condition; the result i
 | Mesh | global size and geometric order; runs `capivarax mesh` (the reduced domain when symmetry is on); triangle, vertex and edge counts, edge lengths and shape quality; **finite-element unknowns** of the mixed space for the chosen element (transverse, longitudinal, total) and for the other element choices on the same mesh |
 | Run & sweeps | wavelength: single or sweep (uniform in wavelength or frequency), tracked-mode dispersion with optional ring resonator; **parameter sweeps**: up to three nested levels over any numeric input; solver and output settings; progress, log and cancel |
 | Modes | any `results.json` in the workspace, including every point of a sweep; discretisation and solver table (DOFs split by field, constrained DOFs, eigenproblem, boundary and symmetry walls, tolerance, shift, solve time, largest residual); mode table and per-mode tiles; field viewer (below); *Save field (FEM triangles, .npz)* downloads the selected mode in native FEM form (`docs/fem_fields.md`), and the acoustic Modes tab has the same for u |
-| Dispersion | any per-mode quantity versus wavelength or frequency for every mode (or the tracked branch); D_int(mu) for resonators; CSV export |
+| Dispersion | any per-mode quantity versus wavelength or frequency for every mode (or the tracked branch); D_int(mu) for resonators, with the pump wavelength, ring radius and µ max adjustable after the run (recomputed from the saved sweep, no new solve); CSV export |
 | Sweeps | results of a parameter sweep: any quantity against any swept parameter, wavelength or frequency, one curve per value of another dimension, remaining dimensions fixed or shown as separate curves; point table, CSV, and *Open selected point in Modes* for its fields |
 
 ## Domain symmetry
