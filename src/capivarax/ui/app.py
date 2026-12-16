@@ -89,6 +89,15 @@ def tiles_html(items: list[tuple[str, str]]) -> str:
         for k, v in items) + "</div>"
 
 
+def _hz(v: float) -> str:
+    """A frequency in Hz with a readable prefix (D2/2pi of rings spans Hz to MHz)."""
+    a = abs(float(v))
+    for f, u in ((1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz")):
+        if a >= f:
+            return f"{v / f:.4g} {u}"
+    return f"{v:.4g} Hz"
+
+
 def kv_html(rows: list[tuple[str, str]]) -> str:
     return "<table class='cx-kv'>" + "".join(
         f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>" for k, v in rows) + "</table>"
@@ -1776,7 +1785,26 @@ class App:
         self.d_hint = note("Right-click a point to see its mode profile, drawn with the plot settings of the "
                            "<b>Modes</b> tab (quantity, part, colour map and scale, view).", visible=False)
         self.d_dint = pn.pane.Plotly(height=470)
-        self.d_dint_card = card("Integrated dispersion of the resonator", self.d_dint, visible=False)
+        # pump / ring radius are post-processing: D_int is recomputed from the saved sweep, no new solve
+        self.d_pump = pn.widgets.EditableFloatSlider(name="Pump wavelength (µm)", start=1.0, end=2.0, value=1.5,
+                                                     step=0.001, format="0.0000", width=330)
+        self.d_radius = pn.widgets.FloatInput(name="Ring radius (µm)", value=100.0, start=0.1, step=1.0, width=150)
+        self.d_mumax = pn.widgets.IntInput(name="µ max", value=100, start=1, end=5000, step=10, width=100)
+        self.d_reset = pn.widgets.Button(name="Reset to run", width=120, align="end")
+        self.d_reset.on_click(lambda e: self._reset_dint())
+        self.d_dint_csv = pn.widgets.FileDownload(callback=self._dint_csv, filename="dint.csv", label="Download D_int CSV",
+                                                  width=170, align="end")
+        for w in (self.d_pump, self.d_radius, self.d_mumax):
+            w.param.watch(lambda e: self._plot_dint(), "value")
+        self.d_dint_info = pn.pane.HTML("", margin=(0, 10))
+        self.d_dint_card = card(
+            "Integrated dispersion of the resonator",
+            pn.Row(self.d_pump, self.d_radius, self.d_mumax, self.d_reset, self.d_dint_csv),
+            note("Move the pump or change the ring: D<sub>int</sub> is recomputed from the saved sweep (cubic splines of "
+                 "β(ω) and β<sub>k</sub> between samples), without solving again. The pump is limited to the swept band; "
+                 "resonances outside it are not shown, and β<sub>2</sub>, β<sub>3</sub> are less accurate within ~3 "
+                 "samples of its edges."),
+            self.d_dint_info, self.d_dint, visible=False)
         self.d_note = pn.pane.Markdown("Load results from a wavelength sweep to see dispersion curves.")
         self.d_csv = pn.widgets.FileDownload(callback=self._dispersion_csv, filename="dispersion.csv", label="Download CSV",
                                              width=160, align="end")
@@ -1815,21 +1843,94 @@ class App:
             ins["point"] = None
             ins["wrap"].open = False
         self.d_hint.visible = self._any_saved_fields()
+        band = r.pump_range()
         res = r.resonator()
-        self.d_dint_card.visible = res is not None
-        if res is not None:
+        self.d_dint_card.visible = band is not None or res is not None
+        for w in (self.d_pump, self.d_radius, self.d_mumax, self.d_reset, self.d_dint_csv):
+            w.disabled = band is None  # older results without beta(omega) in the table: show the saved D_int only
+        if band is not None:
+            self._reset_dint()
+        elif res is not None:
+            self.d_dint_info.object = ""
             self.d_dint.object = P.dint_figure(res)
         self._plot_dispersion()
+
+    def _reset_dint(self) -> None:
+        """D_int controls back to the run's own resonator (or defaults when it had none)."""
+        r = self.results
+        band = r.pump_range() if r is not None else None
+        if band is None:
+            return
+        dfl = r.resonator_defaults()
+        self._syncing = True
+        try:
+            self.d_pump.param.update(start=band[0], end=band[1], fixed_start=band[0], fixed_end=band[1],
+                                     value=min(max(dfl["pump_wavelength_um"], band[0]), band[1]))
+            self.d_radius.value = round(dfl["radius_um"], 6)
+            self.d_mumax.value = dfl["mu_max"]
+        finally:
+            self._syncing = False
+        self._plot_dint()
+
+    def _dint_now(self) -> dict[str, Any] | None:
+        r = self.results
+        if r is None or r.pump_range() is None or not self.d_pump.value or not self.d_radius.value:
+            return None
+        return r.resonator_at(float(self.d_pump.value), float(self.d_radius.value), int(self.d_mumax.value or 100))
+
+    def _plot_dint(self) -> None:
+        if self._syncing or self.results is None or not self.d_dint_card.visible or self.d_pump.disabled:
+            return
+        try:
+            res = self._dint_now()
+        except Exception as e:  # noqa: BLE001
+            self.d_dint_info.object = f"<div class='cx-note'>Could not compute D<sub>int</sub>: {html.escape(str(e))}</div>"
+            return
+        if res is None:
+            return
+        ref = self.results.resonator()
+        same = ref is not None and np.isclose(ref.get("pump_wavelength_um", np.nan), res["pump_wavelength_um"]) \
+            and np.isclose(ref.get("round_trip_length_um", np.nan), res["round_trip_length_um"]) \
+            and len(ref.get("mu", [])) == len(res["mu"])
+        self.d_dint.object = P.dint_figure(res, reference=None if same else ref)
+        ok = np.isfinite(np.asarray(res["Dint_over_2pi_GHz_exact"], float))
+        mu = np.asarray(res["mu"])[ok]
+        tiles = [("pump λ" + (" (limited to the swept band)" if res.get("clamped") else ""),
+                  f"{res['pump_wavelength_um']:.4f} µm"),
+                 ("pump frequency", f"{M.C_UM_THZ / res['pump_wavelength_um']:.3f} THz"),
+                 ("FSR = D₁/2π", f"{res['FSR_GHz']:.5g} GHz"),
+                 ("D₂/2π" + (" · anomalous" if res["D2_over_2pi_Hz"] > 0 else " · normal"),
+                  _hz(res["D2_over_2pi_Hz"])),
+                 ("D₃/2π", _hz(res["D3_over_2pi_Hz"])),
+                 ("µ inside the swept band", f"{mu.min()} … {mu.max()}" if len(mu) else "none")]
+        self.d_dint_info.object = tiles_html(tiles)
+        if self.d_x.value and self.d_y1.value:
+            self._plot_dispersion()
+
+    def _dint_csv(self):
+        try:
+            res = self._dint_now()
+        except Exception:  # noqa: BLE001
+            res = None
+        if res is None:
+            return io.StringIO("")
+        head = (f"# pump_wavelength_um={res['pump_wavelength_um']:.9g}, round_trip_length_um={res['round_trip_length_um']:.9g}, "
+                f"FSR_GHz={res['FSR_GHz']:.9g}, D2_over_2pi_Hz={res['D2_over_2pi_Hz']:.9g}, "
+                f"D3_over_2pi_Hz={res['D3_over_2pi_Hz']:.9g}\n")
+        df = pd.DataFrame({"mu": res["mu"], "Dint_over_2pi_GHz_exact": res["Dint_over_2pi_GHz_exact"],
+                           "Dint_over_2pi_GHz_taylor": res["Dint_over_2pi_GHz_taylor"]})
+        return io.StringIO(head + df.to_csv(index=False))
 
     def _plot_dispersion(self) -> None:
         if self._syncing or self.results is None:
             return
         ser = self.results.series()
         br = self.d_branches.value or None
-        if self.d_y1.value:
-            self.d_fig1.object = P.dispersion_figure(ser, self.d_y1.value, self.d_x.value, br)
-        if self.d_y2.value:
-            self.d_fig2.object = P.dispersion_figure(ser, self.d_y2.value, self.d_x.value, br)
+        pump = self.d_pump.value if self.d_dint_card.visible and not self.d_pump.disabled else None
+        for fig, y in ((self.d_fig1, self.d_y1.value), (self.d_fig2, self.d_y2.value)):
+            if y:
+                f = P.dispersion_figure(ser, y, self.d_x.value, br)
+                fig.object = P.mark_pump(f, pump, self.d_x.value) if pump else f
 
     def _any_saved_fields(self) -> bool:
         r = self.results
