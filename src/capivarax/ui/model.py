@@ -316,6 +316,10 @@ class Results:
                         row["neff"] = v[0]
                         row["neff_imag"] = v[1]
                         continue
+                    if k == "azimuthal_order" and isinstance(v, (list, tuple)):  # cylindrical: complex m
+                        row["m"] = v[0]
+                        row["m_imag"] = v[1]
+                        continue
                     r = _real(v)
                     if r is not None:
                         row[k] = r
@@ -714,7 +718,7 @@ def backward_sbs_wavenumber(neff: float, wavelength_um: float) -> float:
 # Physics-specific parts of an input.  Name, materials and geometry are shared by both solvers.
 OPTICAL_KEYS = ("wavelength", "wavelengths", "dispersion")
 OPTICAL_GEOMETRY_KEYS = ("pml", "twist", "symmetry", "clip")
-ACOUSTIC_KEYS = ("wavenumber", "wavenumbers")
+ACOUSTIC_KEYS = ("wavenumber", "wavenumbers", "azimuthal_order")
 ACOUSTIC_GEOMETRY_KEYS = ("pml",)  # each solver keeps its own PML (thickness and strength differ)
 DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "optical": {"wavelength": 1.55,
@@ -776,12 +780,30 @@ def convert_physics(cfg: dict[str, Any], target: str, saved: dict[str, Any] | No
         ordered["physics"] = "acoustic"
     ordered.update(out)
     ordered.update(settings)
+    coords = (ordered.get("geometry") or {}).get("coordinates")
+    cyl = str(coords if isinstance(coords, str) else (coords or {}).get("system", "")).lower() == "cylindrical"
+    if target == "acoustic" and cyl and "azimuthal_order" not in ordered:
+        ordered.pop("wavenumber", None)  # axisymmetric resonator: the input is the azimuthal order
+        ordered["azimuthal_order"] = 10
+    if target == "acoustic" and not cyl and "wavenumber" not in ordered and "azimuthal_order" in ordered:
+        ordered["wavenumber"] = DEFAULT_SETTINGS["acoustic"].get("wavenumber", 11.0)
+        ordered.pop("azimuthal_order")
     return ordered
+
+
+def orders_of(spec: Any) -> list[float]:
+    """Values of a wavenumber or azimuthal-order input: number, list or ``{start, stop, step}``."""
+    if isinstance(spec, dict):
+        a, b, st = float(spec["start"]), float(spec["stop"]), float(spec.get("step", 1))
+        n = int(np.floor((b - a) / st + 1e-9)) + 1 if st else 1
+        return [a + i * st for i in range(max(n, 1))]
+    return [float(v) for v in np.atleast_1d(spec)]
 
 
 def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, degree: int = 2,
                    boundary: Any = "free", frequency_target_GHz: float | None = None,
-                   grid: tuple[int, int] | None = (121, 121), pml: dict[str, Any] | None = None) -> dict[str, Any]:
+                   grid: tuple[int, int] | None = (121, 121), pml: dict[str, Any] | None = None,
+                   key: str = "wavenumber") -> dict[str, Any]:
     """An acoustic run from the current (optical) input: same name, materials and geometry, with
     ``physics: acoustic``, the wavenumber(s) and elastic solver settings.  Optical-only keys
     (wavelength, dispersion, twist, symmetry, Nedelec element, the optical PML) are dropped;
@@ -797,7 +819,7 @@ def acoustic_input(cfg: dict[str, Any], wavenumber: Any, num_modes: int = 12, de
     if pml:
         g["pml"] = copy.deepcopy(pml)
     out["geometry"] = g
-    out["wavenumber"] = wavenumber
+    out[key] = wavenumber  # "wavenumber" (q, 1/um) or "azimuthal_order" (m, cylindrical coordinates)
     acoustic = physics_of(cfg) == "acoustic"
     s: dict[str, Any] = copy.deepcopy(cfg.get("solver") or {}) if acoustic else {}  # keeps e.g. solver.center
     s.update({"num_modes": int(num_modes), "element": {"degree": int(degree)}, "boundary": copy.deepcopy(boundary)})
@@ -859,8 +881,14 @@ class AcousticResults:
     def summary(self) -> str:
         m = self.data.get("mesh", {})
         qs = [s["wavenumber_per_um"] for s in self.data.get("solves", [])]
+        ms = [s["azimuthal_order"] for s in self.data.get("solves", []) if "azimuthal_order" in s]
         parts = [f"**{self.name}**", f"{len(qs)} wavenumber(s)"]
-        if qs:
+        if ms:
+            R = (self.data.get("coordinates") or {}).get("reference_radius")
+            parts[1] = (f"cylindrical, m = {min(ms):g} to {max(ms):g}" if len(ms) > 1 else f"cylindrical, m = {ms[0]:g}")
+            if R:
+                parts[1] += f" (R = {R:g} µm)"
+        elif qs:
             parts.append(f"q {min(qs):.4g} to {max(qs):.4g} /µm" if len(qs) > 1 else f"q = {qs[0]:.4g} /µm")
         if m:
             parts.append(f"{m.get('num_cells_solid', '?')} solid cells, {m.get('num_dofs', '?')} dofs, "

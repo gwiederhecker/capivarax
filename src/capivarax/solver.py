@@ -29,7 +29,8 @@ from slepc4py import SLEPc
 from .forms import build_forms, curl_parts, field_vector
 from .geometry import MeshBundle
 from .materials import MaterialLibrary
-from .transforms import Composite, CoordinateTransform, Helicoidal, Identity
+from .transforms import (Composite, CoordinateTransform, Helicoidal, Identity, axisymmetric_tensor_error,
+                         cylindrical_part)
 
 __all__ = ["OpticalModeSolver", "Mode", "SolverSettings"]
 
@@ -103,6 +104,10 @@ class OpticalModeSolver:
         self.transform = transform or Identity()
         self.regions = bundle.geometry.all_regions
         self.orientation_override = orientations or {}
+        #: axisymmetric resonator (geometry.coordinates: cylindrical): beta = m / R_ref
+        self.cyl = cylindrical_part(self.transform)
+        if self.cyl is not None and self.transform.twist_rate:
+            raise ValueError("cylindrical coordinates cannot be combined with a twist")
         for r in self.regions:
             if r.material not in library:
                 raise KeyError(f"region {r.name!r}: material {r.material!r} not in library {library.names()}")
@@ -171,6 +176,8 @@ class OpticalModeSolver:
             raise RuntimeError("some cells have no material (untagged cells)")
         if self.transform.twist_rate != 0.0:
             self.check_isotropic(wl)
+        if self.cyl is not None and self.cyl.tensor_frame == "lab":
+            self.check_axisymmetric(wl)
         self.eps_fn.x.scatter_forward()
         self.mu_fn.x.scatter_forward()
 
@@ -189,6 +196,26 @@ class OpticalModeSolver:
                     raise ValueError(
                         f"twisted guide: region {r.name!r} ({r.material}) has an anisotropic {label}; "
                         "twist is supported for isotropic materials only")
+
+    def check_axisymmetric(self, wl: float, tol: float = 1e-9) -> None:
+        """Cylindrical coordinates with lab-frame tensors: every tensor must be invariant under
+        rotations about the axis (y), otherwise the structure is not a body of revolution."""
+        for r in self.regions:
+            for label, T in (("permittivity", self.region_eps(r, wl)), ("permeability", self.region_mu(r))):
+                if axisymmetric_tensor_error(T) > tol:
+                    raise ValueError(
+                        f"cylindrical coordinates: region {r.name!r} ({r.material}) has a {label} that is not "
+                        "invariant under rotation about the axis (y), so the resonator is not axisymmetric in the "
+                        "lab frame. Orient the crystal with its optic axis along y, or set "
+                        "geometry.coordinates.tensor_frame: local (crystal axes co-rotating with phi)")
+
+    def neff_cap_factor(self) -> float:
+        """Largest physical n_eff / n_max: 1 for a straight guide; r_max / R_ref in cylindrical
+        coordinates (n_eff is referred to the reference radius)."""
+        if self.cyl is None:
+            return 1.0
+        x1 = self.bundle.geometry.bounding_box()[2]
+        return max(1.0, (x1 - self.cyl.axis) / self.cyl.R)
 
     def max_index(self, wl: float) -> float:
         return max(self.lib[r.material].max_index(wl) for r in self.regions)
@@ -339,7 +366,9 @@ class OpticalModeSolver:
         self.assemble(material_wavelength)
         out = []
         for md in modes:
-            if md.data["k0_complex"].real <= 0 or md.data["k0_complex"].real > 1e2 * k0_t:
+            kc = md.data["k0_complex"]
+            # (k0 ~ 0: discrete gradient fields, the kernel of the curl-curl operator)
+            if not np.isfinite(kc) or kc.real <= 1e-2 * k0_t or kc.real > 1e2 * k0_t:
                 continue
             out.append(md)
         # Fixed-beta: lower k0 (higher n_eff) first
@@ -361,7 +390,8 @@ class OpticalModeSolver:
     def _finalise(self, modes: list[Mode], wl: float, num_modes: int) -> list[Mode]:
         nmax = self.max_index(wl)
         k0 = 2 * np.pi / wl
-        keep = [md for md in modes if md.beta.real > 0 and md.beta.real / k0 <= nmax * (1 + 1e-6)]
+        cap = nmax * self.neff_cap_factor() * (1 + 1e-6)
+        keep = [md for md in modes if md.beta.real > 0 and md.beta.real / k0 <= cap]
         # Keep the modes nearest the shift (SLEPc may converge more than requested; with a PML
         # these extra ones are often layer modes of higher Re(n_eff)), then order by Re(n_eff).
         tgt = getattr(self, "_last_target", None)
@@ -517,12 +547,33 @@ class OpticalModeSolver:
             E2all = ufl.real(ufl.inner(E, E))
             tot = self._scalar(E2all * dx).real
             out["pml_energy_fraction"] = 1 - self._scalar(w * E2all * dx).real / tot if tot else float("nan")
-        out.update(self.polarisation_data(md, E))
+        if self.cyl is None:
+            out.update(self.polarisation_data(md, E))
         if group_index:
             out["group_index"] = self.group_index(md)
+        if self.cyl is not None:
+            out.update(self.resonator_data(md, out.get("group_index")))
         if any(self.lib[r.material].n2 is not None for r in self.regions):
             out.update(self.nonlinear_gamma(md))
         md.data.update(out)
+        return out
+
+    def resonator_data(self, md: Mode, ng: float | None = None) -> dict[str, Any]:
+        """Cylindrical coordinates: azimuthal order ``m = beta R_ref`` and resonator figures.
+
+        At fixed wavelength ``m`` is in general not an integer (a resonance needs an integer
+        ``m``); with a PML ``Im m > 0`` is the radiation loss per radian.  With the group index at
+        ``R_ref`` (``n_g = dbeta/dk0``): free spectral range ``c / (2 pi R n_g)`` and radiation
+        quality factor ``Q = k0 n_g R / (2 Im m)`` (temporal decay of the resonance at integer m)."""
+        R = self.cyl.R
+        m = md.beta * R
+        out: dict[str, Any] = {"azimuthal_order": [m.real, m.imag], "reference_radius_um": R,
+                               "nearest_integer_order": int(round(m.real))}
+        if ng is not None and np.isfinite(ng) and ng > 0:
+            c = 299792458.0
+            out["fsr_GHz"] = c / (2 * np.pi * R * 1e-6 * ng) / 1e9
+            if self.transform.pml_part() is not None:  # radiation Q (closed resonators: Im m is round-off)
+                out["quality_factor"] = float(md.k0 * ng * R / (2 * m.imag)) if m.imag > 0 else float("inf")
         return out
 
     def polarisation_data(self, md: Mode, E=None) -> dict[str, Any]:
@@ -615,7 +666,11 @@ class OpticalModeSolver:
         transverse-longitudinal coupling) ``T(beta)^T = T(-beta)`` and ``S T(beta) S = T(-beta)``
         with ``S`` flipping the sign of ``e_z``, so the left eigenvector is ``conj(S u)``.
         """
-        if self.transform.name != "pml" or self._has_tz_coupling():
+        # PML alone, or PML inside cylindrical coordinates (diagonal J: no added t-z coupling)
+        plain_pml = self.transform.name == "pml" or (
+            self.cyl is not None and isinstance(self.transform, Composite) and len(self.transform.parts) == 2
+            and self.transform.pml_part() is not None)
+        if not plain_pml or self._has_tz_coupling():
             return u
         if not hasattr(self, "_ez_dofs"):
             _, self._ez_dofs = self.V.sub(1).collapse()

@@ -108,7 +108,11 @@ def _num_format(col: str) -> str:
         return "0.0000000"
     if col in ("wavelength_um", "frequency_THz"):
         return "0.000000"
-    if col in ("neff_imag", "loss_dB_per_cm", "residual", "beta2_ps2_per_km", "D_ps_per_nm_km", "beta3_ps3_per_km",
+    if col == "m":
+        return "0.000000"
+    if col in ("quality_factor",):
+        return "0.000e+0"
+    if col in ("neff_imag", "m_imag", "loss_dB_per_cm", "residual", "beta2_ps2_per_km", "D_ps_per_nm_km", "beta3_ps3_per_km",
                "beta4_ps4_per_km", "gamma_per_W_per_m"):
         return "0.000e+0"
     return "0.0000"
@@ -249,6 +253,8 @@ class App:
                 self.editor.value = M.dump_input(cfg)
             if source != "forms" and M.physics_of(cfg) == "optical":
                 self._cfg_to_forms(cfg)
+            if source != "coords":
+                self._coords_to_forms(cfg)
             if source != "mesh":
                 g = cfg.get("geometry", {}).get("mesh", {}) or {}
                 self.mesh_size.value = float(g.get("size", 0.1))
@@ -321,6 +327,9 @@ class App:
             qs = M.wavelengths_of({"wavelength": cfg.get("wavenumber")}) if cfg.get("wavenumber") is not None else []
             rows[2] = ("Element", f"Lagrange {el.get('degree', 2)} (acoustic)")
             rows[3] = ("Wavenumbers q", f"{qs[0]:g} /µm" if len(qs) == 1 else (f"{len(qs)}: {min(qs):g} to {max(qs):g} /µm" if qs else "-"))
+            if (cfg.get("geometry") or {}).get("coordinates") and cfg.get("azimuthal_order") is not None:
+                ms = M.orders_of(cfg.get("azimuthal_order"))
+                rows[3] = ("Orders m", f"{ms[0]:g}" if len(ms) == 1 else (f"{len(ms)}: {min(ms):g} to {max(ms):g}" if ms else "-"))
         if "dispersion" in cfg:
             rows.append(("Dispersion", "tracked mode"))
         levels = self._levels(quiet=True)
@@ -380,6 +389,20 @@ class App:
         self.pml_d = pn.widgets.FloatInput(name="Thickness (µm)", value=1.0, start=1e-3, step=0.1, width=130)
         self.pml_order = pn.widgets.IntInput(name="Profile order", value=2, start=0, end=6, width=110)
         self.pml_R = pn.widgets.Select(name="Target reflection", options=PML_REFLECTIONS, value="1e-8", width=130)
+        self.co_sys = pn.widgets.RadioButtonGroup(options={"Cartesian (straight guide)": "cartesian",
+                                                           "Cylindrical (axisymmetric resonator)": "cylindrical"},
+                                                  value="cartesian", button_type="primary", button_style="outline")
+        self.co_axis = pn.widgets.FloatInput(name="Rotation axis at x (µm)", value=0.0, step=0.5, width=170)
+        self.co_R = pn.widgets.FloatInput(name="Reference radius R (µm, blank = outer radius)", value=None, start=0.0,
+                                          step=0.5, width=290)
+        self.co_frame = pn.widgets.Select(name="Material tensors", options={
+            "lab frame (must be axisymmetric)": "lab", "local frame (r, y, φ), co-rotating crystal": "local"},
+            value="lab", width=300)
+        self.co_note = note("")
+        for w in (self.co_sys, self.co_axis, self.co_R, self.co_frame):
+            w.param.watch(self._on_coords, "value")
+        self.co_card = card("Coordinate system", self.co_sys, pn.Row(self.co_axis, self.co_R), self.co_frame,
+                            self.co_note)
         self.region_table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, height=210, layout="fit_data_stretch",
                                                  selectable=1, theme="simple")
         self.region_table.on_edit(self._on_region_edit)
@@ -407,12 +430,88 @@ class App:
             pn.Column(
                 self.messages,
                 card("Cross-section", self.geom_pane),
+                self.co_card,
                 self.optical_only[0],
                 self.mech_note,
                 card("Regions", self.region_table,
                      note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
                           "orientation</b>. Later regions override earlier ones where they overlap."))),
         )
+
+    # ---- coordinate system (both solvers)
+    def _coords_to_forms(self, cfg: dict[str, Any]) -> None:
+        c = P.cylindrical_spec(cfg)
+        self.co_sys.value = "cylindrical" if c else "cartesian"
+        if c:
+            self.co_axis.value = float(c.get("axis", 0.0))
+            R = c.get("reference_radius")
+            self.co_R.value = float(R) if isinstance(R, (int, float)) else None
+            self.co_frame.value = str(c.get("tensor_frame", "lab")).lower()
+        self._coords_visibility()
+
+    def _coords_visibility(self) -> None:
+        cyl = self.co_sys.value == "cylindrical"
+        for w in (self.co_axis, self.co_R, self.co_frame):
+            w.disabled = not cyl
+        if hasattr(self, "tw_mode"):
+            self.tw_mode.disabled = cyl
+            self.sym_x.disabled = cyl or self.tw_mode.value != "none"
+        if hasattr(self, "ac_q"):
+            self._ac_visibility()
+        if hasattr(self, "so_target"):
+            self.so_target.name = ("n target at R (→ m = n k₀ R; blank = max index)" if cyl
+                                   else "n target (blank = max index)")
+        if not cyl:
+            self.co_note.object = ("<div class='cx-note'><b>Cartesian</b>: a straight guide along z, fields ~ exp(i(βz − ωt)). "
+                                   "<b>Cylindrical</b>: the cross-section is the meridional half-plane of a ring, disk or "
+                                   "other body of revolution (x = radius from the rotation axis, y along the axis).</div>")
+            return
+        self.co_note.object = (
+            "<div class='cx-note'>Axisymmetric resonator: mesh <b>x = r</b> (distance from the rotation axis), "
+            "<b>y</b> along the axis, and the propagation direction z becomes the azimuth φ (at φ = 0 the local frame "
+            "(r, y, φ) is the lab (x, y, z)); fields ~ exp(i(mφ − ωt)). <b>Optics</b>: at fixed wavelength the solver "
+            "finds the azimuthal order <b>m</b> (complex with a PML); <b>n target</b> is an effective index at R and is "
+            "converted to m = n k₀ R; n<sub>eff</sub> = m/(k₀R), group index, FSR and Q refer to R. <b>Mechanics</b>: "
+            "give m, get the frequencies. <b>Infinite cylinder</b>: a strip with PEC (TM) or PMC (TE) top and bottom, "
+            "symmetric (plane strain) or antisymmetric (anti-plane) mechanical sides. The domain must lie at x ≥ axis; "
+            "where it touches the axis the elastic regularity conditions are applied for each m. Twist and an x mirror "
+            "plane are not available. Lab-frame tensors must be invariant under rotation about y (isotropic, or "
+            "uniaxial/hexagonal with the c axis along y); <b>local frame</b> takes them in (r, y, φ).</div>")
+
+    def _on_coords(self, event=None) -> None:
+        if self._syncing:
+            return
+        self._coords_visibility()
+        cfg = copy.deepcopy(self.cfg)
+        g = cfg.setdefault("geometry", {})
+        if self.co_sys.value == "cylindrical":
+            c: dict[str, Any] = {"system": "cylindrical"}
+            if self.co_axis.value:
+                c["axis"] = float(self.co_axis.value)
+            if self.co_R.value:
+                c["reference_radius"] = float(self.co_R.value)
+            if self.co_frame.value == "local":
+                c["tensor_frame"] = "local"
+            g["coordinates"] = c
+            g.pop("twist", None)
+            sym = g.get("symmetry") or {}
+            if sym.get("x"):
+                sym = {k: v for k, v in sym.items() if k != "x"}
+                if sym:
+                    g["symmetry"] = sym
+                else:
+                    g.pop("symmetry", None)
+            if M.physics_of(cfg) == "acoustic" and cfg.get("wavenumber") is not None:
+                cfg.pop("wavenumber", None)
+                cfg["azimuthal_order"] = 10
+        else:
+            g.pop("coordinates", None)
+            if M.physics_of(cfg) == "acoustic" and cfg.get("azimuthal_order") is not None:
+                cfg.pop("azimuthal_order", None)
+                cfg["wavenumber"] = 11.0
+        self._set_cfg(cfg, source="coords")
+        if M.physics_of(self.cfg) == "acoustic":
+            self._ac_cfg_to_forms(self.cfg)
 
     def _anisotropic_regions(self, cfg: dict[str, Any]) -> list[str]:
         """Regions whose material is anisotropic (optical or magnetic); empty without a library."""
@@ -430,6 +529,16 @@ class App:
 
     def _twist_problems(self, cfg: dict[str, Any]) -> list[str]:
         """Grey out the twist control for anisotropic models; describe the twist; list conflicts."""
+        if P.cylindrical_spec(cfg) is not None:
+            self.tw_mode.disabled = True
+            self.tw_note.object = ("<div class='cx-note'>Twist is not available in cylindrical coordinates "
+                                   "(an axisymmetric resonator).</div>")
+            out = []
+            if (cfg.get("geometry") or {}).get("twist"):
+                out.append("twist: not available in cylindrical coordinates")
+            if ((cfg.get("geometry") or {}).get("symmetry") or {}).get("x"):
+                out.append("symmetry: in cylindrical coordinates x is the radius; only the y mirror plane is allowed")
+            return out
         g = cfg.get("geometry", {}) or {}
         aniso = self._anisotropic_regions(cfg)
         tw = g.get("twist")
@@ -1556,13 +1665,17 @@ class App:
         a = tr.get("rate_rad_per_um") or next((p.get("rate_rad_per_um") for p in tr.get("parts", []) if p.get("rate_rad_per_um")), None)
         if a:
             tl.append(("Twist", f"{a * 1e3:.4g} rad/mm (period {abs(2 * np.pi / a) / 1e3:.3g} mm)"))
+        co = r.data.get("coordinates") or {}
+        if co.get("system") == "cylindrical":
+            tl.append(("Cylindrical, R_ref", f"{co.get('reference_radius', 0):g} µm"))
         df = pd.DataFrame(r.mode_rows())
         tl.append(("Modes", str(len(df))))
         if "elapsed_s" in r.data:
             tl.append(("Run time", f"{r.data['elapsed_s']:.1f} s"))
         self.res_tiles.object = tiles_html(tl)
         self.res_info.object = kv_html(r.info_rows()) if r.info_rows() else "<div class='cx-note'>No solver information.</div>"
-        first = [c for c in ("solve", "mode", "wavelength_um", "neff", "neff_imag", "neff_lab_estimate",
+        first = [c for c in ("solve", "mode", "wavelength_um", "m", "m_imag", "quality_factor", "fsr_GHz", "neff",
+                             "neff_imag", "neff_lab_estimate",
                              "angular_momentum_jz", "circular_polarisation", "group_index", "te_fraction",
                              "loss_dB_per_cm", "effective_area_um2", "beta2_ps2_per_km", "D_ps_per_nm_km") if c in df]
         drop = [c for c in df.columns if c in ("field_file", "fem_file")]
@@ -1599,7 +1712,9 @@ class App:
             return float(v) if v is not None and isinstance(v, (int, float, np.floating)) and np.isfinite(v) else None
 
         tl = [("Mode", f"{int(row['mode'])} at {row.get('wavelength_um', float('nan')):g} µm")]
-        for k, lab, fmt in (("neff", "n_eff", "{:.6f}"), ("neff_lab_estimate", "n_eff lab (β − jα)/k₀", "{:.6f}"),
+        for k, lab, fmt in (("m", "azimuthal order m", "{:.6f}"), ("m_imag", "Im m", "{:.3e}"),
+                            ("quality_factor", "radiation Q", "{:.4g}"), ("fsr_GHz", "FSR (GHz)", "{:.2f}"),
+                            ("neff", "n_eff", "{:.6f}"), ("neff_lab_estimate", "n_eff lab (β − jα)/k₀", "{:.6f}"),
                             ("angular_momentum_jz", "⟨J_z⟩", "{:+.3f}"), ("circular_polarisation", "circular pol. S₃",
                                                                          "{:+.3f}"),
                             ("group_index", "n_g", "{:.5f}"),
@@ -2179,6 +2294,8 @@ class App:
         self.ac_wl = pn.widgets.FloatInput(name="λ (µm)", value=1.55, step=0.01, start=1e-3, width=100)
         self.ac_sbs = pn.widgets.Button(name="Set q = 2β (backward SBS)", width=210, align="end")
         self.ac_sbs.on_click(self._ac_set_sbs)
+        self.ac_sbs_row = pn.Row(self.ac_neff, self.ac_wl, self.ac_sbs)
+        self.ac_q_note = note("")
         self.ac_modes = pn.widgets.IntInput(name="Modes per q", value=12, start=1, end=400, width=110)
         self.ac_degree = pn.widgets.IntSlider(name="Degree (Lagrange)", start=1, end=4, value=2, width=150)
         self.ac_bc = pn.widgets.Select(name="Domain edges (default)", options={"free": "free", "clamped": "fixed"},
@@ -2244,6 +2361,12 @@ class App:
         self.bc_job: M.Job | None = None
         self.bc_apply = pn.widgets.RadioButtonGroup(options={"clamp (fixed)": "fixed", "free": "free"}, value="fixed",
                                                     button_type="primary", button_style="outline", width=230)
+        side_opts = {"(default)": "", "free": "free", "clamped": "fixed", "symmetric (u_n = 0)": "symmetric",
+                     "antisymmetric (u_t = 0)": "antisymmetric"}
+        self.bc_sides = {sd: pn.widgets.Select(name=sd, options=side_opts, value="", width=165)
+                         for sd in ("left", "right", "bottom", "top")}
+        for w in self.bc_sides.values():
+            w.param.watch(self._bc_side, "value")
         self.bc_find = pn.widgets.Button(name="Find boundary segments", button_type="primary", width=200)
         self.bc_find.on_click(self._bc_start_mesh)
         self.bc_reset = pn.widgets.Button(name="Make all free", button_type="light", width=130)
@@ -2279,6 +2402,11 @@ class App:
                           "(vacuum, air) are left out, so the solid surface is traction-free. The full anisotropic "
                           "stiffness and the crystal orientations of <b>Materials &amp; orientation</b> are used. Twist "
                           "and symmetry are optical-only for now."))),
+            card("Sides of the rectangular domain", pn.Row(*self.bc_sides.values()),
+                 note("Per-side conditions where the solid touches the domain edge, over the default. Mirror planes: "
+                      "<b>symmetric</b> (normal displacement 0, shear traction free) and <b>antisymmetric</b> "
+                      "(tangential displacement 0). In cylindrical coordinates symmetric top and bottom give the "
+                      "plane-strain and antisymmetric the anti-plane modes of an infinite cylinder.")),
             self.ac_pml_card,
             card("Boundary conditions of the solid (click a segment, or drag a box / lasso over several)",
                  pn.Row(self.bc_find, pn.pane.HTML("<div class='cx-note' style='padding-top:8px'>then set:</div>",
@@ -2289,11 +2417,8 @@ class App:
                       "(u = 0). Each picked segment is stored in the input as a point on it "
                       "(<code>solver.boundary.segments</code>), so the choice survives remeshing.")))
         left = pn.Column(
-            card("Axial wavenumber", self.ac_mode, self.ac_q, pn.Row(self.ac_q0, self.ac_q1, self.ac_nq),
-                 pn.Row(self.ac_neff, self.ac_wl, self.ac_sbs),
-                 note("Elastic modes at fixed axial wavenumber q: displacement u exp(i(qz − Ωt)); the solver returns "
-                      "the frequencies Ω/2π. Backward Brillouin scattering couples to q = 2β = 4π n<sub>eff</sub>/λ. "
-                      "A sweep over q gives the dispersion curves (<b>Dispersion</b> tab).")),
+            card("Axial wavenumber / azimuthal order", self.ac_mode, self.ac_q, pn.Row(self.ac_q0, self.ac_q1, self.ac_nq),
+                 self.ac_sbs_row, self.ac_q_note),
         )
         right = pn.Column(
             card("Solver", pn.Row(self.ac_modes, self.ac_degree), self.ac_target,
@@ -2318,11 +2443,34 @@ class App:
                   self.ac_pml_d, self.ac_pml_order, self.ac_pml_R, self.ac_pml_kt):
             w.param.watch(self._on_ac_forms, "value")
 
+    def _ac_cylindrical(self) -> bool:
+        return P.cylindrical_spec(self.cfg) is not None
+
     def _ac_visibility(self) -> None:
         single = self.ac_mode.value == "single q"
+        cyl = self._ac_cylindrical()
         self.ac_q.visible = single
         for w in (self.ac_q0, self.ac_q1, self.ac_nq):
             w.visible = not single
+        self.ac_nq.visible = not single and not cyl
+        self.ac_sbs_row.visible = not cyl
+        if cyl:
+            self.ac_q.name, self.ac_q0.name, self.ac_q1.name = "azimuthal order m", "From m", "To m (step 1)"
+            self.ac_q.step = self.ac_q0.step = self.ac_q1.step = 1
+            self.ac_modes.name = "Modes per m"
+            self.ac_q_note.object = (
+                "<div class='cx-note'>Cylindrical coordinates (<b>Structure</b>): give the azimuthal order m, "
+                "u ~ exp(i(mφ − Ωt)) with components (u<sub>r</sub>, u<sub>y</sub>, u<sub>φ</sub>); the solver returns "
+                "the frequencies Ω/2π. A sweep runs every integer m in the range (<b>Dispersion</b> plots f against "
+                "m). Velocities refer to the reference radius R.</div>")
+        else:
+            self.ac_q.name, self.ac_q0.name, self.ac_q1.name = "q (1/µm)", "From (1/µm)", "To (1/µm)"
+            self.ac_q.step = self.ac_q0.step = self.ac_q1.step = 0.1
+            self.ac_modes.name = "Modes per q"
+            self.ac_q_note.object = (
+                "<div class='cx-note'>Elastic modes at fixed axial wavenumber q: displacement u exp(i(qz − Ωt)); the "
+                "solver returns the frequencies Ω/2π. Backward Brillouin scattering couples to q = 2β = "
+                "4π n<sub>eff</sub>/λ. A sweep over q gives the dispersion curves (<b>Dispersion</b> tab).</div>")
         self.ac_nx.disabled = self.ac_ny.disabled = not self.ac_fields.value
         for w in (self.ac_pml_shape, self.ac_pml_d, self.ac_pml_order, self.ac_pml_R, self.ac_pml_kt):
             w.disabled = not self.ac_pml_on.value
@@ -2353,8 +2501,9 @@ class App:
         s = cfg.get("solver") or {}
         self._syncing = True
         try:
-            if cfg.get("wavenumber") is not None:
-                qs = M.wavelengths_of({"wavelength": cfg["wavenumber"]})
+            qspec = cfg.get("azimuthal_order") if P.cylindrical_spec(cfg) is not None else cfg.get("wavenumber")
+            if qspec is not None:
+                qs = M.orders_of(qspec)
                 if len(qs) == 1:
                     self.ac_mode.value, self.ac_q.value = "single q", qs[0]
                 elif qs:
@@ -2407,8 +2556,14 @@ class App:
             self.ac_solids.object = f"<div class='cx-note'>Materials could not be checked: {html.escape(str(e))}</div>"
 
     def _ac_input(self) -> dict[str, Any]:
+        cyl = self._ac_cylindrical()
         if self.ac_mode.value == "single q":
             q: Any = float(self.ac_q.value)
+            if cyl:
+                q = int(round(q))
+        elif cyl:
+            a, b = int(round(self.ac_q0.value)), int(round(self.ac_q1.value))
+            q = {"start": a, "stop": max(a, b), "step": 1}
         else:
             a, b, n = float(self.ac_q0.value), float(self.ac_q1.value), int(self.ac_nq.value)
             step = (b - a) / (n - 1)
@@ -2427,6 +2582,7 @@ class App:
             else:
                 pml.pop("k_transverse", None)
         return M.acoustic_input(self.cfg, q, num_modes=int(self.ac_modes.value), degree=int(self.ac_degree.value),
+                                key="azimuthal_order" if cyl else "wavenumber",
                                 boundary=self._bc_input(), frequency_target_GHz=self.ac_target.value, grid=grid,
                                 pml=pml)
 
@@ -2488,7 +2644,12 @@ class App:
         try:
             self.ac_table.value = df
             self.ac_table.formatters = {c: NumberFormatter(format=_num_format(c)) for c in df.columns if df[c].dtype.kind == "f"}
-            self.ac_table.selection = [0] if len(df) else []
+            first = 0
+            if "frequency_GHz" in df and len(df):  # skip rigid-body (zero-frequency) modes of a free solid
+                f = pd.to_numeric(df["frequency_GHz"], errors="coerce").abs()
+                moving = np.flatnonzero(f.to_numpy() > 1e-3 * np.nanmax(f.to_numpy()))
+                first = int(moving[0]) if len(moving) else 0
+            self.ac_table.selection = [first] if len(df) else []
         finally:
             self._syncing = False
         self._ac_plot()
@@ -2496,7 +2657,9 @@ class App:
 
     def _ac_plot(self) -> None:
         sel = self.ac_table.selection[0] if self.ac_table.selection else None
-        self.ac_fig.object = P.acoustic_dispersion_figure(self.ac_rows, self.ac_y.value, selected=sel)
+        cyl = bool(self.ac_results and self.ac_results.data.get("coordinates"))
+        self.ac_fig.object = P.acoustic_dispersion_figure(self.ac_rows, self.ac_y.value, selected=sel,
+                                                          x="azimuthal_order" if cyl else "q_per_um")
 
     def _ac_click(self, event) -> None:
         pts = (event.new or {}).get("points") or []
@@ -2508,7 +2671,9 @@ class App:
             return
         i = self.ac_table.selection[0]
         row = self.ac_rows[i]
-        tl = [("Mode", f"{row['mode']} at q = {row['q_per_um']:g} /µm"), ("Frequency", f"{row['frequency_GHz']:.6g} GHz"),
+        at = (f"m = {row['azimuthal_order']:g}" if self._ac_cylindrical() and row.get("azimuthal_order") is not None
+              else f"q = {row['q_per_um']:g} /µm")
+        tl = [("Mode", f"{row['mode']} at {at}"), ("Frequency", f"{row['frequency_GHz']:.6g} GHz"),
               ("Family", row.get("family") or "-")]
         for k, lab, fmt in (("azimuthal_order", "azimuthal order", "{:.3f}"), ("phase_velocity_m_per_s", "v_p (m/s)", "{:.1f}"),
                             ("group_velocity_m_per_s", "v_g (m/s)", "{:.1f}"), ("axial_fraction", "axial |u_z|² fraction", "{:.3f}"),
@@ -2553,9 +2718,24 @@ class App:
         self._syncing = True
         try:
             self.ac_bc.value = self.bc_spec["default"]
+            for sd, w in self.bc_sides.items():
+                w.value = self.bc_spec.get(sd, "")
         finally:
             self._syncing = False
         self._bc_refresh()
+
+    def _bc_side(self, event) -> None:
+        if self._syncing:
+            return
+        spec = dict(B.normalise(self.bc_spec))
+        for sd, w in self.bc_sides.items():
+            if w.value:
+                spec[sd] = w.value
+            else:
+                spec.pop(sd, None)
+        self.bc_spec = spec
+        self._bc_refresh()
+        self._on_ac_forms()
 
     def _bc_default(self, event) -> None:
         if self._syncing:
@@ -2569,6 +2749,8 @@ class App:
         self._syncing = True
         try:
             self.ac_bc.value = "free"
+            for w in self.bc_sides.values():
+                w.value = ""
         finally:
             self._syncing = False
         self._bc_refresh()
@@ -2577,7 +2759,7 @@ class App:
     def _bc_start_mesh(self, event=None) -> None:
         if self.bc_job and self.bc_job.running:
             return
-        cfg = M.acoustic_input(self.cfg, 1.0)
+        cfg = M.acoustic_input(self.cfg, 1.0, key="azimuthal_order" if self._ac_cylindrical() else "wavenumber")
         try:
             self.bc_job, self.bc_mesh_path = M.start_mesh(self.workspace, cfg, folder="_bc_mesh")
         except Exception as e:  # noqa: BLE001

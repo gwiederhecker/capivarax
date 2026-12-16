@@ -18,6 +18,7 @@ dependencies:
   - pyyaml
   - pytest
   - jsonschema
+  - mpmath          # exact complex-order Bessel functions (cylindrical PML benchmark)
   - matplotlib
   # browser UI (capivarax ui)
   - panel>=1.4

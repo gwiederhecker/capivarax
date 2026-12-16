@@ -52,7 +52,7 @@ from dolfinx.mesh import create_submesh, exterior_facet_indices, meshtags
 from petsc4py import PETSc
 from slepc4py import SLEPc
 
-from .boundary import facet_conditions, match_curves
+from .boundary import facet_conditions, match_curves, mirror_facets
 from .boundary import normalise as normalise_boundary
 from .geometry import MeshBundle
 from .materials import MaterialLibrary
@@ -118,17 +118,27 @@ class ElasticMode:
         return complex(self.omega, self.omega_imag)
 
 
-def _voigt_strains(u, Jinv=None):
+def _voigt_strains(u, Jinv=None, r=None):
     """(S_t, S_z) as UFL 6-vectors (engineering shear strains, Voigt order xx yy zz yz xz xy).
 
     ``Jinv`` (2x2 UFL matrix): transverse derivatives in complex-stretched coordinates (PML),
-    ``d/dx~_j = sum_k d/dxi_k (J^{-1})_{kj}``."""
+    ``d/dx~_j = sum_k d/dxi_k (J^{-1})_{kj}``.
+
+    ``r`` (cylindrical coordinates; complex-stretched with a radial PML): ``(x, y, z)`` are the
+    local ``(r, axis, phi)`` components, ``u ~ exp(i m phi)`` and ``S = S_t + i m S_z`` with the
+    physical strains ``e_phiphi = (u_r + i m u_phi)/r``, ``2 e_yphi = d_y u_phi + i m u_y/r``,
+    ``2 e_rphi = d_r u_phi - u_phi/r + i m u_r/r``: the hoop terms ``u_r/r`` and ``-u_phi/r`` join
+    ``S_t`` and ``S_z`` is divided by ``r``."""
     ux, uy, uz = u[0], u[1], u[2]
     G = ufl.grad(u)  # 3x2, G[i, k] = d u_i / d xi_k
     if Jinv is not None:
         G = G * Jinv
-    St = ufl.as_vector([G[0, 0], G[1, 1], 0 * ux, G[2, 1], G[2, 0], G[0, 1] + G[1, 0]])
-    Sz = ufl.as_vector([0 * ux, 0 * ux, uz, uy, ux, 0 * ux])
+    if r is None:
+        St = ufl.as_vector([G[0, 0], G[1, 1], 0 * ux, G[2, 1], G[2, 0], G[0, 1] + G[1, 0]])
+        Sz = ufl.as_vector([0 * ux, 0 * ux, uz, uy, ux, 0 * ux])
+    else:
+        St = ufl.as_vector([G[0, 0], G[1, 1], ux / r, G[2, 1], G[2, 0] - uz / r, G[0, 1] + G[1, 0]])
+        Sz = ufl.as_vector([0 * ux, 0 * ux, uz / r, uy / r, ux / r, 0 * ux])
     return St, Sz
 
 
@@ -145,6 +155,13 @@ class ElasticModeSolver:
         for r in self.regions:
             if r.material not in library:
                 raise KeyError(f"region {r.name!r}: material {r.material!r} not in library {library.names()}")
+        geo = bundle.geometry
+        #: cylindrical coordinates (axisymmetric resonator): the eigen-parameter q is the azimuthal order m
+        self.cyl = None
+        if geo.cylindrical:
+            from .transforms import Cylindrical
+
+            self.cyl = Cylindrical.from_spec(geo.coordinates)
         self.solid_regions = [r for r in self.regions if is_solid(library[r.material])]
         if not self.solid_regions:
             raise ValueError("acoustic solver: no region has a material with density and stiffness "
@@ -177,8 +194,9 @@ class ElasticModeSolver:
         self._x = ufl.SpatialCoordinate(msh)
         self.pml = bundle.geometry.pml_transform()
         md = None
-        if self.pml is not None:
-            self.pml.setup(msh)
+        if self.pml is not None or self.cyl is not None:
+            if self.pml is not None:
+                self.pml.setup(msh)
             qd = getattr(self.pml, "quadrature_degree", None)
             md = {"quadrature_degree": int(qd or 2 * s.degree + 2 * (msh.geometry.cmap.degree - 1) + 2)}
         self.dx = ufl.Measure("dx", domain=msh, subdomain_data=self.cell_tags, metadata=md)
@@ -188,10 +206,13 @@ class ElasticModeSolver:
 
         u, v = ufl.TrialFunction(self.V), ufl.TestFunction(self.V)
         C, rho, dx = self.C_fn, self.rho_fn, self.dx
+        # cylindrical: real radius (post-processing weight) and radius in the operator (stretched by a PML)
+        self.r_weight = 1.0 if self.cyl is None else self.cyl.radius(self._x)
         if self.pml is None:
-            Stu, Szu = _voigt_strains(u)
-            Stv, Szv = _voigt_strains(v)
-            w = 1.0
+            r = None if self.cyl is None else self.cyl.radius(self._x)
+            Stu, Szu = _voigt_strains(u, r=r)
+            Stv, Szv = _voigt_strains(v, r=r)
+            w = 1.0 if r is None else r
             self.w_phys = 1.0
         else:
             # Complex stretch: grad~ = grad J^{-1}, dA~ = det J dA.  The sesquilinear forms use the
@@ -200,9 +221,10 @@ class ElasticModeSolver:
             J = self.pml.jacobian(self._x)
             J2 = ufl.as_matrix(((J[0, 0], J[0, 1]), (J[1, 0], J[1, 1])))
             Ji = ufl.inv(J2)
-            Stu, Szu = _voigt_strains(u, Ji)
-            Stv, Szv = _voigt_strains(v, ufl.conj(Ji))
-            w = ufl.det(J2)
+            rt = None if self.cyl is None else self.cyl.radius(self.pml.map(self._x))  # r~ (complex)
+            Stu, Szu = _voigt_strains(u, Ji, rt)
+            Stv, Szv = _voigt_strains(v, ufl.conj(Ji), None if rt is None else ufl.conj(rt))
+            w = ufl.det(J2) * (1.0 if rt is None else rt)
             self.w_phys = self.pml.physical_weight(self._x)
         forms = {
             "K0": w * ufl.inner(C * Stu, Stv) * dx,
@@ -228,6 +250,12 @@ class ElasticModeSolver:
     def region_density(self, region) -> float:
         return float(self.lib[region.material].density)
 
+    @property
+    def q_scale(self) -> float:
+        """Physical wavenumber (1/um) per unit eigen-parameter: 1, or 1/R_ref in cylindrical
+        coordinates (``q = m``, the azimuthal order; wavenumber at the reference radius ``m / R``)."""
+        return 1.0 if self.cyl is None else 1.0 / self.cyl.R
+
     def _fill_materials(self) -> None:
         self.c_ref = max(float(np.abs(self.region_stiffness(r)).max()) for r in self.solid_regions)
         self.rho_ref = max(self.region_density(r) for r in self.solid_regions)
@@ -243,6 +271,15 @@ class ElasticModeSolver:
             C = self.region_stiffness(r)
             if np.abs(C - C.T).max() > 1e-9 * np.abs(C).max():
                 raise ValueError(f"region {r.name!r}: stiffness is not symmetric")
+            if self.cyl is not None and self.cyl.tensor_frame == "lab":
+                from .transforms import axisymmetric_tensor_error
+
+                if axisymmetric_tensor_error(C) > 1e-9:
+                    raise ValueError(
+                        f"cylindrical coordinates: region {r.name!r} ({r.material}) has a stiffness that is not "
+                        "invariant under rotation about the axis (y) (e.g. cubic Si), so the resonator is not "
+                        "axisymmetric in the lab frame. Use an isotropic or hexagonal material with its c-axis "
+                        "along y, or geometry.coordinates.tensor_frame: local (crystal axes co-rotating with phi)")
             C_arr[Cd.list[cells, 0]] = (C / self.c_ref).reshape(36)
             r_arr[rd.list[cells, 0]] = self.region_density(r) / self.rho_ref
         if np.isnan(C_arr).any():
@@ -379,15 +416,62 @@ class ElasticModeSolver:
         if b.get("segments") and not self.bundle.edges:
             raise ValueError("boundary segments need a mesh built by capivarax.geometry.build_mesh")
         ext, ends, curve = self.surface_facets()
-        fixed = facet_conditions(b, ends, curve, self.bundle.geometry.bounding_box())
+        bbox = self.bundle.geometry.bounding_box()
+        fixed = facet_conditions(b, ends, curve, bbox)
         self.clamped_facets = ext[fixed]
-        if not len(self.clamped_facets):
-            return []
         fdim = self.mesh.topology.dim - 1
-        dofs = fem.locate_dofs_topological(self.V, fdim, self.clamped_facets)
-        zero = fem.Function(self.V)
-        zero.x.array[:] = 0.0
-        return [fem.dirichletbc(zero, dofs)]
+        bcs = []
+        if len(self.clamped_facets):
+            dofs = fem.locate_dofs_topological(self.V, fdim, self.clamped_facets)
+            zero = fem.Function(self.V)
+            zero.x.array[:] = 0.0
+            bcs.append(fem.dirichletbc(zero, dofs))
+        self.mirror_facets = {}
+        for c, mask in mirror_facets(b, ends, fixed, bbox).items():
+            if mask.any():
+                self.mirror_facets[c] = ext[mask]
+                bcs.append(self._component_bc(c, ext[mask]))
+        # cylindrical: regularity on the rotation axis (r = 0), set per azimuthal order in set_order()
+        self.axis_facets = np.zeros(0, np.int32)
+        if self.cyl is not None and len(ends):
+            x0, y0, x1, y1 = bbox
+            tol = 1e-8 * float(np.hypot(x1 - x0, y1 - y0))
+            on_axis = np.all(np.abs(ends[..., 0] - self.cyl.axis) <= tol, axis=1) & ~fixed
+            self.axis_facets = ext[on_axis]
+        self._base_bcs = bcs
+        self._axis_order = None
+        return list(bcs)
+
+    def _component_bc(self, c: int, facets):
+        fdim = self.mesh.topology.dim - 1
+        dofs = fem.locate_dofs_topological(self.V.sub(c), fdim, facets)
+        return fem.dirichletbc(PETSc.ScalarType(0), dofs, self.V.sub(c))
+
+    @staticmethod
+    def axis_components(m: float) -> tuple[int, ...]:
+        """Displacement components (r, y, phi) = (0, 1, 2) that vanish on the axis for order ``m``:
+        ``m = 0``: ``u_r = u_phi = 0``; ``|m| = 1``: ``u_y = 0`` (``u_r + i m u_phi = 0`` follows weakly
+        from the finite hoop strain); ``|m| >= 2``: all."""
+        k = abs(int(round(m)))
+        return (0, 2) if k == 0 else ((1,) if k == 1 else (0, 1, 2))
+
+    def set_order(self, q: float) -> None:
+        """Cylindrical coordinates: apply the axis conditions of azimuthal order ``m = q``."""
+        if self.cyl is None or not len(self.axis_facets):
+            return
+        comps = self.axis_components(q)
+        if self._axis_order == comps:
+            return
+        self.bcs = list(self._base_bcs) + [self._component_bc(c, self.axis_facets) for c in comps]
+        self._axis_order = comps
+
+    def num_constrained_dofs(self) -> int:
+        bs = self.V.dofmap.index_map_bs
+        n = 0
+        for bc in self.bcs:
+            k = len(bc.dof_indices()[0])
+            n += k * bs if bc.function_space == self.V else k
+        return int(n)
 
     def assemble(self, diag: dict[str, float] | None = None) -> dict[str, PETSc.Mat]:
         diag = diag or {"K0": 1.0, "K1": 0.0, "K2": 0.0, "M": 0.0}
@@ -407,18 +491,20 @@ class ElasticModeSolver:
         """Fixed real axial wavenumber ``q`` (1/um): the ``num_modes`` modes nearest the target
         frequency (default: the lowest modes), ordered by frequency."""
         q = float(q)
+        qp = q * self.q_scale  # physical wavenumber (1/um); m / R_ref in cylindrical coordinates
+        self.set_order(q)
         ft = frequency_target_GHz if frequency_target_GHz is not None else self.settings.frequency_target_GHz
         ws = self.omega_scale
         if ft is None:
             # just below zero: lowest modes; never exactly 0 (rigid-body modes at q = 0)
             L = max(np.ptp(self.mesh.geometry.x[:, 0]), np.ptp(self.mesh.geometry.x[:, 1]))
-            om_ref = self.shear_velocity_min() / UM * max(abs(q), 1.0 / L)
+            om_ref = self.shear_velocity_min() / UM * max(abs(qp), 1.0 / L)
             sigma = -((1e-2 * om_ref / ws) ** 2)
         else:
             sigma = (2 * np.pi * ft * 1e9 / ws) ** 2
         if self.pml is not None:
-            self.set_pml(q, self._target_omega(q, ft))
-        lam_ref = (self.shear_velocity_min() / UM * max(abs(q), 1.0) / ws) ** 2
+            self.set_pml(qp, self._target_omega(qp, ft))
+        lam_ref = (self.shear_velocity_min() / UM * max(abs(qp), 1.0) / ws) ** 2
         big = 1e6 * max(lam_ref, abs(sigma), 1.0)
         A, m = self._operator(q, big)
         eps = SLEPc.EPS().create(self.mesh.comm)
@@ -482,7 +568,7 @@ class ElasticModeSolver:
 
     def _normalise(self, md: ElasticMode) -> None:
         """Scale to int rho~ |u|^2 dA = 1 (rho~ = rho / rho_ref, lengths in um) and fix the phase."""
-        n2 = self._scalar(self.w_phys * self.rho_fn * ufl.inner(md.u, md.u) * self.dx).real
+        n2 = self._scalar(self.w_phys * self.r_weight * self.rho_fn * ufl.inner(md.u, md.u) * self.dx).real
         if n2 > 0:
             md.u.x.array[:] /= np.sqrt(n2)
         arr = md.u.x.array
@@ -576,10 +662,13 @@ class ElasticModeSolver:
         if md.omega <= 0:
             return float("nan")
         dlam_dq = self.dlambda_dq(md)
-        # Omega^2 = lambda ws^2; q[1/m] = q[1/um] / UM
+        # Omega^2 = lambda ws^2; q[1/m] = q[1/um] / UM; cylindrical: q = m, wavenumber m / R
+        dlam_dq = dlam_dq / self.q_scale
         return float((dlam_dq * self.omega_scale**2 * UM / (2 * md.omega_complex)).real)
 
     def mode_properties(self, md: ElasticMode) -> dict[str, Any]:
+        if self.cyl is not None:
+            return self._mode_properties_cyl(md)
         u, dx = md.u, self.dx
         rho = self.rho_fn * self.w_phys  # integrals over the physical region (PML excluded)
         xc, yc = self.settings.center
@@ -632,6 +721,52 @@ class ElasticModeSolver:
             out["attenuation_per_m"] = alpha
             out["loss_dB_per_cm"] = 20 / np.log(10) * alpha / 100
         out["family"] = classify(out)
+        md.data.update(out)
+        return out
+
+
+    def _leaky_props(self, md: ElasticMode, out: dict[str, Any], tot: float, weight) -> None:
+        alltot = self._scalar(weight * self.rho_fn * ufl.inner(md.u, md.u) * self.dx).real
+        out["pml_energy_fraction"] = 1 - tot / alltot if alltot else float("nan")
+        wi = md.omega_imag
+        out["frequency_imag_GHz"] = wi / (2 * np.pi) / 1e9
+        out["quality_factor"] = md.omega / (-2 * wi) if wi < 0 else float("inf")
+        vg = out["group_velocity_m_per_s"]
+        alpha = -wi / vg if np.isfinite(vg) and vg != 0 else float("nan")
+        out["attenuation_per_m"] = alpha
+        out["loss_dB_per_cm"] = 20 / np.log(10) * alpha / 100
+
+    def _mode_properties_cyl(self, md: ElasticMode) -> dict[str, Any]:
+        """Cylindrical coordinates: ``q`` is the azimuthal order ``m``; components are local
+        ``(r, y, phi)``; integrals carry the weight ``r``; velocities refer to the reference radius
+        (phase ``Omega R / m``, group ``R dOmega/dm``)."""
+        u, dx = md.u, self.dx
+        wr = self.r_weight
+        rho = self.rho_fn * self.w_phys * wr
+        tot = self._scalar(rho * ufl.inner(u, u) * dx).real
+        comp = [self._scalar(rho * ufl.real(u[i] * ufl.conj(u[i])) * dx).real / tot for i in range(3)]
+        frac = {reg.name: self._scalar(rho * ufl.inner(u, u) * dx(reg.tag)).real / tot for reg in self.solid_regions}
+        R = self.cyl.R
+        m = md.q
+        qp = m / R
+        out = {
+            "index": md.index,
+            "azimuthal_order": m,
+            "reference_radius_um": R,
+            "wavenumber_per_um": qp,
+            "frequency_GHz": md.frequency_GHz,
+            "omega_rad_per_s": md.omega,
+            "phase_velocity_m_per_s": md.omega / (qp / UM) if m != 0 else float("inf"),
+            "group_velocity_m_per_s": self.group_velocity(md),
+            "displacement_fraction": {"r": comp[0], "y": comp[1], "phi": comp[2]},
+            "axial_fraction": comp[1],
+            "torsional_fraction": comp[2],
+            "energy_fraction": frac,
+            "residual": md.residual,
+        }
+        if self.pml is not None:
+            self._leaky_props(md, out, tot, wr)
+        out["family"] = ("antiplane" if comp[1] > 0.99 else "inplane" if comp[1] < 0.01 else "mixed") + f" m={m:g}"
         md.data.update(out)
         return out
 

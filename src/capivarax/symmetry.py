@@ -66,6 +66,11 @@ def apply_symmetry(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] 
     if twist_rate((cfg.get("geometry") or {}).get("twist")) != 0.0:
         raise ValueError("geometry.symmetry cannot be combined with geometry.twist: a twisted guide is "
                          "chiral and has no mirror planes; solve the full cross-section")
+    coords = (cfg.get("geometry") or {}).get("coordinates")
+    system = coords if isinstance(coords, str) else (coords or {}).get("system", "cartesian")
+    if str(system).lower() == "cylindrical" and "x" in planes:
+        raise ValueError("geometry.symmetry: in cylindrical coordinates x is the radius; only the axial "
+                         "mirror plane y is allowed")
     out = copy.deepcopy(cfg)
     g = out["geometry"]
     g.pop("symmetry", None)

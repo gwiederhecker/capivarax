@@ -45,17 +45,27 @@ def main(argv: list[str] | None = None) -> int:
         if res.get("physics") == "acoustic":
             for s in res["solves"]:
                 for md in s["modes"]:
-                    print(f"q={s['wavenumber_per_um']:.6g}/um mode {md['index']}: f={md['frequency_GHz']:.6f} GHz"
+                    at = (f"m={s['azimuthal_order']:g}" if "azimuthal_order" in s
+                          else f"q={s['wavenumber_per_um']:.6g}/um")
+                    print(f"{at} mode {md['index']}: f={md['frequency_GHz']:.6f} GHz"
                           f"  v_p={md['phase_velocity_m_per_s']:.1f}  v_g={md['group_velocity_m_per_s']:.1f} m/s"
-                          f"  n={md['azimuthal_order']:.2f} ({md['family']})"
+                          f"  n={float(md['azimuthal_order']):.2f} ({md['family']})"
                           + (f"  Im f={md['frequency_imag_GHz']:.4e} GHz  Q={md['quality_factor']:.4g}"
                              f"  loss={md['loss_dB_per_cm']:.4g} dB/cm  PML {md['pml_energy_fraction']:.3f}"
                              if "frequency_imag_GHz" in md else ""))
             return 0
         for s in res["solves"]:
             key = f"wl={s['wavelength_um']}" if "wavelength_um" in s else f"beta={s['beta_per_um']}"
+            if "azimuthal_order" in s:
+                key = f"m={s['azimuthal_order']:g}"
             for md in s["modes"]:
-                print(f"{key} mode {md['index']}: neff={md['neff'][0]:.8f}{md['neff'][1]:+.2e}j"
+                cyl = ""
+                if "azimuthal_order" in md:
+                    m = md["azimuthal_order"]
+                    cyl = f"m={m[0]:.6f}{m[1]:+.2e}j  " + (f"lambda={md['wavelength_um']:.8f}um  " if "azimuthal_order" in s
+                                                           else "")
+                    cyl += f"Q={md['quality_factor']:.4g}  " if "quality_factor" in md and m[1] > 0 else ""
+                print(f"{key} mode {md['index']}: {cyl}neff={md['neff'][0]:.8f}{md['neff'][1]:+.2e}j"
                       f"  ng={md.get('group_index', float('nan')):.5f}  TE-frac={md['te_fraction']:.3f}")
         return 0
     if args.cmd == "mesh":

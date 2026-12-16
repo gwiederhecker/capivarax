@@ -224,9 +224,51 @@ def geometry_figure(cfg: dict[str, Any], highlight: str | None = None, height: i
         if sides:
             fig.add_annotation(x=x1 - d / 2 if "right" in sides else x0 + d / 2, y=cy + h / 4, text="PML", textangle=-90,
                                showarrow=False, font=dict(color="#444", size=11))
-    fig.update_xaxes(title="x (µm)")
-    fig.update_yaxes(title="y (µm), wafer normal")
+    coords = cylindrical_spec(cfg)
+    if coords is not None:
+        ax = float(coords.get("axis", 0.0))
+        xs = [float(v) for v in fig.data[0].x if v is not None] if fig.data else [0.0, 1.0]
+        ys = [float(v) for v in fig.data[0].y if v is not None] if fig.data else [0.0, 1.0]
+        y0, y1 = min(ys), max(ys)
+        pad = 0.08 * (y1 - y0 or 1.0)
+        if ax >= min(xs) - 0.3 * (max(xs) - min(xs)):  # axis near the domain: draw it
+            fig.add_shape(type="line", x0=ax, x1=ax, y0=y0 - pad, y1=y1 + pad,
+                          line=dict(color="#1f5fbf", width=2, dash="dashdot"))
+            fig.add_annotation(x=ax, y=y1 + pad, text="rotation axis (r = 0)", showarrow=False, xanchor="left",
+                               xshift=4, font=dict(color="#1f5fbf", size=11))
+        else:  # far away (a large ring): only say where it is
+            fig.add_annotation(x=min(xs), y=0.5 * (y0 + y1), text=f"← rotation axis at x = {ax:g} µm", showarrow=False,
+                               xanchor="right", xshift=-6, font=dict(color="#1f5fbf", size=11), textangle=-90)
+        R = coords.get("reference_radius")
+        try:  # resolved value (default: outer radius of the regions)
+            from ..geometry import Geometry
+
+            R = Geometry.from_dict(cfg["geometry"]).coordinates["reference_radius"]
+        except Exception:  # noqa: BLE001
+            pass
+        if isinstance(R, (int, float)):
+            fig.add_shape(type="line", x0=ax + R, x1=ax + R, y0=y0, y1=y1, line=dict(color="#1f5fbf", width=1, dash="dot"))
+            fig.add_annotation(x=ax + R, y=y0, text=f"R_ref = {R:g} µm", showarrow=False, yshift=-10,
+                               font=dict(color="#1f5fbf", size=11))
+        fig.add_annotation(x=0.01, y=0.99, xref="paper", yref="paper", xanchor="left", yanchor="top",
+                           text="cylindrical: meridional cross-section, fields ~ exp(i m φ)", showarrow=False,
+                           bgcolor="rgba(255,255,255,0.8)", font=dict(color="#1f5fbf", size=12))
+        fig.update_xaxes(title=f"x (µm) = r + {ax:g} (radial)" if ax else "x = r (µm), radial")
+        fig.update_yaxes(title="y (µm), along the rotation axis")
+    else:
+        fig.update_xaxes(title="x (µm)")
+        fig.update_yaxes(title="y (µm), wafer normal")
     return _layout(fig, cfg.get("name", ""), equal=True, height=height)
+
+
+def cylindrical_spec(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """``geometry.coordinates`` as a dict when cylindrical (no validation), else ``None``."""
+    c = (cfg.get("geometry") or {}).get("coordinates")
+    if isinstance(c, str):
+        c = {"system": c}
+    if isinstance(c, dict) and str(c.get("system", "cartesian")).lower() == "cylindrical":
+        return c
+    return None
 
 
 # ----------------------------------------------------------------------------- mesh
@@ -523,9 +565,12 @@ FAMILY_COLORS = {"L": "#1f77b4", "T": "#d62728", "F": "#2ca02c", "n2": "#ff7f0e"
 
 
 def acoustic_dispersion_figure(rows: list[dict[str, Any]], y: str = "frequency_GHz", selected: int | None = None,
-                               title: str = "", height: int = 480) -> go.Figure:
-    """Elastic modes against the axial wavenumber q, one colour per family (L, T, F, n2, ...)."""
+                               title: str = "", height: int = 480, x: str = "q_per_um") -> go.Figure:
+    """Elastic modes against the axial wavenumber q (or ``x="azimuthal_order"`` in cylindrical
+    coordinates), one colour per family (L, T, F, n2, ...)."""
     fig = go.Figure()
+    xlab, xhov = ("azimuthal order m", "m = %{x:g}") if x == "azimuthal_order" else ("axial wavenumber q (1/µm)",
+                                                                                      "q = %{x:.4g} /µm")
     fams = sorted({r.get("family") or "mode" for r in rows}, key=lambda k: list(FAMILY_COLORS).index(k)
                   if k in FAMILY_COLORS else 99)
     names = {"L": "L (n = 0)", "T": "T (n = 0, torsional)", "F": "F (n = 1, flexural)"}
@@ -534,18 +579,18 @@ def acoustic_dispersion_figure(rows: list[dict[str, Any]], y: str = "frequency_G
         if not sub:
             continue
         fig.add_trace(go.Scatter(
-            x=[r["q_per_um"] for _, r in sub], y=[r[y] for _, r in sub], mode="markers",
+            x=[r[x] for _, r in sub], y=[r[y] for _, r in sub], mode="markers",
             name=names.get(fam, f"n = {fam[1:]}" if fam.startswith("n") and fam[1:].isdigit() else fam),
             marker=dict(size=7, color=FAMILY_COLORS.get(fam, "#7f7f7f"), line=dict(width=0)),
             customdata=[[i, r["mode"], r.get("phase_velocity_m_per_s") or np.nan, r.get("group_velocity_m_per_s") or np.nan]
                         for i, r in sub],
-            hovertemplate="q = %{x:.4g} /µm<br>%{y:.6g}<br>mode %{customdata[1]}<br>v_p = %{customdata[2]:.1f} m/s"
+            hovertemplate=xhov + "<br>%{y:.6g}<br>mode %{customdata[1]}<br>v_p = %{customdata[2]:.1f} m/s"
                           "<br>v_g = %{customdata[3]:.1f} m/s<extra></extra>"))
     if selected is not None and 0 <= selected < len(rows) and rows[selected].get(y) is not None:
         r = rows[selected]
-        fig.add_trace(go.Scatter(x=[r["q_per_um"]], y=[r[y]], mode="markers", name="selected", hoverinfo="skip",
+        fig.add_trace(go.Scatter(x=[r[x]], y=[r[y]], mode="markers", name="selected", hoverinfo="skip",
                                  marker=dict(size=15, color="rgba(0,0,0,0)", line=dict(width=2, color=INK))))
-    fig.update_xaxes(title="axial wavenumber q (1/µm)")
+    fig.update_xaxes(title=xlab)
     fig.update_yaxes(title=label(y), type="log" if y in ("quality_factor", "loss_dB_per_cm") else None)
     return _layout(fig, title, height=height)
 

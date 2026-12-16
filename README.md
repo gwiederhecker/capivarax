@@ -117,6 +117,7 @@ res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"
 * `docs/formulation.md`: weak form, drivers, boundary handling, group index, extension to twist/PML.
 * `docs/dispersion.md`: GVD, D_int and gamma: method, input, output, validation.
 * `docs/fem_fields.md`: saved mode fields in native FEM form (`fem_*.npz`: nodes, triangles, nodal values) and how to read, evaluate and integrate them.
+* `docs/cylindrical.md`: axisymmetric resonators (rings, disks, rods) in cylindrical coordinates: azimuthal order m (optics), eigenfrequency at given m (acoustics), tensors, PML, infinite-cylinder benchmarks.
 * `docs/twist.md`: helically twisted guides (helicoidal coordinates), angular momentum, PCF example.
 * `docs/validation.md`: what is validated, to what accuracy, and what is not.
 
