@@ -1,0 +1,23 @@
+# Elastic modes of an "infinite" silica rod (radius 0.5 um, the rod of silica_rod_acoustic.yaml)
+# in cylindrical coordinates, at fixed azimuthal order m (u ~ exp(i(m phi - Omega t))).
+# The strip 0 < r < 0.5 um contains the rotation axis (x = 0), where the regularity conditions
+# of each m are applied automatically; the outer surface r = 0.5 um is traction-free.
+# Symmetric top and bottom (u_y = 0) give the plane-strain modes of the infinite rod
+# (Pochhammer-Chree at zero axial wavenumber); antisymmetric (u_r = u_phi = 0) the anti-plane modes,
+# J_m'(Omega a / c_T) = 0.  Exact values: capivarax.axisym_analytic, validation/cylindrical_resonators.py.
+name: infinite silica rod, a = 0.5 um, plane strain
+physics: acoustic
+materials:
+  library: [builtin, numbat]
+geometry:
+  coordinates: {system: cylindrical, axis: 0.0}
+  domain: {shape: rectangle, center: [0.25, 0.025], width: 0.5, height: 0.05, material: SiO2_2013_Laude}
+  mesh: {size: 0.02}
+azimuthal_order: {start: 0, stop: 6, step: 1}
+solver:
+  num_modes: 6
+  element: {degree: 3}
+  boundary: {default: free, top: symmetric, bottom: symmetric}
+output:
+  directory: out_cylinder_infinite_acoustic
+  fields: {grid: [101, 11]}

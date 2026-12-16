@@ -236,6 +236,52 @@
           "minItems": 4,
           "maxItems": 4,
           "description": "Internal (set by geometry.symmetry on circular domains): keep only the box [x0, y0, x1, y1] of the domain"
+        },
+        "coordinates": {
+          "description": "Coordinate system. cartesian (default): straight guide along z. cylindrical: axisymmetric resonator; mesh x = r + axis (radial, r >= 0), y = axial (rotation axis), z = azimuth phi; optics finds the azimuthal order m (beta = m / reference_radius), acoustics the frequency at given azimuthal_order",
+          "oneOf": [
+            {
+              "enum": [
+                "cartesian",
+                "cylindrical"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "system": {
+                  "enum": [
+                    "cartesian",
+                    "cylindrical"
+                  ]
+                },
+                "axis": {
+                  "type": "number",
+                  "description": "x position of the rotation axis (um); default 0"
+                },
+                "reference_radius": {
+                  "description": "R_ref (um): n_eff = m/(k0 R_ref), beta = m/R_ref; default (auto) the largest x - axis of the regions",
+                  "oneOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "const": "auto"
+                    }
+                  ]
+                },
+                "tensor_frame": {
+                  "enum": [
+                    "lab",
+                    "local"
+                  ],
+                  "description": "lab: tensors in the fixed lab frame, must be invariant under rotation about y; local: tensors in the local (r, y, phi) = (x, y, z) frame (co-rotating crystal axes)"
+                }
+              }
+            }
+          ]
         }
       }
     },
@@ -397,7 +443,10 @@
                     "pmc",
                     "free",
                     "fixed",
-                    "clamped"
+                    "clamped",
+                    "symmetric",
+                    "antisymmetric",
+                    "roller"
                   ]
                 },
                 "right": {
@@ -406,7 +455,10 @@
                     "pmc",
                     "free",
                     "fixed",
-                    "clamped"
+                    "clamped",
+                    "symmetric",
+                    "antisymmetric",
+                    "roller"
                   ]
                 },
                 "top": {
@@ -415,7 +467,10 @@
                     "pmc",
                     "free",
                     "fixed",
-                    "clamped"
+                    "clamped",
+                    "symmetric",
+                    "antisymmetric",
+                    "roller"
                   ]
                 },
                 "bottom": {
@@ -424,7 +479,10 @@
                     "pmc",
                     "free",
                     "fixed",
-                    "clamped"
+                    "clamped",
+                    "symmetric",
+                    "antisymmetric",
+                    "roller"
                   ]
                 },
                 "segments": {
@@ -512,6 +570,39 @@
           "minItems": 2,
           "maxItems": 2,
           "description": "physics: acoustic. Axis for azimuthal order / family labels (L, T, F, ...), um"
+        },
+        "azimuthal_order": {
+          "description": "Optics, driver fixed_beta, cylindrical coordinates: azimuthal order(s) m; beta = m / reference_radius, the solver finds the resonant wavelengths",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "start",
+                "stop"
+              ],
+              "properties": {
+                "start": {
+                  "type": "number"
+                },
+                "stop": {
+                  "type": "number"
+                },
+                "step": {
+                  "type": "number"
+                }
+              }
+            }
+          ]
         }
       }
     },
@@ -594,6 +685,39 @@
           }
         }
       }
+    },
+    "azimuthal_order": {
+      "description": "physics: acoustic in cylindrical coordinates: azimuthal order(s) m (u ~ exp(i m phi)); a number, a list or {start, stop, step}",
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "start",
+            "stop"
+          ],
+          "properties": {
+            "start": {
+              "type": "number"
+            },
+            "stop": {
+              "type": "number"
+            },
+            "step": {
+              "type": "number"
+            }
+          }
+        }
+      ]
     }
   },
   "$defs": {
@@ -1130,6 +1254,17 @@
       "required": [
         "physics",
         "wavenumber"
+      ],
+      "properties": {
+        "physics": {
+          "const": "acoustic"
+        }
+      }
+    },
+    {
+      "required": [
+        "physics",
+        "azimuthal_order"
       ],
       "properties": {
         "physics": {

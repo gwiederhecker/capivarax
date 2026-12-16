@@ -77,6 +77,13 @@ Tables in `validation/capillary_pml_results.md`, plot `validation/capillary_pml.
 See `docs/twist.md` and `validation/twisted_fibre_results.md`: exact angular-momentum shift of a
 centred fibre, off-axis helical core vs the helix-path + Berry-phase asymptotics, twisted PCF showcase.
 
+## Cylindrical coordinates (`validation/cylindrical_resonators.py`)
+Infinite cylinders against exact Bessel/Hankel solutions (`capivarax.axisym_analytic`), details in
+`docs/cylindrical.md` and `validation/cylindrical_resonators_results.md`. P3: optical azimuthal
+order m to ≤ 4e-9 (closed, TM/TE, axis included, z-cut and azimuthal-axis LiNbO₃), complex m with a
+radial PML to 2e-9 (Re) / 1.4e-7 (Im); elastic plane-strain / anti-plane rod frequencies 1.9e-8 /
+7.5e-7, hexagonal CdS 7.4e-8, leaky anti-plane modes with PML 3e-8.
+
 ## Not validated yet
 * Against NumBAT mode solutions on the same geometry and materials (needs NumBAT's Fortran build;
   not attempted yet). The bundled NumBAT material files make identical material inputs easy.

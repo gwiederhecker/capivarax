@@ -1,0 +1,26 @@
+# Si3N4 microring (1.6 um x 0.8 um core, outer radius 23 um) as an axisymmetric resonator:
+# cylindrical coordinates, x = r (the core spans 21.4 < r < 23 um), y along the rotation axis
+# (wafer normal).  SiO2 cladding with a 100 nm top layer and air above, as si3n4_ring_air_top.yaml,
+# but the bend is exact: the solver returns the azimuthal order m at each wavelength (n_eff, group
+# index and FSR refer to reference_radius) and a radial PML on the outer side gives the bending
+# (radiation) loss as Im m and a quality factor.
+name: Si3N4 microring, R = 23 um, cylindrical coordinates
+geometry:
+  coordinates: {system: cylindrical, axis: 0.0, reference_radius: 22.2}   # core centre
+  domain: {shape: rectangle, center: [22.2, 0.0], width: 8.0, height: 5.0, material: Air}
+  regions:
+    - {name: clad, shape: rectangle, center: [22.2, -1.0], width: 8.0, height: 3.0, material: SiO2}
+    - {name: clad_top, shape: rectangle, center: [22.2, 0.25], width: 3.0, height: 0.5, material: SiO2,
+       mesh_size: 0.04}
+    - {name: core, shape: rectangle, center: [22.2, 0.0], width: 1.6, height: 0.8, material: Si3N4, mesh_size: 0.06}
+  pml: {thickness: 1.0, sides: [right]}
+  mesh: {size: 0.3}
+wavelength: 1.55
+solver:
+  num_modes: 4
+  n_target: 1.9                      # effective index at R = 22.2 um -> m_target = n k0 R
+  element: {family: N1curl, degree: 2}
+output:
+  directory: out_si3n4_ring_cylindrical
+  group_index: true
+  fields: {grid: [161, 101]}

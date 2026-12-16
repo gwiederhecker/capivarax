@@ -1,0 +1,31 @@
+# "Infinite" dielectric cylinder in cylindrical coordinates (benchmark of the axisymmetric solver,
+# validation/cylindrical_resonators.py).  The meridional cross-section of a cylinder that is uniform
+# along its axis is a strip of any height: PEC on top and bottom keeps only the TM modes (E along the
+# axis, uniform in y); set top/bottom to pmc for the TE modes (H along the axis).
+#
+#   x = r (distance from the rotation axis), y = axial
+#   1 um < r < 3 um: glass n = 2;  3 um < r < 5 um: vacuum;  PEC walls at r = 1 and 5 um
+#
+# At 1.55 um the solver returns the azimuthal order m (exact TM: 20.1800302, 16.3187374, ...;
+# compare capivarax.axisym_analytic.cylinder_orders).  n_target is an effective index at the
+# reference radius: m_target = n_target k0 R.
+name: infinite cylinder n = 2, a = 3 um (TM, PEC top/bottom)
+materials:
+  define:
+    Glass2: {optical: {type: isotropic, n: 2.0}}
+geometry:
+  coordinates: {system: cylindrical, axis: 0.0, reference_radius: 3.0}
+  domain: {shape: rectangle, center: [3.0, 0.1], width: 4.0, height: 0.2, material: Vacuum}
+  regions:
+    - {name: cylinder, shape: rectangle, center: [2.0, 0.1], width: 2.0, height: 0.2, material: Glass2}
+  mesh: {size: 0.05}
+wavelength: 1.55
+solver:
+  num_modes: 4
+  n_target: 1.85
+  element: {family: N1curl, degree: 3}
+  boundary: {default: pec}          # TE family: {default: pec, top: pmc, bottom: pmc}
+output:
+  directory: out_cylinder_infinite_optical
+  group_index: true
+  fields: {grid: [201, 21]}

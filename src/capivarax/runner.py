@@ -49,7 +49,7 @@ from .geometry import Geometry, build_mesh
 from .materials import Material, MaterialLibrary, load_library
 from .symmetry import apply_symmetry, check_tensors
 from .solver import Mode, OpticalModeSolver, SolverSettings
-from .transforms import Composite, make_transform, make_twist, twist_rate
+from .transforms import Composite, Cylindrical, make_transform, make_twist, twist_rate
 
 __all__ = ["load_input", "run", "run_acoustic", "build_problem", "build_elastic_problem", "sample_fields",
            "sample_displacement", "fem_fields", "fem_displacement"]
@@ -84,10 +84,27 @@ def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> Optica
         raise ValueError("geometry.pml and solver.transform cannot be combined yet")
     transform = transform or make_transform(scfg.get("transform"))
     twist = make_twist((cfg.get("geometry") or {}).get("twist"))
+    if geom.cylindrical:
+        if not twist.is_identity():
+            raise ValueError("geometry.coordinates: cylindrical cannot be combined with geometry.twist")
+        if scfg.get("transform"):
+            raise ValueError("geometry.coordinates: cylindrical cannot be combined with solver.transform")
+        cyl = Cylindrical.from_spec(geom.coordinates)
+        # PML inner: the hoop factor r/R is evaluated at the complex-stretched radius
+        transform = cyl if transform.is_identity() else Composite(cyl, transform)
     if not twist.is_identity():
         # PML (or solver.transform) is the inner map: the absorber is defined in the twisted frame
         transform = twist if transform.is_identity() else Composite(twist, transform)
     return OpticalModeSolver(bundle, lib, settings, transform)
+
+
+def _orders(spec: Any) -> list[float]:
+    """Azimuthal orders from a number, a list or ``{start, stop, step}`` (inclusive)."""
+    if isinstance(spec, dict):
+        a, b, st = float(spec["start"]), float(spec["stop"]), float(spec.get("step", 1))
+        n = int(np.floor((b - a) / st + 1e-9)) + 1
+        return [a + i * st for i in range(n)]
+    return [float(v) for v in np.atleast_1d(spec)]
 
 
 def _sub_dofs(V, i: int) -> int:
@@ -255,6 +272,24 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         "transform": solver.transform.describe(),
         "solves": [],
     }
+    if solver.cyl is not None:
+        R = solver.cyl.R
+        results["coordinates"] = dict(solver.bundle.geometry.coordinates)
+        results["conventions"]["frame"] = (
+            "cylindrical (axisymmetric resonator): mesh x = r + axis (radial), y = axial (rotation axis), "
+            "z = azimuthal direction phi^ (at phi = 0 the local frame (r, y, phi) is the lab (x, y, z)); "
+            "fields ~ exp(i(m phi - omega t))")
+        results["conventions"]["eigenvalue"] = (
+            f"beta = m / R_ref (1/um), n_eff = m / (k0 R_ref), R_ref = {R:g} um; azimuthal_order = m "
+            "(complex with a PML: Im m > 0 is radiation loss per radian); solver.n_target is an effective index "
+            "at R_ref (m_target = n_target k0 R_ref)")
+        results["conventions"]["units"] = (
+            "lengths um, beta 1/um; fields normalised to 0.5 Re int (E x Z0 H*)_phi dr dy = 1 (power through "
+            "a half-plane phi = const)")
+        if solver.cyl.tensor_frame == "local":
+            results["conventions"]["orientation"] = (
+                "tensor_frame local: eps_local = R eps_crystal R^T in the local frame (r, y, phi) = (x, y, z), "
+                "crystal axes co-rotating with phi")
     pml = solver.transform.pml_part()
     if pml is not None:
         wl_ref = _wavelengths(cfg)[0] if cfg.get("wavelength", cfg.get("wavelengths")) is not None else None
@@ -299,6 +334,10 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
     elif driver == "fixed_beta":
         mat_wl = float(scfg.get("material_wavelength", _wavelengths(cfg)[0]))
         betas = scfg.get("beta")
+        if scfg.get("azimuthal_order") is not None:
+            if solver.cyl is None:
+                raise ValueError("solver.azimuthal_order needs geometry.coordinates: cylindrical")
+            betas = [float(mm) / solver.cyl.R for mm in _orders(scfg["azimuthal_order"])]
         if betas is None:
             k0 = 2 * np.pi / mat_wl
             betas = [k0 * float(n) for n in np.atleast_1d(scfg["neff"])]
@@ -306,6 +345,8 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
             modes = solver.solve_beta(float(beta), mat_wl, num_modes, n_target)
             entry = {"driver": driver, "beta_per_um": float(beta), "material_wavelength_um": mat_wl,
                      "regions": region_table(mat_wl), "modes": []}
+            if solver.cyl is not None:
+                entry["azimuthal_order"] = float(beta) * solver.cyl.R
             for md in modes:
                 props = solver.mode_properties(md, group_index=False)
                 entry["modes"].append(props)
@@ -445,8 +486,7 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
             "geometric_order": int(msh.geometry.cmap.degree),
             "num_dofs": solver.num_dofs(),
             "num_clamped_facets": int(len(solver.clamped_facets)),
-            "num_constrained_dofs": int(sum(len(bc.dof_indices()[0]) * solver.V.dofmap.index_map_bs
-                                            for bc in solver.bcs)),
+            "num_constrained_dofs": solver.num_constrained_dofs(),
             "element": {"family": "Lagrange (vector, 3 components)", "degree": solver.settings.degree},
         },
         "solver": {
@@ -476,6 +516,17 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
         } for r in solver.solid_regions],
         "solves": [],
     }
+    cyl = solver.cyl is not None
+    if cyl:
+        results["coordinates"] = dict(solver.bundle.geometry.coordinates)
+        results["solver"]["driver"] = "fixed_azimuthal_order"
+        results["conventions"]["frame"] = (
+            "cylindrical (axisymmetric resonator): mesh x = r + axis (radial), y = axial (rotation axis), z = "
+            "azimuthal phi^; displacement components (r, y, phi); u ~ exp(i(m phi - Omega t))")
+        results["conventions"]["mode_labels"] = (
+            f"azimuthal_order m is the input; wavenumber_per_um = m / R_ref, phase/group velocities at R_ref = "
+            f"{solver.cyl.R:g} um (Omega R / m, R dOmega/dm)")
+        results["conventions"]["units"] += "; normalisation and fractions integrate rho |u|^2 r dr dy"
     if solver.pml is not None:
         results["conventions"]["leaky_modes"] = (
             "PML: real q, complex Omega = 2 pi (f - i f_imag'), frequency_imag_GHz = Im(Omega)/2pi < 0 for a "
@@ -483,18 +534,29 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
             "loss_dB_per_cm = 8.686 x attenuation/100. Integrals (normalisation, fractions) cover the "
             "physical region only.")
     rows = []
-    for q in _wavenumbers(cfg):
+    if cyl:
+        if cfg.get("azimuthal_order") is None:
+            raise ValueError("physics: acoustic in cylindrical coordinates needs 'azimuthal_order' (m): a number, "
+                             "a list or {start, stop, step}")
+        params = _orders(cfg["azimuthal_order"])
+    else:
+        params = _wavenumbers(cfg)
+    for q in params:
         ts = time.time()
         modes = solver.solve_wavenumber(q, num_modes)
-        entry = {"driver": "fixed_wavenumber", "wavenumber_per_um": q, "modes": [], "solve_time_s": 0.0}
+        entry = {"driver": "fixed_wavenumber", "wavenumber_per_um": q * solver.q_scale, "modes": [],
+                 "solve_time_s": 0.0}
+        if cyl:
+            entry["driver"] = "fixed_azimuthal_order"
+            entry["azimuthal_order"] = q
         for md in modes:
             p = solver.mode_properties(md)
             if outdir and (grid or fem_out):
-                _save_mode(outdir, f"q{q:.6g}_m{md.index}",
+                _save_mode(outdir, (f"order{q:g}_m{md.index}" if cyl else f"q{q:.6g}_m{md.index}"),
                            lambda nx, ny, mesh, md=md: sample_displacement(solver, md, nx, ny, mesh=mesh),
                            lambda md=md, p=p: fem_displacement(solver, md, p), grid, on_mesh, fem_out, p)
             entry["modes"].append(p)
-            rows.append([q, md.index, p["frequency_GHz"], p["phase_velocity_m_per_s"], p["group_velocity_m_per_s"],
+            rows.append([q * solver.q_scale, md.index, p["frequency_GHz"], p["phase_velocity_m_per_s"], p["group_velocity_m_per_s"],
                          p["azimuthal_order"], p["torsional_fraction"], p["axial_fraction"]]
                         + ([p["frequency_imag_GHz"], p["quality_factor"], p["loss_dB_per_cm"], p["pml_energy_fraction"]]
                            if solver.pml is not None else []))
@@ -504,7 +566,8 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
             results["solver"]["pml"] = entry["pml"]
         results["solves"].append(entry)
         if verbose:
-            print(f"q={q:.6g}/um: f[GHz]=" + ", ".join(f"{m['frequency_GHz']:.5f}{m['family']}" for m in entry["modes"]))
+            lab = f"m={q:g}" if cyl else f"q={q:.6g}/um"
+            print(f"{lab}: f[GHz]=" + ", ".join(f"{m['frequency_GHz']:.5f}{m['family']}" for m in entry["modes"]))
     keys = ["wavenumber_per_um", "mode", "frequency_GHz", "phase_velocity_m_per_s", "group_velocity_m_per_s",
             "azimuthal_order", "torsional_fraction", "axial_fraction"]
     if solver.pml is not None:

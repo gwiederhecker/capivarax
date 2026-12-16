@@ -68,6 +68,13 @@ class Geometry:
     algorithm: int = 6
     pml: dict[str, Any] | None = None
     clip: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1): domain cut to this box (symmetry)
+    #: ``geometry.coordinates``: None (Cartesian, straight guide) or the normalised cylindrical spec
+    #: ``{"system": "cylindrical", "axis": x_a, "reference_radius": R, "tensor_frame": "lab"|"local"}``
+    coordinates: dict[str, Any] | None = None
+
+    @property
+    def cylindrical(self) -> bool:
+        return bool(self.coordinates) and self.coordinates.get("system") == "cylindrical"
 
     @property
     def all_regions(self) -> list[Region]:
@@ -113,8 +120,10 @@ class Geometry:
             if float(pml.get("thickness", 0)) <= 0:
                 raise ValueError("geometry.pml.thickness must be > 0")
         clip = d.get("clip")
-        return cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)),
-                   pml or None, tuple(map(float, clip)) if clip else None)
+        g = cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)),
+                pml or None, tuple(map(float, clip)) if clip else None)
+        g.coordinates = coordinates_spec(d.get("coordinates"), g)
+        return g
 
     def pml_transform(self):
         """The :class:`~capivarax.transforms.CartesianPML` of this geometry, or ``None``."""
@@ -142,6 +151,77 @@ class Geometry:
             r = s["radius"]
             return (c[0] - r, c[1] - r, c[0] + r, c[1] + r)
         raise ValueError("domain must be a rectangle or a circle")
+
+
+def shape_x_extent(s: dict[str, Any]) -> tuple[float, float]:
+    """``(x_min, x_max)`` of a region shape (um)."""
+    kind = s["shape"]
+    c = np.asarray(s.get("center", [0.0, 0.0]), float)
+    if kind == "rectangle":
+        return c[0] - float(s["width"]) / 2, c[0] + float(s["width"]) / 2
+    if kind == "circle":
+        return c[0] - float(s["radius"]), c[0] + float(s["radius"])
+    if kind == "ellipse":
+        return c[0] - float(s["rx"]), c[0] + float(s["rx"])
+    if kind == "trapezoid":
+        w = max(float(s["top_width"]), float(s["bottom_width"])) / 2
+        return c[0] - w, c[0] + w
+    if kind == "polygon":
+        xs = [float(p[0]) for p in s["points"]]
+        return min(xs), max(xs)
+    if kind == "hole_lattice":
+        sites = lattice_sites(s)
+        r = _lattice_radius(s)
+        return float(sites[:, 0].min() - r), float(sites[:, 0].max() + r)
+    raise ValueError(f"unknown shape {kind!r}")
+
+
+COORDINATE_SYSTEMS = ("cartesian", "cylindrical")
+
+
+def coordinates_spec(spec: Any, geom: "Geometry") -> dict[str, Any] | None:
+    """Normalise ``geometry.coordinates`` (``None``/``cartesian`` -> ``None``).
+
+    Cylindrical (axisymmetric resonator): the mesh ``x`` is the radial coordinate measured from
+    the rotation axis at ``x = axis`` (``r = x - axis >= 0`` everywhere in the domain), the mesh
+    ``y`` is the axial coordinate (parallel to the rotation axis, the wafer normal of a ring or
+    disk), and the third direction ``z`` of the straight-guide solver becomes the azimuth ``phi``.
+    ``reference_radius`` (default: the largest ``r`` reached by a region other than the domain,
+    i.e. the outer radius of the ring or disk) converts the azimuthal order ``m`` to the
+    propagation constant and effective index used by the solvers and the input
+    (``beta = m / R_ref``, ``n_eff = m / (k0 R_ref)``).
+    ``tensor_frame``: ``lab`` (default) takes the material orientation in the fixed lab frame and
+    requires every tensor to be invariant under rotations about the axis (``y``), as an
+    axisymmetric structure must be; ``local`` takes the tensor in the local frame
+    ``(r, axis, phi) = (x, y, z)``, i.e. crystal axes co-rotating with ``phi`` (e.g. radial poling).
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        spec = {"system": spec}
+    spec = dict(spec)
+    system = str(spec.get("system", "cartesian")).lower()
+    if system not in COORDINATE_SYSTEMS:
+        raise ValueError(f"geometry.coordinates.system must be one of {COORDINATE_SYSTEMS}, got {system!r}")
+    if system == "cartesian":
+        return None
+    axis = float(spec.get("axis", 0.0))
+    x0, _, x1, _ = geom.full_bounding_box()
+    span = x1 - x0
+    if x0 < axis - 1e-9 * span:
+        raise ValueError(f"cylindrical coordinates: the domain reaches x = {x0:g} < axis = {axis:g}; "
+                         "the mesh x is the radius r = x - axis and must be >= 0")
+    R = spec.get("reference_radius")
+    if R in (None, "auto"):
+        xs = [shape_x_extent(r.shape)[1] for r in geom.regions]
+        R = (max(xs) if xs else x1) - axis
+    R = float(R)
+    if R <= 0:
+        raise ValueError("cylindrical coordinates: reference_radius must be > 0")
+    frame = str(spec.get("tensor_frame", "lab")).lower()
+    if frame not in ("lab", "local"):
+        raise ValueError("geometry.coordinates.tensor_frame must be lab or local")
+    return {"system": "cylindrical", "axis": axis, "reference_radius": R, "tensor_frame": frame}
 
 
 def lattice_sites(s: dict[str, Any]) -> np.ndarray:

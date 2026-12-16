@@ -17,6 +17,12 @@ Input (``solver.boundary``), all forms are accepted::
         - {at: [0.0, -0.6], condition: fixed}       # the segment through (or nearest to) this point
         - {at: [0.5, 0.0], condition: clamped}      # 'clamped' = 'fixed'
 
+Sides of a rectangular domain also accept the mirror conditions ``symmetric`` (normal displacement
+zero, shear traction free: a mirror-symmetry plane, a "roller") and ``antisymmetric`` (tangential
+displacement zero, normal traction free).  In cylindrical coordinates they truncate an axially
+uniform structure (``symmetric`` top and bottom: plane-strain modes, ``antisymmetric``: anti-plane
+shear modes of an infinite cylinder).
+
 Precedence: ``default`` (``fixed`` = all solid facets on the domain bounding box), then the sides,
 then the segments in order.  A segment is identified by a point on it, so the input stays valid
 when the mesh is refined; the point is matched to the nearest solid-surface segment and must lie
@@ -29,12 +35,22 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["normalise", "facet_conditions", "match_curves", "solid_surface", "segment_table", "set_segment",
+__all__ = ["normalise", "facet_conditions", "side_masks", "mirror_facets", "SIDE_CONDITIONS", "match_curves", "solid_surface", "segment_table", "set_segment",
            "CONDITIONS", "SIDES"]
 
 CONDITIONS = ("free", "fixed")
+SIDE_CONDITIONS = ("free", "fixed", "symmetric", "antisymmetric")
 SIDES = ("left", "right", "bottom", "top")
 _ALIAS = {"clamped": "fixed", "clamp": "fixed", "fixed": "fixed", "free": "free", "traction-free": "free"}
+_SIDE_ALIAS = {**_ALIAS, "symmetric": "symmetric", "symmetry": "symmetric", "roller": "symmetric",
+               "slip": "symmetric", "antisymmetric": "antisymmetric", "antisymmetry": "antisymmetric"}
+#: displacement components (mesh x, y, z) held at zero by a mirror condition on each side
+MIRROR_COMPONENTS = {
+    ("left", "symmetric"): (0,), ("right", "symmetric"): (0,),
+    ("bottom", "symmetric"): (1,), ("top", "symmetric"): (1,),
+    ("left", "antisymmetric"): (1, 2), ("right", "antisymmetric"): (1, 2),
+    ("bottom", "antisymmetric"): (0, 2), ("top", "antisymmetric"): (0, 2),
+}
 PICK_TOL = 0.02  # of the domain diagonal
 
 
@@ -59,7 +75,10 @@ def normalise(b: Any) -> dict[str, Any]:
             continue
         if k not in SIDES:
             raise ValueError(f"unknown boundary key {k!r}; use default, left/right/top/bottom or segments")
-        out[k] = _cond(v, k)
+        c = _SIDE_ALIAS.get(str(v).strip().lower())
+        if c is None:
+            raise ValueError(f"acoustic boundary {k}: {v!r} not supported (free, fixed, symmetric, antisymmetric)")
+        out[k] = c
     segs = []
     for i, s in enumerate(b.get("segments") or []):
         if not isinstance(s, dict) or "at" not in s:
@@ -106,18 +125,40 @@ def pick(at, ends: np.ndarray, curve: np.ndarray, diag: float) -> int:
     return int(curve[k])
 
 
+def side_masks(ends: np.ndarray, bbox: tuple[float, float, float, float]) -> dict[str, np.ndarray]:
+    """Boolean masks of the facets ``ends`` (F, 2, 2) lying on each side of the bounding box."""
+    x0, y0, x1, y1 = bbox
+    tol = 1e-8 * float(np.hypot(x1 - x0, y1 - y0))
+    ex, ey = ends[..., 0], ends[..., 1]
+    return {
+        "left": np.all(np.abs(ex - x0) <= tol, axis=1), "right": np.all(np.abs(ex - x1) <= tol, axis=1),
+        "bottom": np.all(np.abs(ey - y0) <= tol, axis=1), "top": np.all(np.abs(ey - y1) <= tol, axis=1),
+    }
+
+
+def mirror_facets(spec: dict[str, Any], ends: np.ndarray, fixed: np.ndarray,
+                  bbox: tuple[float, float, float, float]) -> dict[int, np.ndarray]:
+    """``{component: facet mask}`` of the mirror (symmetric/antisymmetric) side conditions, on facets
+    that are not clamped."""
+    spec = normalise(spec)
+    on = side_masks(ends, bbox)
+    out: dict[int, np.ndarray] = {}
+    for side in SIDES:
+        cond = spec.get(side)
+        if cond not in ("symmetric", "antisymmetric"):
+            continue
+        for c in MIRROR_COMPONENTS[(side, cond)]:
+            out[c] = out.get(c, np.zeros(len(ends), bool)) | (on[side] & ~fixed)
+    return out
+
+
 def facet_conditions(spec: dict[str, Any], ends: np.ndarray, curve: np.ndarray,
                      bbox: tuple[float, float, float, float]) -> np.ndarray:
     """Boolean mask, True = clamped, over the solid-surface facets ``ends`` (F, 2, 2) with curve tags."""
     spec = normalise(spec)
     x0, y0, x1, y1 = bbox
     diag = float(np.hypot(x1 - x0, y1 - y0))
-    tol = 1e-8 * diag
-    ex, ey = ends[..., 0], ends[..., 1]
-    on = {
-        "left": np.all(np.abs(ex - x0) <= tol, axis=1), "right": np.all(np.abs(ex - x1) <= tol, axis=1),
-        "bottom": np.all(np.abs(ey - y0) <= tol, axis=1), "top": np.all(np.abs(ey - y1) <= tol, axis=1),
-    }
+    on = side_masks(ends, bbox)
     fixed = np.zeros(len(ends), bool)
     if spec["default"] == "fixed":
         fixed |= on["left"] | on["right"] | on["bottom"] | on["top"]

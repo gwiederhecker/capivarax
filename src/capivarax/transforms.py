@@ -74,7 +74,7 @@ import numpy as np
 import ufl
 
 __all__ = ["CoordinateTransform", "Identity", "DiagonalStretch", "CartesianPML", "CylindricalPML", "Helicoidal",
-           "Composite", "make_transform", "make_pml", "make_twist", "twist_rate", "PML_SIDES"]
+           "Composite", "Cylindrical", "cylindrical_part", "axisymmetric_tensor_error", "make_transform", "make_pml", "make_twist", "twist_rate", "PML_SIDES"]
 
 PML_SIDES = ("left", "right", "bottom", "top")
 
@@ -251,6 +251,90 @@ class Composite(CoordinateTransform):
 
     def describe(self) -> dict[str, Any]:
         return {"type": self.name, "parts": [p.describe() for p in self.parts]}
+
+
+class Cylindrical(CoordinateTransform):
+    r"""Axisymmetric (body-of-revolution) resonator: the cross-section is a meridional half-plane.
+
+    Mesh coordinates ``(xi1, xi2) = (r + x_a, y)``: ``r = xi1 - x_a`` the distance from the
+    rotation axis (parallel to ``y``, through ``x = x_a``), ``y`` the axial coordinate; the third
+    coordinate is the arc length at the reference radius, ``xi3 = R phi``.  The lab point is
+
+    .. math:: X = r\cos\phi,\quad Y = y,\quad Z = r\sin\phi ,
+
+    so at ``phi = 0`` the local frame ``(r^, y^, phi^)`` is the lab ``(x, y, z)`` and the
+    cross-section looks exactly like a straight guide propagating along ``z``.  In the local
+    orthonormal frame ``J = diag(1, 1, r/R)`` (scale factors ``h_r = h_y = 1``, ``h_phi = r`` per
+    unit ``phi``), so with transformation optics
+
+    .. math:: \tilde\varepsilon = \frac{r}{R}\,\mathrm{diag}(1, 1, R/r)\,\varepsilon_{loc}\,
+              \mathrm{diag}(1, 1, R/r),
+
+    ``eps_loc = Q(phi)^T eps Q(phi)`` the tensor in the local frame.  It must not depend on
+    ``phi`` (axisymmetry): either the lab tensor is invariant under rotations about ``y``
+    (isotropic, or uniaxial with the optic axis along the rotation axis) or the crystal axes
+    co-rotate (``tensor_frame: local``).  Fields ``~ exp(i beta xi3) = exp(i m phi)``: the solver's
+    ``beta`` is ``m / R``, the azimuthal order is ``m = beta R`` and ``n_eff = m / (k0 R)``.
+
+    Composed with a PML (``Composite(Cylindrical, pml)``, PML inner), ``r`` in ``J`` becomes the
+    complex-stretched radius ``r~ = map(xi)_1 - x_a``: a radial layer stretches both the radial
+    derivative (``s_r``) and the hoop factor (``r~/r``), an axial layer only ``s_y``.
+    """
+
+    name = "cylindrical"
+
+    def __init__(self, axis: float = 0.0, reference_radius: float = 1.0, tensor_frame: str = "lab"):
+        self.axis = float(axis)
+        self.R = float(reference_radius)
+        self.tensor_frame = tensor_frame
+        if self.R <= 0:
+            raise ValueError("reference_radius must be > 0")
+
+    @classmethod
+    def from_spec(cls, spec: dict) -> "Cylindrical":
+        return cls(spec.get("axis", 0.0), spec["reference_radius"], spec.get("tensor_frame", "lab"))
+
+    def radius(self, x):
+        return x[0] - self.axis
+
+    def jacobian(self, x):
+        return ufl.as_matrix(((1, 0, 0), (0, 1, 0), (0, 0, self.radius(x) / self.R)))
+
+    def describe(self) -> dict[str, Any]:
+        return {"type": self.name, "axis_x_um": self.axis, "reference_radius_um": self.R,
+                "tensor_frame": self.tensor_frame,
+                "eigenvalue": "beta = m / reference_radius (m the azimuthal order); n_eff = m / (k0 R)"}
+
+
+def cylindrical_part(t: CoordinateTransform) -> "Cylindrical | None":
+    """The :class:`Cylindrical` map in ``t`` (itself or a part of a composite), or ``None``."""
+    if isinstance(t, Cylindrical):
+        return t
+    for p in getattr(t, "parts", []):
+        if isinstance(p, Cylindrical):
+            return p
+    return None
+
+
+def _rot_y(theta: float) -> np.ndarray:
+    c, s = math.cos(theta), math.sin(theta)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def axisymmetric_tensor_error(T: np.ndarray) -> float:
+    """Relative change of a 3x3 (rank 2) or 6x6 (Voigt stiffness) tensor under rotations about ``y``.
+
+    Zero for a tensor that an axisymmetric structure (axis ``y``) can carry in the lab frame."""
+    from .rotations import rotate_voigt_stiffness
+
+    T = np.asarray(T)
+    scale = max(float(np.abs(T).max()), 1e-300)
+    err = 0.0
+    for th in (0.3, 0.9, 1.7, 2.6):
+        R = _rot_y(th)
+        Tr = R @ T @ R.T if T.shape == (3, 3) else rotate_voigt_stiffness(T, R)
+        err = max(err, float(np.abs(Tr - T).max()) / scale)
+    return err
 
 
 def twist_rate(spec: dict | None) -> float:
