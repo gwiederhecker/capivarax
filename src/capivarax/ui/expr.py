@@ -3,7 +3,8 @@
 Only arithmetic, the listed functions and the field names are allowed (the expression is parsed
 with :mod:`ast` and checked node by node; nothing else can run).
 
-Names: ``Ex Ey Ez Hx Hy Hz`` (complex, H stored as Z0*H) of the selected mode; the same with the
+Names: ``Ex Ey Ez Hx Hy Hz`` (complex, H stored as Z0*H; ``Er Ephi Ez Hr Hphi Hz`` and ``Sphi`` in
+cylindrical coordinates) of the selected mode; the same with the
 suffix ``_b`` for a second mode; ``x``, ``y`` (um, 2D grids); ``pi``; shorthands ``E2`` = |E|^2,
 ``H2`` = |Z0 H|^2, ``Sz`` = 0.5 Re(Ex Hy* - Ey Hx*) and ``E2_b``, ``H2_b``, ``Sz_b``.
 """
@@ -39,17 +40,26 @@ def namespace(f: dict[str, np.ndarray], f_b: dict[str, np.ndarray] | None = None
         X, Y = np.meshgrid(f["x"], f["y"])
         ns["x"], ns["y"] = X, Y
 
+    from ..components import frame_of, mesh_order
+
     def add(d: dict[str, np.ndarray], suf: str) -> None:
-        for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
+        fr = frame_of(d)
+        E, H = mesh_order("E", fr), mesh_order("H", fr)
+        for k in (*E, *H):
             if k in d:
                 ns[k + suf] = d[k]
-        ns["E2" + suf] = np.abs(d["Ex"]) ** 2 + np.abs(d["Ey"]) ** 2 + np.abs(d["Ez"]) ** 2
-        ns["H2" + suf] = np.abs(d["Hx"]) ** 2 + np.abs(d["Hy"]) ** 2 + np.abs(d["Hz"]) ** 2
-        ns["Sz" + suf] = 0.5 * np.real(d["Ex"] * np.conj(d["Hy"]) - d["Ey"] * np.conj(d["Hx"]))
+        ns["E2" + suf] = sum(np.abs(d[k]) ** 2 for k in E)
+        ns["H2" + suf] = sum(np.abs(d[k]) ** 2 for k in H)
+        s = 0.5 * np.real(d[E[0]] * np.conj(d[H[1]]) - d[E[1]] * np.conj(d[H[0]]))
+        if fr == "cylindrical":  # S_phi = 0.5 Re(E_z H_r* - E_r H_z*)
+            ns["Sphi" + suf] = -s
+        else:
+            ns["Sz" + suf] = s
 
     add(f, "")
+    first = mesh_order("E", frame_of(f))[0]
     if f_b is not None:
-        if f_b["Ex"].shape != f["Ex"].shape:
+        if frame_of(f_b) != frame_of(f) or f_b[mesh_order("E", frame_of(f_b))[0]].shape != f[first].shape:
             raise ExpressionError("the second mode is sampled on a different grid or mesh")
         add(f_b, "_b")
     return ns
@@ -86,5 +96,7 @@ def evaluate(expression: str, f: dict[str, np.ndarray], f_b: dict[str, np.ndarra
 
     with np.errstate(all="ignore"):
         val = ev(tree)
-    shape = f["Ex"].shape
+    from ..components import frame_of, mesh_order
+
+    shape = f[mesh_order("E", frame_of(f))[0]].shape
     return np.broadcast_to(np.asarray(val), shape).copy()

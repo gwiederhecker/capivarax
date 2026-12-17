@@ -12,14 +12,33 @@ system serves both solvers:
 
 ## Conventions
 
+Cylindrical coordinates `(r, φ, z)`, right-handed, with `z` the rotation axis:
+
 | mesh | meaning |
 |---|---|
 | `x` | radial: `r = x − axis` (the whole domain must have `r ≥ 0`) |
-| `y` | axial, the rotation axis (for a ring: the wafer normal) |
-| solver `z` | azimuthal, `φ̂` |
+| `y` | `z`, along the rotation axis (for a ring: the wafer normal) |
 
-The lab frame is `X = r cos φ`, `Y = y`, `Z = r sin φ`, so at `φ = 0` the local frame
-`(r̂, ŷ, φ̂)` coincides with the lab `(x, y, z)` that every other capivarax input uses.
+Modes vary as `exp(i(mφ − ωt))`: `m > 0` travels towards `+φ` (counter-clockwise seen from `+z`).
+
+**Outputs are cylindrical components.**  Field files (`fields_*.npz`, the `mesh_*` copies and
+`fem_*.npz`) hold `Er, Ephi, Ez, Hr, Hphi, Hz` (optics, H as Z₀H) and `ur, uphi, uz` (acoustics),
+with `frame = "cylindrical"`, `cyl_axis` and, in FEM files, `component_labels = [r, phi, z]`.
+The power flowing around the ring is `S_φ = ½ Re(E_z H_r* − E_r H_z*)`.  Results also give every
+tensor in `(r, φ, z)` order: `eps_cyl_real/imag` per region (optics) and `stiffness_cyl_voigt_Pa`
+in Voigt order `(rr, φφ, zz, φz, rz, rφ)` (acoustics); `displacement_fraction` has keys `r, phi, z`.
+The UI names components, axes, cuts and tensors the same way.
+
+Internally the solvers keep their own frame `(x, y, ζ) = (r, z, φ)`, which is left-handed with
+respect to `(r, φ, z)`.  The outputs are those of the mirror image `φ → −φ` of the solved mode,
+i.e. the mode of the same structure travelling towards `+φ`: polar vectors (E, u) are a pure
+relabelling, axial vectors (H) change sign, and tensors (also `local` ones) are permuted without
+signs (`capivarax.components`).  This is checked in `tests/test_cylindrical.py` against Faraday's
+law in cylindrical form, `Z₀H_r = ((im/r) E_z − ∂_z E_φ)/(i k₀)`.
+
+**Crystal orientation** keeps the lab axes of every other capivarax input: at `φ = 0` lab
+`x = r`, `y = z` (rotation axis, wafer normal), `z = φ`.  So `orientation: z-cut` puts the
+crystal c axis along the rotation axis, as for a z-cut wafer.
 
 The azimuthal coordinate is measured as an arc length at a **reference radius** `R_ref`
 (`ξ₃ = R_ref φ`), so the formulation is exactly the transformation-optics one of the twist and the
@@ -45,13 +64,14 @@ geometry:
 
 ## Material tensors
 
-* `tensor_frame: lab` (default): permittivity and stiffness tensors are given (after the usual
-  `orientation` rotation) in the lab frame.  They must then be invariant under rotation about the
-  axis `y`, otherwise the problem is not axisymmetric: isotropic media, uniaxial crystals with the
-  optic axis along `y` (z-cut LiNbO₃ in a ring), hexagonal stiffness with `c ∥ y`.  Anything else
-  (x-cut LiNbO₃, cubic Si with `[100] ∥ y`...) is refused with a message naming the region.
-* `tensor_frame: local`: the tensor is given in the co-rotating frame `(r̂, ŷ, φ̂)` (the crystal
-  turns with `φ`): any tensor is accepted.  Example: optic axis azimuthal everywhere.
+* `tensor_frame: lab` (default): the crystal is fixed (does not turn with φ), oriented with the
+  usual `orientation`.  Its tensors must then be invariant under rotation about the rotation axis
+  `z`, otherwise the problem is not axisymmetric: isotropic media, uniaxial crystals with the
+  optic axis along `z` (z-cut LiNbO₃ in a ring), hexagonal stiffness with `c ∥ z`.  Anything else
+  (x-cut LiNbO₃, cubic Si...) is refused with a message naming the region.
+* `tensor_frame: local`: the crystal axes turn with `φ` (co-rotating frame), any tensor is
+  accepted.  The orientation fixes the crystal at `φ = 0` (lab `x, y, z` = `r, z, φ`).  Example:
+  optic axis azimuthal everywhere.
 
 Stiffness tensors are rotated with the Bond (6×6 Voigt) matrix of the orientation, exactly as in
 the Cartesian solver.
@@ -61,12 +81,12 @@ its modes couple different `m`; this solver does not treat that case.
 
 ## Elastic formulation
 
-The strain of `u = (u_r, u_y, u_φ) exp(i(m φ − Ω t))` in the local frame adds the hoop terms
-`ε_φφ = (u_r + i m u_φ) / r`, `2ε_rφ = ∂_r u_φ + (i m u_r − u_φ) / r`, `2ε_yφ = ∂_y u_φ + i m u_y / r`;
+The strain of `u = (u_r, u_φ, u_z) exp(i(m φ − Ω t))` adds the hoop terms
+`ε_φφ = (u_r + i m u_φ) / r`, `2ε_rφ = ∂_r u_φ + (i m u_r − u_φ) / r`, `2ε_φz = ∂_z u_φ + i m u_z / r`;
 all integrals carry the weight `r` (with a radial PML, the complex-stretched `r̃` and `det J`).
 
 On the axis (`r = 0` inside the domain) the regularity conditions of each `m` are imposed
-automatically: `m = 0`: `u_r = u_φ = 0`; `|m| = 1`: `u_y = 0`; `|m| ≥ 2`: all components 0.
+automatically: `m = 0`: `u_r = u_φ = 0`; `|m| = 1`: `u_z = 0`; `|m| ≥ 2`: all components 0.
 
 ## PML
 
@@ -81,9 +101,9 @@ describes a cylinder that is infinite along `y` (axial wavenumber 0), which has 
 
 | solver | top/bottom | modes | exact |
 |---|---|---|---|
-| optical | PEC (default domain edge) | TM (E ∥ y) | Bessel `J_m, Y_m`, `H⁽¹⁾_m` outside |
-| optical | PMC (`geometry.symmetry` or PMC sides) | TE (H ∥ y) | idem, TE matching |
-| acoustic | `symmetric` (u_y = 0) | plane strain | Pochhammer–Chree at q = 0 |
+| optical | PEC (default domain edge) | TM (E ∥ z) | Bessel `J_m, Y_m`, `H⁽¹⁾_m` outside |
+| optical | PMC (`geometry.symmetry` or PMC sides) | TE (H ∥ z) | idem, TE matching |
+| acoustic | `symmetric` (u_z = 0) | plane strain | Pochhammer–Chree at q = 0 |
 | acoustic | `antisymmetric` (u_r = u_φ = 0) | anti-plane shear | `J'_m(Ω a / c_T) = 0` |
 
 The new per-side acoustic conditions (`solver.boundary: {default, left, right, top, bottom}`) are

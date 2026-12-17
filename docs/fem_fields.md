@@ -38,7 +38,8 @@ In the UI, the **Modes** tab (*Save field (FEM triangles, .npz)*) and the acoust
 | `x`, `y` | (N,) | node coordinates, µm |
 | `cells` | (C, n) int | node indices of each triangle, columns in `ref_points` order |
 | `cell_tag` | (C,) int | region tag of each triangle; `region_names` / `region_tags` give the names |
-| `Ex … Ez`, `Hx … Hz` / `ux uy uz` | (N,) complex | nodal values, lab-frame Cartesian components at z = 0 |
+| `Ex … Ez`, `Hx … Hz` / `ux uy uz` | (N,) complex | nodal values, lab-frame Cartesian components at z = 0; in cylindrical coordinates `Er Ephi Ez`, `Hr Hphi Hz` / `ur uphi uz` (see `docs/cylindrical.md`) |
+| `component_labels` | (3,) str | `[x, y, z]` or `[r, phi, z]` |
 | `mesh_nodes`, `mesh_cells`, `mesh_degree` | (P, 2), (C, 3 or 6), int | the gmsh geometry (for a curved mesh, columns 3–5 are the mid-nodes of edges 12, 02, 01) |
 | `meta` | JSON str | mode index, wavelength and β/n_eff (optics) or q and frequency (acoustics), element, units, symmetry |
 

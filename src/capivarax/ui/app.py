@@ -127,6 +127,24 @@ FIELD_PRESETS: dict[str, str | None] = {
     "beat pattern |Eₐ + E_b|²": "abs(Ex+Ex_b)**2 + abs(Ey+Ey_b)**2 + abs(Ez+Ez_b)**2",
     "custom expression": None,
 }
+#: the same in cylindrical coordinates (components r, phi, z; E_t is the part in the mesh plane, E_r and E_z)
+FIELD_PRESETS_CYL: dict[str, str | None] = {
+    "|E|²": "E2", "|E|": "sqrt(E2)", "|Eₜ| (r, z)": "sqrt(abs(Er)**2 + abs(Ez)**2)", "S_φ (Poynting)": "Sphi",
+    "Er": "Er", "Eφ": "Ephi", "Ez": "Ez", "Hr": "Hr", "Hφ": "Hphi", "Hz": "Hz", "|H|²": "H2",
+    "|Er|² + |Ez|²": "abs(Er)**2 + abs(Ez)**2", "|Eφ|² / |E|²": "abs(Ephi)**2 / E2",
+    "overlap density A·B: Re(Eₐ × H_b*)_φ": "0.5*real(Ez*conj(Hr_b) - Er*conj(Hz_b))",
+    "beat pattern |Eₐ + E_b|²": "abs(Er+Er_b)**2 + abs(Ephi+Ephi_b)**2 + abs(Ez+Ez_b)**2",
+    "custom expression": None,
+}
+_FN_HELP = ("Operators <code>+ - * / **</code>; functions <code>abs real imag conj angle sqrt exp log log10 sin "
+            "cos arctan2 maximum minimum sign</code>.")
+FIELD_HELP = ("Names: <code>Ex Ey Ez Hx Hy Hz</code> (complex, H as Z₀H), <code>E2</code>, <code>H2</code>, "
+              "<code>Sz</code>, <code>x</code>, <code>y</code>; the same with <code>_b</code> for mode B. " + _FN_HELP
+              + " Example: <code>abs(Ex)**2 - abs(Ey)**2</code>, <code>real(Ex*conj(Ex_b))</code>.")
+FIELD_HELP_CYL = ("Cylindrical components (z = rotation axis, mesh y): <code>Er Ephi Ez Hr Hphi Hz</code> (complex, H as "
+                  "Z₀H), <code>E2</code>, <code>H2</code>, <code>Sphi</code> (power flow along φ), <code>x</code>, "
+                  "<code>y</code> (mesh coordinates); the same with <code>_b</code> for mode B. " + _FN_HELP
+                  + " Example: <code>abs(Er)**2 - abs(Ez)**2</code>.")
 PART_OPTIONS = {"real, phase-aligned": "aligned", "abs": "abs", "real": "real", "imag": "imag", "phase": "phase"}
 PART_FUN = {"abs": np.abs, "aligned": M.phase_aligned, "real": np.real, "imag": np.imag, "phase": np.angle}
 PML_REFLECTIONS = ["1e-4", "1e-6", "1e-8", "1e-10", "1e-12"]
@@ -141,9 +159,10 @@ N_LEVELS = 3
 _trapz = getattr(np, "trapezoid", None) or np.trapz  # NumPy 2 renamed trapz
 
 
-def _stiffness_text(mat, spec) -> str:
+def _stiffness_text(mat, spec, cylindrical: bool = False) -> str:
     """Crystal and lab-frame stiffness (GPa), density and the bulk velocities along z, for the
-    mechanical solver; flags a stiffness labelled isotropic that is not (c44 != (c11 - c12)/2)."""
+    mechanical solver; flags a stiffness labelled isotropic that is not (c44 != (c11 - c12)/2).
+    ``cylindrical``: the oriented stiffness in cylindrical components (rr, φφ, zz, φz, rz, rφ) at φ = 0."""
     if mat.stiffness is None or mat.density is None:
         return "No elastic data (density, stiffness): this region is void for the mechanical solver."
     from ..rotations import rotate_voigt_stiffness
@@ -157,9 +176,20 @@ def _stiffness_text(mat, spec) -> str:
         head = "| " + " | ".join(str(i) for i in range(1, 7)) + " |\n" + "|---:" * 6 + "|\n"
         return head + "\n".join("| " + " | ".join(f"{x:.1f}" if abs(x) > 5e-3 else "0" for x in r) + " |" for r in A)
 
-    txt = (f"**C crystal** (GPa), ρ = {rho:g} kg/m³:\n\n{table(C / 1e9)}\n\n"
-           f"**C lab** = M C Mᵀ (Bond matrix of R, GPa):\n\n{table(Cl / 1e9)}\n\n"
-           f"Bulk velocities along z (lab): {', '.join(f'{x:.1f}' for x in v)} m/s")
+    if cylindrical:
+        from ..components import CYLINDRICAL, voigt_components
+
+        Cc = voigt_components(Cl, CYLINDRICAL)
+        head = "| " + " | ".join(("rr", "φφ", "zz", "φz", "rz", "rφ")) + " |\n" + "|---:" * 6 + "|\n"
+        tab = head + "\n".join("| " + " | ".join(f"{x:.1f}" if abs(x) > 5e-3 else "0" for x in r) + " |"
+                                for r in Cc / 1e9)
+        txt = (f"**C crystal** (GPa), ρ = {rho:g} kg/m³:\n\n{table(C / 1e9)}\n\n"
+               f"**C in cylindrical components** (r, φ, z; z = rotation axis), at φ = 0, GPa:\n\n{tab}\n\n"
+               f"Bulk velocities along φ: {', '.join(f'{x:.1f}' for x in v)} m/s")
+    else:
+        txt = (f"**C crystal** (GPa), ρ = {rho:g} kg/m³:\n\n{table(C / 1e9)}\n\n"
+               f"**C lab** = M C Mᵀ (Bond matrix of R, GPa):\n\n{table(Cl / 1e9)}\n\n"
+               f"Bulk velocities along z (lab): {', '.join(f'{x:.1f}' for x in v)} m/s")
     iso = abs(C[3, 3] - 0.5 * (C[0, 0] - C[0, 1])) / max(abs(C[3, 3]), 1.0)
     if str(mat.crystal_class or "").lower() == "isotropic" and iso > 1e-3:
         txt += (f"\n\n**Note**: labelled isotropic but c44 = {C[3, 3] / 1e9:.4g} GPa differs from (c11 − c12)/2 = "
@@ -396,7 +426,7 @@ class App:
         self.co_R = pn.widgets.FloatInput(name="Reference radius R (µm, blank = outer radius)", value=None, start=0.0,
                                           step=0.5, width=290)
         self.co_frame = pn.widgets.Select(name="Material tensors", options={
-            "lab frame (must be axisymmetric)": "lab", "local frame (r, y, φ), co-rotating crystal": "local"},
+            "lab frame (must be axisymmetric)": "lab", "local frame (r, φ, z), co-rotating crystal": "local"},
             value="lab", width=300)
         self.co_note = note("")
         for w in (self.co_sys, self.co_axis, self.co_R, self.co_frame):
@@ -464,19 +494,24 @@ class App:
         if not cyl:
             self.co_note.object = ("<div class='cx-note'><b>Cartesian</b>: a straight guide along z, fields ~ exp(i(βz − ωt)). "
                                    "<b>Cylindrical</b>: the cross-section is the meridional half-plane of a ring, disk or "
-                                   "other body of revolution (x = radius from the rotation axis, y along the axis).</div>")
+                                   "other body of revolution, in cylindrical coordinates (r, φ, z): x = r, y = z along the rotation axis.</div>")
             return
         self.co_note.object = (
-            "<div class='cx-note'>Axisymmetric resonator: mesh <b>x = r</b> (distance from the rotation axis), "
-            "<b>y</b> along the axis, and the propagation direction z becomes the azimuth φ (at φ = 0 the local frame "
-            "(r, y, φ) is the lab (x, y, z)); fields ~ exp(i(mφ − ωt)). <b>Optics</b>: at fixed wavelength the solver "
+            "<div class='cx-note'>Axisymmetric resonator in cylindrical coordinates <b>(r, φ, z)</b>: mesh "
+            "<b>x = r</b> (distance from the rotation axis) and mesh <b>y = z</b> (along the rotation axis); fields "
+            "~ exp(i(mφ − ωt)). Fields are saved and shown as cylindrical components (E<sub>r</sub>, E<sub>φ</sub>, "
+            "E<sub>z</sub>, H<sub>r</sub>, H<sub>φ</sub>, H<sub>z</sub>; u<sub>r</sub>, u<sub>φ</sub>, u<sub>z</sub>) "
+            "and tensors in (r, φ, z) order. <b>Optics</b>: at fixed wavelength the solver "
             "finds the azimuthal order <b>m</b> (complex with a PML); <b>n target</b> is an effective index at R and is "
             "converted to m = n k₀ R; n<sub>eff</sub> = m/(k₀R), group index, FSR and Q refer to R. <b>Mechanics</b>: "
             "give m, get the frequencies. <b>Infinite cylinder</b>: a strip with PEC (TM) or PMC (TE) top and bottom, "
             "symmetric (plane strain) or antisymmetric (anti-plane) mechanical sides. The domain must lie at x ≥ axis; "
             "where it touches the axis the elastic regularity conditions are applied for each m. Twist and an x mirror "
-            "plane are not available. Lab-frame tensors must be invariant under rotation about y (isotropic, or "
-            "uniaxial/hexagonal with the c axis along y); <b>local frame</b> takes them in (r, y, φ).</div>")
+            "plane are not available. Crystal orientation (<b>Materials &amp; orientation</b>) uses the lab axes, which "
+            "at φ = 0 are x = r, y = z (rotation axis, wafer normal), z = φ: a z-cut crystal has its c axis along the "
+            "rotation axis. <b>Lab frame</b>: the crystal is fixed, so its tensors must be invariant under rotation "
+            "about the rotation axis (isotropic, or uniaxial/hexagonal with the c axis along it); <b>local frame</b>: "
+            "the crystal axes turn with φ, any tensor.</div>")
 
     def _on_coords(self, event=None) -> None:
         if self._syncing:
@@ -915,21 +950,29 @@ class App:
             self.or_spec_md.object = f"**Orientation error**: {e}"
             return
         wl = float(self.or_wl.value or 1.55)
+        cyl = P.cylindrical_spec(self.cfg) is not None
         try:
             ec = mat.eps_crystal(wl)
             el = mat.eps_lab(wl, spec)
             nc = np.sqrt(np.diag(ec))
-            eps_txt = (f"**ε crystal** at {wl:g} µm (n = {', '.join(f'{v.real:.5f}' for v in nc)}):\n{_fmt_matrix(ec)}\n"
-                       f"**ε lab** = R ε Rᵀ:\n{_fmt_matrix(el)}")
+            if cyl:
+                from ..components import CYLINDRICAL, tensor_components
+
+                eps_txt = (f"**ε crystal** at {wl:g} µm (n = {', '.join(f'{v.real:.5f}' for v in nc)}):\n"
+                           f"{_fmt_matrix(ec)}\n**ε in cylindrical components** (rows/columns r, φ, z; z = rotation "
+                           f"axis) at φ = 0:\n{_fmt_matrix(tensor_components(el, CYLINDRICAL))}")
+            else:
+                eps_txt = (f"**ε crystal** at {wl:g} µm (n = {', '.join(f'{v.real:.5f}' for v in nc)}):\n{_fmt_matrix(ec)}\n"
+                           f"**ε lab** = R ε Rᵀ:\n{_fmt_matrix(el)}")
         except Exception as e:  # noqa: BLE001
             eps_txt = f"ε at {wl:g} µm: {e}"
         if self.physics.value == "mechanical":
-            eps_txt = _stiffness_text(mat, spec)
+            eps_txt = _stiffness_text(mat, spec, cylindrical=cyl)
         spec_txt = yaml.safe_dump({"orientation": spec}, default_flow_style=None, sort_keys=False).strip()
         self.or_spec_md.object = (f"**Spec**\n```yaml\n{spec_txt}\n```\n**R** (columns = crystal X, Y, Z in lab):\n"
                                   f"{_fmt_matrix(R)}")
         self.or_mats_md.object = eps_txt
-        self.or_axes.object = P.axes_figure(R, f"{self.or_region.value}: {mat_name}")
+        self.or_axes.object = P.axes_figure(R, f"{self.or_region.value}: {mat_name}", cylindrical=cyl)
         lo, hi = wl * 0.6, wl * 1.6
         for dm in getattr(mat.optical, "models", {}).values():  # stay inside every model's validity range
             r = getattr(dm, "wavelength_range", None)
@@ -1546,13 +1589,9 @@ class App:
         self.field_msg = pn.pane.Alert("", alert_type="light", visible=False, margin=(0, 0, 6, 0))
         self.field_stats = pn.pane.HTML("")
         self.region_eps = pn.pane.Markdown("", styles={"font-size": "0.85em"})
-        fn_help = note("Names: <code>Ex Ey Ez Hx Hy Hz</code> (complex, H as Z₀H), <code>E2</code>, <code>H2</code>, "
-                       "<code>Sz</code>, <code>x</code>, <code>y</code>; the same with <code>_b</code> for mode B. "
-                       "Operators <code>+ - * / **</code>; functions <code>abs real imag conj angle sqrt exp log log10 sin "
-                       "cos arctan2 maximum minimum sign</code>. Example: <code>abs(Ex)**2 - abs(Ey)**2</code>, "
-                       "<code>real(Ex*conj(Ex_b))</code>.")
+        self.f_help = note(FIELD_HELP)
         controls = pn.Column(
-            card("What to plot", self.f_preset, self.f_expr, self.f_part, self.f_modeb, fn_help),
+            card("What to plot", self.f_preset, self.f_expr, self.f_part, self.f_modeb, self.f_help),
             card("Colour scale", pn.Row(self.f_cmap, self.f_scale), pn.Row(self.f_min, self.f_max, self.f_floor),
                  pn.Row(self.f_sym, self.f_norm)),
             card("View", self.f_on, pn.Row(*self.f_win), pn.Row(self.f_outline, self.f_smooth, self.f_flat), pn.Row(self.f_arrows, self.f_stride),
@@ -1727,13 +1766,36 @@ class App:
         self.mode_tiles.object = tiles_html(tl)
         self._show_field()
 
+    def _presets(self) -> dict[str, str | None]:
+        return FIELD_PRESETS_CYL if getattr(self, "_field_frame", "cartesian") == "cylindrical" else FIELD_PRESETS
+
+    def _set_field_frame(self, frame: str, axis: float = 0.0) -> None:
+        """Quantity menu, help text and axis names for fields in Cartesian or cylindrical components
+        (mesh x = r + axis, mesh y = z)."""
+        if frame == getattr(self, "_field_frame", "cartesian"):
+            return
+        self._field_frame = frame
+        self._syncing = True
+        try:
+            self.f_preset.options = list(self._presets())
+            self.f_preset.value = "|E|²"
+            self.f_expr.value = "E2"
+        finally:
+            self._syncing = False
+        self.f_help.object = f"<div class='cx-note'>{FIELD_HELP_CYL if frame == 'cylindrical' else FIELD_HELP}</div>"
+        a, b = ("r", "z") if frame == "cylindrical" and not axis else ("x", "z") if frame == "cylindrical" else ("x", "y")
+        for w, n in zip(self.f_win, (f"{a} min", f"{a} max", f"{b} min", f"{b} max")):
+            w.name = n
+        self.f_cx.name, self.f_cy.name = f"Cut at {a} (µm)", f"Cut at {b} (µm)"
+        self.f_arrows.name = "E arrows in (r, z)" if frame == "cylindrical" else "Eₜ arrows"
+
     def _on_preset(self, event) -> None:
-        e = FIELD_PRESETS.get(event.new)
+        e = self._presets().get(event.new)
         if e is not None and self.f_expr.value != e:
             self.f_expr.value = e  # triggers _on_expr
 
     def _on_expr(self, event) -> None:
-        match = next((k for k, v in FIELD_PRESETS.items() if v == event.new.strip()), "custom expression")
+        match = next((k for k, v in self._presets().items() if v == event.new.strip()), "custom expression")
         if self.f_preset.value != match:
             self._syncing = True
             try:
@@ -1756,10 +1818,13 @@ class App:
         if regs:
             lines = []
             for g in regs:
-                e = np.asarray(g["eps_lab_real"]) + 1j * np.asarray(g["eps_lab_imag"])
+                cyl = "eps_cyl_real" in g
+                key = "eps_cyl" if cyl else "eps_lab"
+                e = np.asarray(g[key + "_real"]) + 1j * np.asarray(g[key + "_imag"])
                 off = np.abs(e - np.diag(np.diag(e))).max()
+                lab = "diag ε (rr, φφ, zz)" if cyl else "diag ε<sub>lab</sub>"
                 lines.append(f"**{g['name']}** ({g['material']}, orientation {g.get('orientation') or 'identity'}): "
-                             f"diag ε<sub>lab</sub> = {', '.join(f'{v.real:.5f}' for v in np.diag(e))}"
+                             f"{lab} = {', '.join(f'{v.real:.5f}' for v in np.diag(e))}"
                              + (f", off-diagonal max {off:.2e}" if off > 1e-12 else ""))
             self.region_eps.object = "\n\n".join(lines)
         self._fem_row = r.fem_file(si, mi)
@@ -1768,6 +1833,8 @@ class App:
                              else "No FEM field file for this mode (run again)")
         unfold = bool(self.f_unfold.value)
         f = r.fields(si, mi, unfold=unfold)
+        if f is not None and M.frame_of(f) != getattr(self, "_field_frame", "cartesian"):
+            self._set_field_frame(M.frame_of(f), float(np.real(f.get("cyl_axis", 0.0))))
         if f is None:
             self._field_error("No sampled fields for this mode. Enable *Save sampled fields* before running.", "light")
             self.field_pane.object = self.cuts_pane.object = self.comp_pane.object = None
@@ -1855,7 +1922,7 @@ class App:
         if on_mesh:
             self.field_stats.object = kv_html([
                 ("min", f"{st['min']:.5g}"), ("max", f"{st['max']:.5g}"),
-                ("peak |value| at (x, y)", f"({st['x_peak']:.4g}, {st['y_peak']:.4g}) µm"),
+                (f"peak |value| at ({P.axis_names(f)[2]}, {P.axis_names(f)[3]})", f"({st['x_peak']:.4g}, {st['y_peak']:.4g}) µm"),
                 ("∫ value dA over the mesh (µm² × units)", f"{st['integral']:.6g}"),
                 ("drawn on", f"{st['triangles']:,} triangles (each cell split into {int(f.get('mesh_level', 1)) ** 2})"
                  + (", mirrored from the reduced domain" if r.symmetry and unfold else "")),
@@ -2675,9 +2742,13 @@ class App:
               else f"q = {row['q_per_um']:g} /µm")
         tl = [("Mode", f"{row['mode']} at {at}"), ("Frequency", f"{row['frequency_GHz']:.6g} GHz"),
               ("Family", row.get("family") or "-")]
+        cyl = self._ac_cylindrical()
         for k, lab, fmt in (("azimuthal_order", "azimuthal order", "{:.3f}"), ("phase_velocity_m_per_s", "v_p (m/s)", "{:.1f}"),
-                            ("group_velocity_m_per_s", "v_g (m/s)", "{:.1f}"), ("axial_fraction", "axial |u_z|² fraction", "{:.3f}"),
-                            ("torsional_fraction", "torsional |u_θ|² fraction", "{:.3f}"),
+                            ("group_velocity_m_per_s", "v_g (m/s)", "{:.1f}"),
+                            ("axial_fraction", "axial |u_z|² fraction (along the rotation axis)" if cyl
+                             else "axial |u_z|² fraction", "{:.3f}"),
+                            ("torsional_fraction", "azimuthal |u_φ|² fraction" if cyl else "torsional |u_θ|² fraction",
+                             "{:.3f}"),
                             ("frequency_imag_GHz", "Im frequency (GHz)", "{:.4e}"),
                             ("quality_factor", "quality factor", "{:.4g}"),
                             ("loss_dB_per_cm", "leakage loss (dB/cm)", "{:.4g}"),
@@ -2691,17 +2762,27 @@ class App:
                               else "No FEM field file for this mode (run again)")
         f = self.ac_results.fields(row)
         v = M.mesh_view(f)
+        if f is not None:  # quantities named in the frame of the file (x, y, z or r, phi, z)
+            opts = M.displacement_quantities(M.frame_of(f))
+            if list(self.ac_qty.options) != opts:
+                old = self.ac_qty.value
+                self._syncing = True
+                try:
+                    self.ac_qty.options = opts
+                    self.ac_qty.value = old if old in opts else opts[0]
+                finally:
+                    self._syncing = False
         if f is None:
             self.ac_field.object = None
         elif v is not None:
             z = M.displacement_quantity(v, self.ac_qty.value)
-            arrows = P._arrow_segments(f, 6, ("ux", "uy")) if self.ac_arrows.value else None
+            arrows = P._arrow_segments(f, 6, "u") if self.ac_arrows.value else None
             self.ac_field.object = P.mesh_map_figure(v, z, label=self.ac_qty.value, arrows=arrows,
                                                      flat=bool(self.ac_flat.value), height=520)
         else:
             z = M.displacement_quantity(f, self.ac_qty.value)
             self.ac_field.object = P.image_figure(f, z, label=self.ac_qty.value, arrows=bool(self.ac_arrows.value),
-                                                  arrow_keys=("ux", "uy"), height=520)
+                                                  arrow_keys="u", height=520)
         self._ac_plot()
 
     # ------------------------------------------------------------------ boundary conditions (segments)

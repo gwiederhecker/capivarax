@@ -32,7 +32,7 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["apply_symmetry", "check_tensors", "PARITY", "unfold"]
+__all__ = ["apply_symmetry", "check_tensors", "PARITY", "parity", "unfold"]
 
 _SIDE = {"x": "left", "y": "bottom"}
 
@@ -43,6 +43,19 @@ PARITY = {
     ("y", "pec"): {"Ex": -1, "Ey": +1, "Ez": -1, "Hx": +1, "Hy": -1, "Hz": +1},
     ("y", "pmc"): {"Ex": +1, "Ey": -1, "Ez": +1, "Hx": -1, "Hy": +1, "Hz": -1},
 }
+
+
+def parity(axis: str, kind: str, frame: str = "cartesian") -> dict[str, int]:
+    """Mirror parity of each field component; in the cylindrical frame (components ``Er, Ephi, Ez``,
+    ``Hr, Hphi, Hz``, :mod:`capivarax.components`) the solver's x, z, y components respectively."""
+    par = PARITY[(axis, kind)]
+    if frame != "cylindrical":
+        return dict(par)
+    out = {}
+    for f in "EH":
+        for lab, src in (("r", "x"), ("phi", "z"), ("z", "y")):
+            out[f + lab] = par[f + src]
+    return out
 
 
 def apply_symmetry(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -137,10 +150,13 @@ def unfold(fields: dict[str, np.ndarray], info: dict[str, Any]) -> dict[str, np.
     The amplitudes are those of the reduced-domain normalisation (unit power on the computed part).
     """
     out = dict(fields)
-    comps = [k for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz") if k in out]
+    from .components import frame_of
+
+    frame = frame_of(out)
     xc, yc = info["center"]
     for axis, kind in info["planes"].items():
-        par = PARITY[(axis, kind)]
+        par = parity(axis, kind, frame)
+        comps = [k for k in par if k in out]
         if axis == "x":
             x = out["x"]
             skip = 1 if abs(x[0] - xc) < 1e-9 * max(abs(x[-1] - x[0]), 1.0) else 0

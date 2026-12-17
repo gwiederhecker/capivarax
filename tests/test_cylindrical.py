@@ -110,7 +110,7 @@ def test_rod_plane_strain():
         assert fs
         for f in fs[:2]:
             assert np.min(np.abs(ex - f)) / f < 2e-4
-        assert all(md["displacement_fraction"]["y"] < 1e-8 for md in s["modes"])
+        assert all(md["displacement_fraction"]["z"] < 1e-8 for md in s["modes"])
         assert s["modes"][0]["azimuthal_order"] == n
 
 
@@ -179,3 +179,50 @@ def test_symmetry_x_refused():
     cfg["geometry"]["symmetry"] = {"x": "pec"}
     with pytest.raises(ValueError, match="only the axial"):
         run(cfg, write=False)
+
+
+def test_cylindrical_field_components(tmp_path):
+    """Saved fields are cylindrical components (r, phi, z) of the mode exp(i(m phi - omega t)): Faraday's
+    law in cylindrical coordinates, Z0 H_r = ((i m / r) E_z - dE_phi/dz) / (i k0), holds on the grid,
+    and S_phi = 0.5 Re(E_z H_r* - E_r H_z*) carries the power towards +phi."""
+    from capivarax.femfield import FEMField
+
+    cfg = optical(1.0, 3.0, 5.0, 0.2, "TM", h=0.06)  # E_z and H_r dominate
+    cfg["solver"]["num_modes"] = 1
+    cfg["output"] = {"directory": str(tmp_path), "fields": {"grid": [161, 21]}}
+    res = run(cfg, write=True)
+    md = res["solves"][0]["modes"][0]
+    m = md["azimuthal_order"][0]
+    f = np.load(tmp_path / md["field_file"])
+    assert {"Er", "Ephi", "Ez", "Hr", "Hphi", "Hz", "ur"} & set(f.files) == {"Er", "Ephi", "Ez", "Hr", "Hphi", "Hz"}
+    assert "Ex" not in f.files and str(f["frame"]) == "cylindrical"
+    assert "mesh_Ephi" in f.files
+    r = (f["x"] - float(f["cyl_axis"]))[None, :]
+    dEphi_dz = np.gradient(f["Ephi"], f["y"], axis=0)
+    Hr = ((1j * m / r) * f["Ez"] - dEphi_dz) / (1j * K0)
+    sl = (slice(2, -2), slice(2, -2))
+    assert np.linalg.norm(Hr[sl] - f["Hr"][sl]) < 1e-3 * np.linalg.norm(f["Hr"][sl])
+    S = 0.5 * np.real(f["Ez"] * np.conj(f["Hr"]) - f["Er"] * np.conj(f["Hz"]))
+    assert np.nanmin(S) > -1e-9 * np.nanmax(S) and np.nanmax(S) > 0
+    ff = FEMField.load(tmp_path / md["fem_file"])
+    assert ff.components == ["Er", "Ephi", "Ez", "Hr", "Hphi", "Hz"]
+    assert ff.meta["azimuthal_order"][0] == pytest.approx(m)
+    reg = res["solves"][0]["regions"] if "regions" in res["solves"][0] else res["regions"]
+    assert "eps_cyl_real" in reg[0]
+
+
+def test_cylindrical_tensor_and_parity_helpers():
+    from capivarax.components import CYLINDRICAL, tensor_components, voigt_components
+    from capivarax.rotations import rotate_voigt_stiffness
+    from capivarax.symmetry import parity
+
+    T = np.arange(9.0).reshape(3, 3)  # solver frame (x, y, z) = (r, z, phi)
+    Tc = tensor_components(T, CYLINDRICAL)
+    assert Tc[1, 2] == T[2, 1] and Tc[0, 1] == T[0, 2] and Tc[2, 2] == T[1, 1]
+    # Voigt permutation = Bond transform of the index permutation (r, phi, z) <- (x, z, y)
+    C = np.random.default_rng(1).normal(size=(6, 6))
+    C = C + C.T
+    P = np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]], float)
+    assert np.allclose(voigt_components(C, CYLINDRICAL), rotate_voigt_stiffness(C, P))
+    par = parity("y", "pec", CYLINDRICAL)
+    assert par == {"Er": -1, "Ephi": -1, "Ez": +1, "Hr": +1, "Hphi": +1, "Hz": -1}
