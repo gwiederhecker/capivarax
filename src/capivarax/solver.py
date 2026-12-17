@@ -205,8 +205,9 @@ class OpticalModeSolver:
                 if axisymmetric_tensor_error(T) > tol:
                     raise ValueError(
                         f"cylindrical coordinates: region {r.name!r} ({r.material}) has a {label} that is not "
-                        "invariant under rotation about the axis (y), so the resonator is not axisymmetric in the "
-                        "lab frame. Orient the crystal with its optic axis along y, or set "
+                        "invariant under rotation about the rotation axis z (mesh y), so the resonator is not "
+                        "axisymmetric in the lab frame. Orient the crystal with its optic axis along the rotation "
+                        "axis (lab y, e.g. z-cut), or set "
                         "geometry.coordinates.tensor_frame: local (crystal axes co-rotating with phi)")
 
     def neff_cap_factor(self) -> float:

@@ -277,9 +277,9 @@ class ElasticModeSolver:
                 if axisymmetric_tensor_error(C) > 1e-9:
                     raise ValueError(
                         f"cylindrical coordinates: region {r.name!r} ({r.material}) has a stiffness that is not "
-                        "invariant under rotation about the axis (y) (e.g. cubic Si), so the resonator is not "
-                        "axisymmetric in the lab frame. Use an isotropic or hexagonal material with its c-axis "
-                        "along y, or geometry.coordinates.tensor_frame: local (crystal axes co-rotating with phi)")
+                        "invariant under rotation about the rotation axis z (mesh y) (e.g. cubic Si), so the resonator is "
+                        "not axisymmetric in the lab frame. Use an isotropic or hexagonal material with its c-axis "
+                        "along the rotation axis (lab y), or geometry.coordinates.tensor_frame: local (crystal axes co-rotating with phi)")
             C_arr[Cd.list[cells, 0]] = (C / self.c_ref).reshape(36)
             r_arr[rd.list[cells, 0]] = self.region_density(r) / self.rho_ref
         if np.isnan(C_arr).any():
@@ -449,7 +449,7 @@ class ElasticModeSolver:
 
     @staticmethod
     def axis_components(m: float) -> tuple[int, ...]:
-        """Displacement components (r, y, phi) = (0, 1, 2) that vanish on the axis for order ``m``:
+        """Solver displacement components (u_r, u_z, u_phi) = (0, 1, 2) that vanish on the axis for order ``m``:
         ``m = 0``: ``u_r = u_phi = 0``; ``|m| = 1``: ``u_y = 0`` (``u_r + i m u_phi = 0`` follows weakly
         from the finite hoop strain); ``|m| >= 2``: all."""
         k = abs(int(round(m)))
@@ -737,8 +737,8 @@ class ElasticModeSolver:
         out["loss_dB_per_cm"] = 20 / np.log(10) * alpha / 100
 
     def _mode_properties_cyl(self, md: ElasticMode) -> dict[str, Any]:
-        """Cylindrical coordinates: ``q`` is the azimuthal order ``m``; components are local
-        ``(r, y, phi)``; integrals carry the weight ``r``; velocities refer to the reference radius
+        """Cylindrical coordinates: ``q`` is the azimuthal order ``m``; components are the cylindrical
+        ``(r, phi, z)`` (z = rotation axis = mesh y, :mod:`capivarax.components`); integrals carry the weight ``r``; velocities refer to the reference radius
         (phase ``Omega R / m``, group ``R dOmega/dm``)."""
         u, dx = md.u, self.dx
         wr = self.r_weight
@@ -758,7 +758,7 @@ class ElasticModeSolver:
             "omega_rad_per_s": md.omega,
             "phase_velocity_m_per_s": md.omega / (qp / UM) if m != 0 else float("inf"),
             "group_velocity_m_per_s": self.group_velocity(md),
-            "displacement_fraction": {"r": comp[0], "y": comp[1], "phi": comp[2]},
+            "displacement_fraction": {"r": comp[0], "phi": comp[2], "z": comp[1]},
             "axial_fraction": comp[1],
             "torsional_fraction": comp[2],
             "energy_fraction": frac,

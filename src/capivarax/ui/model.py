@@ -634,8 +634,11 @@ def fem_view(path: str, symmetry: dict[str, Any] | None = None, level: int | Non
     mc = np.asarray(ff.data.get("mesh_cells", np.zeros((0, 3))), np.int64)
     v["edges"] = region_edges(nodes[:, :2], mc[:, :3], ff.cell_tag) if len(mc) else np.zeros((0, 2, 2))
     v["void"] = np.zeros((0, 3, 2))
+    if "axis" in ff.meta and frame_of(ff) == "cylindrical":
+        v["cyl_axis"] = float(ff.meta["axis"])
     if symmetry and symmetry.get("planes"):
-        from ..symmetry import PARITY
+        from ..components import frame_of
+        from ..symmetry import parity
 
         xc, yc = symmetry["center"]
         for axis, kind in symmetry["planes"].items():
@@ -646,7 +649,7 @@ def fem_view(path: str, symmetry: dict[str, Any] | None = None, level: int | Non
             v[other] = np.concatenate([v[other], v[other]])
             v["tri"] = np.concatenate([v["tri"], v["tri"][:, ::-1] + n])
             v["tag"] = np.concatenate([v["tag"], v["tag"]])
-            for k, par in PARITY[(axis, kind)].items():
+            for k, par in parity(axis, kind, frame_of(ff)).items():
                 if k in v:
                     v[k] = np.concatenate([v[k], par * v[k]])
             if len(v["edges"]):
@@ -668,13 +671,47 @@ def mesh_view(f: dict[str, np.ndarray] | None) -> dict[str, np.ndarray] | None:
                                 "tri": np.asarray(f["mesh_tri"], np.int64), "tag": np.asarray(f["mesh_tag"]),
                                 "edges": np.asarray(f.get("mesh_edges", np.zeros((0, 2, 2))), float),
                                 "void": np.asarray(f.get("mesh_void", np.zeros((0, 3, 2))), float)}
-    for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz", "ux", "uy", "uz"):
+    if "cyl_axis" in f:
+        v["cyl_axis"] = float(np.real(f["cyl_axis"]))
+    for k in ALL_COMPONENTS:
         if "mesh_" + k in f:
             v[k] = f["mesh_" + k]
     return v
 
 
 FIELD_QUANTITIES = ["|E|", "|E|^2", "|Et|", "Sz", "Ex", "Ey", "Ez", "Hx", "Hy", "Hz"]
+#: cylindrical coordinates (r, phi, z): E_t is the part in the mesh plane (E_r, E_z), S_phi the azimuthal flux
+FIELD_QUANTITIES_CYL = ["|E|", "|E|^2", "|Et|", "Sphi", "Er", "Ephi", "Ez", "Hr", "Hphi", "Hz"]
+ALL_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz", "ux", "uy", "uz",
+                  "Er", "Ephi", "Hr", "Hphi", "ur", "uphi")
+
+
+def frame_of(f: Any) -> str:
+    """``cartesian`` or ``cylindrical`` (components ``Er, Ephi, Ez``, ...) for sampled fields."""
+    from ..components import frame_of as _frame_of
+
+    return _frame_of(f)
+
+
+def field_quantities(frame: str = "cartesian") -> list[str]:
+    return FIELD_QUANTITIES_CYL if frame == "cylindrical" else FIELD_QUANTITIES
+
+
+def roles(name: str, frame: str) -> tuple[str, str, str]:
+    """Component names along mesh x, mesh y and propagation (z, or phi in cylindrical coordinates)."""
+    from ..components import mesh_order
+
+    return mesh_order(name, frame)
+
+
+def poynting(f: dict[str, np.ndarray]) -> np.ndarray:
+    """Time-averaged flux along the propagation direction (S_z, or S_phi = 0.5 Re(E_z H_r* - E_r H_z*)
+    in cylindrical coordinates), with H stored as Z0*H (units of 1/Z0)."""
+    fr = frame_of(f)
+    e1, e2, _ = roles("E", fr)
+    h1, h2, _ = roles("H", fr)
+    s = 0.5 * np.real(f[e1] * np.conj(f[h2]) - f[e2] * np.conj(f[h1]))
+    return -s if fr == "cylindrical" else s  # (r, z, phi) is left-handed: see capivarax.components
 PARTS = ["abs", "aligned", "real", "imag", "phase"]
 
 
@@ -694,14 +731,15 @@ def field_quantity(f: dict[str, np.ndarray], quantity: str, part: str = "abs") -
 
     ``part`` (components only): abs, aligned (see :func:`phase_aligned`), real, imag, phase.
     """
+    e1, e2, e3 = roles("E", frame_of(f))
     if quantity == "|E|^2":
-        return np.abs(f["Ex"]) ** 2 + np.abs(f["Ey"]) ** 2 + np.abs(f["Ez"]) ** 2
+        return np.abs(f[e1]) ** 2 + np.abs(f[e2]) ** 2 + np.abs(f[e3]) ** 2
     if quantity == "|E|":
-        return np.sqrt(np.abs(f["Ex"]) ** 2 + np.abs(f["Ey"]) ** 2 + np.abs(f["Ez"]) ** 2)
+        return np.sqrt(np.abs(f[e1]) ** 2 + np.abs(f[e2]) ** 2 + np.abs(f[e3]) ** 2)
     if quantity == "|Et|":
-        return np.sqrt(np.abs(f["Ex"]) ** 2 + np.abs(f["Ey"]) ** 2)
-    if quantity == "Sz":  # time-averaged Poynting flux along z, with H stored as Z0*H (units of 1/Z0)
-        return 0.5 * np.real(f["Ex"] * np.conj(f["Hy"]) - f["Ey"] * np.conj(f["Hx"]))
+        return np.sqrt(np.abs(f[e1]) ** 2 + np.abs(f[e2]) ** 2)
+    if quantity in ("Sz", "Sphi"):  # time-averaged Poynting flux along the propagation direction
+        return poynting(f)
     a = f[quantity]
     return {"abs": np.abs, "aligned": phase_aligned, "real": np.real, "imag": np.imag, "phase": np.angle}[part](a)
 
@@ -919,15 +957,29 @@ class AcousticResults:
         return load_fields(p) if os.path.exists(p) else None
 
 
+DISPLACEMENT_QUANTITIES = ["|u|", "|u_t|", "|u_z|", "Re u_x", "Re u_y", "Re u_z"]
+#: cylindrical: u_t is the part in the mesh plane (u_r, u_z), u_phi the azimuthal component
+DISPLACEMENT_QUANTITIES_CYL = ["|u|", "|u_t|", "|u_phi|", "Re u_r", "Re u_phi", "Re u_z"]
+
+
+def displacement_quantities(frame: str = "cartesian") -> list[str]:
+    return DISPLACEMENT_QUANTITIES_CYL if frame == "cylindrical" else DISPLACEMENT_QUANTITIES
+
+
 def displacement_quantity(f: dict[str, np.ndarray], quantity: str) -> np.ndarray:
-    """``|u|``, ``|u_t|``, ``|u_z|``, ``Re u_x``, ``Re u_y``, ``Re u_z`` (phase-aligned) of a sampled mode."""
-    ux, uy, uz = f["ux"], f["uy"], f["uz"]
+    """``|u|``, ``|u_t|`` (in the mesh plane), ``|u_z|`` (or ``|u_phi|``), and phase-aligned real parts
+    ``Re u_x`` ... (``Re u_r``, ``Re u_phi``, ``Re u_z`` in cylindrical coordinates) of a sampled mode."""
+    a, b, c = roles("u", frame_of(f))  # mesh x, mesh y, propagation
+    ua, ub, uc = f[a], f[b], f[c]
     if quantity == "|u|":
-        return np.sqrt(np.abs(ux) ** 2 + np.abs(uy) ** 2 + np.abs(uz) ** 2)
+        return np.sqrt(np.abs(ua) ** 2 + np.abs(ub) ** 2 + np.abs(uc) ** 2)
     if quantity == "|u_t|":
-        return np.sqrt(np.abs(ux) ** 2 + np.abs(uy) ** 2)
-    if quantity == "|u_z|":
-        return np.abs(uz)
-    comp = {"Re u_x": ux, "Re u_y": uy, "Re u_z": uz}[quantity]
+        return np.sqrt(np.abs(ua) ** 2 + np.abs(ub) ** 2)
+    if quantity in ("|u_z|", "|u_phi|"):
+        return np.abs(uc)
+    if quantity not in ("Re u_" + a[1:], "Re u_" + b[1:], "Re u_" + c[1:]):  # e.g. a Cartesian name on cylindrical data
+        quantity = {"Re u_x": "Re u_" + a[1:], "Re u_y": "Re u_" + b[1:], "Re u_z": "Re u_" + c[1:],
+                    "Re u_r": "Re u_" + a[1:], "Re u_phi": "Re u_" + c[1:]}.get(quantity, quantity)
+    comp = f["u" + quantity[len("Re u_"):]]
     # common phase: the solver makes the largest dof real; transverse and axial parts are 90 deg apart
     return phase_aligned(comp)

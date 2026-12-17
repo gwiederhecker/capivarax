@@ -20,7 +20,9 @@ File format ``capivarax-fem/1`` (``numpy.load(path)``):
 ``x``, ``y``       (N,) node coordinates (um)
 ``cells``          (C, n) node indices of every triangle, columns in ``ref_points`` order
 ``cell_tag``       (C,) region tag of every triangle
-``Ex`` ... ``Hz``  (N,) complex nodal values (``ux uy uz`` for acoustics)
+``Ex`` ... ``Hz``  (N,) complex nodal values (``ux uy uz`` for acoustics); in cylindrical coordinates
+                   ``Er Ephi Ez Hr Hphi Hz`` / ``ur uphi uz`` (:mod:`capivarax.components`)
+``component_labels`` component suffixes, ``[x, y, z]`` or ``[r, phi, z]``
 ``mesh_nodes``     (P, 2), ``mesh_cells`` (C, 3 or 6), ``mesh_degree``: the gmsh geometry itself
                    (corner nodes, then edge mid-nodes on edges 12, 02, 01 for curved cells)
 ``region_names``, ``region_tags``   region table
@@ -50,7 +52,7 @@ FORMAT = "capivarax-fem/1"
 
 # =============================================================================== writer (FEniCSx)
 def export_fem(msh, cell_tags, fields: dict[str, Any], degree: int, continuous: bool, kind: str,
-               regions=(), meta: dict[str, Any] | None = None) -> dict[str, np.ndarray]:
+               regions=(), meta: dict[str, Any] | None = None, frame: str = "cartesian") -> dict[str, np.ndarray]:
     """Arrays of a ``capivarax-fem/1`` file for the vector UFL expressions ``fields`` (3 components
     each) or ``dolfinx.fem.Function`` objects, on the local cells of ``msh`` (serial output)."""
     from dolfinx import fem
@@ -80,9 +82,11 @@ def export_fem(msh, cell_tags, fields: dict[str, Any], degree: int, continuous: 
     used, inv = np.unique(cells.ravel(), return_inverse=True)
     out["cells"] = inv.reshape(cells.shape).astype(np.int32)
     out["x"], out["y"] = coords[used, 0].copy(), coords[used, 1].copy()
+    from .components import component_map
+
     for name, v in vals.items():
-        for j, c in enumerate("xyz"):
-            out[f"{name}{c}"] = v[used, j].copy()
+        for c, j, sgn in component_map(name, frame):
+            out[f"{name}{c}"] = sgn * v[used, j]
     tags = np.zeros(ncell, np.int32)
     keep = cell_tags.indices < ncell
     tags[cell_tags.indices[keep]] = cell_tags.values[keep]
@@ -91,6 +95,7 @@ def export_fem(msh, cell_tags, fields: dict[str, Any], degree: int, continuous: 
     regions = list(regions)
     out.update({
         "format": np.str_(FORMAT), "kind": np.str_(kind), "fields": np.array(list(fields), dtype=str),
+        "component_labels": np.array([c for c, _, _ in component_map("", frame)], dtype=str),
         "degree": np.int32(k), "continuous": np.bool_(continuous), "ref_points": X[:, :2].astype(float),
         "cell_tag": tags,
         "mesh_nodes": msh.geometry.x[gused, :2].copy(), "mesh_cells": ginv.reshape(gdof.shape).astype(np.int32),
@@ -147,7 +152,9 @@ class FEMField:
         self.continuous = bool(data["continuous"])
         self.kind = str(data["kind"])
         self.fields = [str(s) for s in data["fields"]]
-        self.components = [f + c for f in self.fields for c in "xyz"]
+        labels = [str(c) for c in data["component_labels"]] if "component_labels" in data else list("xyz")
+        #: component names: ``Ex, Ey, Ez, ...`` or, in cylindrical coordinates, ``Er, Ephi, Ez, ...``
+        self.components = [f + c for f in self.fields for c in labels]
         self.x, self.y = np.asarray(data["x"], float), np.asarray(data["y"], float)
         self.cells = np.asarray(data["cells"], np.int64)
         self.cell_tag = np.asarray(data["cell_tag"])

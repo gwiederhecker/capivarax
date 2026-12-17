@@ -47,6 +47,7 @@ from . import __version__
 from .dispersion import dispersion_table, resonator_dispersion, wavelength_grid
 from .geometry import Geometry, build_mesh
 from .materials import Material, MaterialLibrary, load_library
+from .components import CARTESIAN, CYLINDRICAL, component_map, tensor_components, voigt_components
 from .symmetry import apply_symmetry, check_tensors
 from .solver import Mode, OpticalModeSolver, SolverSettings
 from .transforms import Composite, Cylindrical, make_transform, make_twist, twist_rate
@@ -139,16 +140,19 @@ def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int, mesh: b
             cells[i] = c[0]
     ok = cells >= 0
     E_ufl, H_ufl = solver.fields(md.u, md.beta, md.k0, physical=True)
+    frame = CYLINDRICAL if solver.cyl is not None else CARTESIAN
     deg = solver.settings.degree
     W = fem.functionspace(msh, ("DG", deg, (3,)))
-    out: dict[str, np.ndarray] = {"x": xs, "y": ys}
+    out: dict[str, np.ndarray] = {"x": xs, "y": ys, "frame": np.str_(frame)}
+    if solver.cyl is not None:
+        out["cyl_axis"] = np.float64(solver.cyl.axis)
     for label, expr in (("E", E_ufl), ("H", H_ufl)):
         f = fem.Function(W)
         f.interpolate(fem.Expression(expr, W.element.interpolation_points))
         vals = np.full((len(pts), 3), np.nan + 0j)
         vals[ok] = f.eval(pts[ok], cells[ok])
-        for j, c in enumerate("xyz"):
-            out[f"{label}{c}"] = vals[:, j].reshape(ny, nx)
+        for c, j, sgn in component_map(label, frame):
+            out[f"{label}{c}"] = sgn * vals[:, j].reshape(ny, nx)
     # Region map (cell tag) for plotting
     tags = np.zeros(len(pts), dtype=np.int32)
     ct = solver.bundle.cell_tags
@@ -157,15 +161,15 @@ def sample_fields(solver: OpticalModeSolver, md: Mode, nx: int, ny: int, mesh: b
     tags[ok] = lookup[cells[ok]]
     out["region_tag"] = tags.reshape(ny, nx)
     if mesh:
-        out.update(_mesh_fields(msh, solver.bundle.cell_tags, {"E": E_ufl, "H": H_ufl}, deg, solver.bundle))
+        out.update(_mesh_fields(msh, solver.bundle.cell_tags, {"E": E_ufl, "H": H_ufl}, deg, solver.bundle, frame=frame))
     return out
 
 
-def _mesh_fields(msh, cell_tags, exprs, degree, bundle, void_tags=()) -> dict[str, np.ndarray]:
+def _mesh_fields(msh, cell_tags, exprs, degree, bundle, void_tags=(), frame: str = CARTESIAN) -> dict[str, np.ndarray]:
     """Fields on the triangulation (see :mod:`capivarax.meshfields`), outlines from the full mesh."""
     from .meshfields import cell_corners, region_edges, sample_on_mesh
 
-    out = sample_on_mesh(msh, cell_tags, exprs, min(max(int(degree), 1), 4))
+    out = sample_on_mesh(msh, cell_tags, exprs, min(max(int(degree), 1), 4), frame=frame)
     pts, tri, tags = cell_corners(bundle.mesh, bundle.cell_tags)
     out["mesh_edges"] = region_edges(pts, tri, tags)
     if void_tags:
@@ -193,10 +197,17 @@ def fem_fields(solver: OpticalModeSolver, md: Mode, symmetry: dict | None = None
             "element": {"family": s.element_family, "degree": s.degree},
             "units": "lengths um; E and Z0*H normalised to 0.5 Re int (E x Z0 H*)_z dA = 1 over the computed domain",
             "frame": "lab-frame Cartesian components at z = 0; fields ~ exp(i(beta z - omega t))"}
+    frame = CARTESIAN
+    if solver.cyl is not None:
+        frame = CYLINDRICAL
+        meta["frame"] = ("cylindrical components (r, phi, z) at phi = 0, z = rotation axis (mesh y), mesh x = r + "
+                         "axis; fields ~ exp(i(m phi - omega t)), see capivarax.components")
+        meta["azimuthal_order"] = [(md.beta * solver.cyl.R).real, (md.beta * solver.cyl.R).imag]
+        meta["axis"] = solver.cyl.axis
     if symmetry:
         meta["symmetry"] = symmetry
     return export_fem(solver.mesh, solver.bundle.cell_tags, {"E": E, "H": H}, deg, continuous=False,
-                      kind="optical", regions=solver.regions, meta=meta)
+                      kind="optical", regions=solver.regions, meta=meta, frame=frame)
 
 
 def _save_mode(outdir, stem, grid_fn, fem_fn, grid, on_mesh, fem_out, record: dict) -> None:
@@ -276,9 +287,10 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         R = solver.cyl.R
         results["coordinates"] = dict(solver.bundle.geometry.coordinates)
         results["conventions"]["frame"] = (
-            "cylindrical (axisymmetric resonator): mesh x = r + axis (radial), y = axial (rotation axis), "
-            "z = azimuthal direction phi^ (at phi = 0 the local frame (r, y, phi) is the lab (x, y, z)); "
-            "fields ~ exp(i(m phi - omega t))")
+            "cylindrical (axisymmetric resonator): mesh x = r + axis (radial), mesh y = z (rotation axis); "
+            "fields ~ exp(i(m phi - omega t)) with cylindrical components (E_r, E_phi, E_z), (H_r, H_phi, H_z) "
+            "in the right-handed frame (r, phi, z); tensors reported as eps_cyl in (r, phi, z) order. Crystal "
+            "orientation is given in the lab frame (x, y, z) = (r, z, phi) at phi = 0 (y = wafer normal = axis)")
         results["conventions"]["eigenvalue"] = (
             f"beta = m / R_ref (1/um), n_eff = m / (k0 R_ref), R_ref = {R:g} um; azimuthal_order = m "
             "(complex with a PML: Im m > 0 is radiation loss per radian); solver.n_target is an effective index "
@@ -288,8 +300,8 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
             "a half-plane phi = const)")
         if solver.cyl.tensor_frame == "local":
             results["conventions"]["orientation"] = (
-                "tensor_frame local: eps_local = R eps_crystal R^T in the local frame (r, y, phi) = (x, y, z), "
-                "crystal axes co-rotating with phi")
+                "tensor_frame local: eps_local = R eps_crystal R^T with lab (x, y, z) read as (r, z, phi) at every "
+                "phi, crystal axes co-rotating with phi")
     pml = solver.transform.pml_part()
     if pml is not None:
         wl_ref = _wavelengths(cfg)[0] if cfg.get("wavelength", cfg.get("wavelengths")) is not None else None
@@ -311,6 +323,9 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
                 "rotation_matrix": solver.region_rotation(r).tolist(),
                 "eps_lab_real": e.real.tolist(), "eps_lab_imag": e.imag.tolist(),
             })
+            if solver.cyl is not None:
+                ec = tensor_components(e, CYLINDRICAL)
+                tab[-1].update({"eps_cyl_real": ec.real.tolist(), "eps_cyl_imag": ec.imag.tolist()})
         return tab
 
     dcfg = cfg.get("dispersion")
@@ -413,9 +428,12 @@ def sample_displacement(solver, md, nx: int, ny: int, mesh: bool = True) -> dict
     ok = cells >= 0
     vals = np.full((len(pts), 3), np.nan + 0j)
     vals[ok] = md.u.eval(pts[ok], cells[ok])
-    out: dict[str, np.ndarray] = {"x": xs, "y": ys}
-    for j, c in enumerate("xyz"):
-        out[f"u{c}"] = vals[:, j].reshape(ny, nx)
+    frame = CYLINDRICAL if solver.cyl is not None else CARTESIAN
+    out: dict[str, np.ndarray] = {"x": xs, "y": ys, "frame": np.str_(frame)}
+    if solver.cyl is not None:
+        out["cyl_axis"] = np.float64(solver.cyl.axis)
+    for c, j, sgn in component_map("u", frame):
+        out[f"u{c}"] = sgn * vals[:, j].reshape(ny, nx)
     fm = solver.full_mesh
     fc = locate(fm)
     fok = fc >= 0
@@ -428,7 +446,7 @@ def sample_displacement(solver, md, nx: int, ny: int, mesh: bool = True) -> dict
     out["region_tag"] = tags.reshape(ny, nx)
     if mesh:
         out.update(_mesh_fields(solver.mesh, solver.cell_tags, {"u": md.u}, solver.settings.degree, solver.bundle,
-                                [r.tag for r in solver.void_regions]))
+                                [r.tag for r in solver.void_regions], frame=frame))
     return out
 
 
@@ -447,8 +465,14 @@ def fem_displacement(solver, md, props: dict | None = None) -> dict[str, np.ndar
     for k in ("q", "wavenumber"):
         if hasattr(md, k):
             meta.setdefault("wavenumber_per_um", float(getattr(md, k)))
+    frame = CARTESIAN
+    if solver.cyl is not None:
+        frame = CYLINDRICAL
+        meta["frame"] = ("cylindrical components (u_r, u_phi, u_z) at phi = 0, z = rotation axis (mesh y), mesh x = "
+                         "r + axis; u ~ exp(i(m phi - omega t))")
+        meta["axis"] = solver.cyl.axis
     return export_fem(solver.mesh, solver.cell_tags, {"u": md.u}, solver.settings.degree, continuous=True,
-                      kind="acoustic", regions=solver.solid_regions, meta=meta)
+                      kind="acoustic", regions=solver.solid_regions, meta=meta, frame=frame)
 
 
 def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, verbose: bool = False) -> dict[str, Any]:
@@ -513,6 +537,8 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
             "name": r.name, "tag": r.tag, "material": r.material, "orientation": r.orientation,
             "density_kg_per_m3": solver.region_density(r),
             "stiffness_lab_voigt_Pa": solver.region_stiffness(r).tolist(),
+            **({"stiffness_cyl_voigt_Pa": voigt_components(solver.region_stiffness(r), CYLINDRICAL).tolist()}
+               if solver.cyl is not None else {}),
         } for r in solver.solid_regions],
         "solves": [],
     }
@@ -521,8 +547,10 @@ def run_acoustic(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, v
         results["coordinates"] = dict(solver.bundle.geometry.coordinates)
         results["solver"]["driver"] = "fixed_azimuthal_order"
         results["conventions"]["frame"] = (
-            "cylindrical (axisymmetric resonator): mesh x = r + axis (radial), y = axial (rotation axis), z = "
-            "azimuthal phi^; displacement components (r, y, phi); u ~ exp(i(m phi - Omega t))")
+            "cylindrical (axisymmetric resonator): mesh x = r + axis (radial), mesh y = z (rotation axis); "
+            "u ~ exp(i(m phi - Omega t)) with cylindrical components (u_r, u_phi, u_z) in the right-handed frame "
+            "(r, phi, z); stiffness reported as stiffness_cyl_voigt_Pa in Voigt order (rr, phiphi, zz, phiz, rz, "
+            "rphi). Crystal orientation is given in the lab frame (x, y, z) = (r, z, phi) at phi = 0")
         results["conventions"]["mode_labels"] = (
             f"azimuthal_order m is the input; wavenumber_per_um = m / R_ref, phase/group velocities at R_ref = "
             f"{solver.cyl.R:g} um (Omega R / m, R dOmega/dm)")

@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import plotly.graph_objects as go
 
-from .model import C_UM_THZ, field_quantity
+from .model import C_UM_THZ, field_quantity, frame_of, poynting, roles
 
 PALETTE = ["#4C78A8", "#F58518", "#54A24B", "#E45756", "#72B7B2", "#B279A2", "#FF9DA6", "#9D755D", "#BAB0AC", "#EECA3B"]
 
@@ -301,6 +301,21 @@ def mesh_figure(m: dict[str, np.ndarray], title: str = "", void_materials: set[s
 
 
 # ----------------------------------------------------------------------------- fields
+_COMPONENT_RE = __import__("re").compile(r"^[EH](x|y|z|r|phi)$")
+
+
+def axis_names(f: dict[str, Any]) -> tuple[str, str, str, str]:
+    """(x title, y title, x hover name, y hover name) of a field map: x, y or, for fields in
+    cylindrical components, r and z (the rotation axis)."""
+    if frame_of(f) == "cylindrical":
+        a = float(np.real(f.get("cyl_axis", 0.0))) if "cyl_axis" in f else 0.0
+        xt = "r (µm)" if abs(a) < 1e-12 else f"x = r + {a:g} (µm)"
+        return xt, "z (µm), rotation axis", ("r" if abs(a) < 1e-12 else "x"), "z"
+    return "x (µm)", "y (µm)", "x", "y"
+
+
+def _is_component(q: str) -> bool:
+    return bool(_COMPONENT_RE.match(q))
 def _region_edges(f: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     """Boundary segments between sampled region tags (pixel edges), as NaN-separated polylines."""
     tags, x, y = f["region_tag"], f["x"], f["y"]
@@ -323,15 +338,15 @@ def _region_edges(f: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
 def field_figure(f: dict[str, np.ndarray], quantity: str = "|E|^2", part: str = "abs", title: str = "",
                  arrows: bool = False, outlines: bool = True, arrow_stride: int = 8) -> go.Figure:
     z = field_quantity(f, quantity, part)
-    diverging = quantity in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz") and part in ("real", "imag", "aligned")
+    diverging = _is_component(quantity) and part in ("real", "imag", "aligned")
     if diverging:
         lim = np.nanmax(np.abs(z)) or 1.0
         cs, zmin, zmax = "RdBu_r", -lim, lim
-    elif part == "phase" and quantity in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
+    elif part == "phase" and _is_component(quantity):
         cs, zmin, zmax = "Twilight", -np.pi, np.pi
     else:
         cs, zmin, zmax = "Inferno", None, None
-    name = quantity if quantity.startswith("|") or quantity == "Sz" else (
+    name = quantity if quantity.startswith("|") or quantity in ("Sz", "Sphi") else (
         f"Re {quantity}·e^(-iφ0)" if part == "aligned" else f"{part} {quantity}")
     fig = go.Figure(go.Heatmap(x=f["x"], y=f["y"], z=z, colorscale=cs, zmin=zmin, zmax=zmax,
                                colorbar=dict(title=name), hovertemplate="x=%{x:.3f}<br>y=%{y:.3f}<br>%{z:.4g}<extra></extra>"))
@@ -344,11 +359,12 @@ def field_figure(f: dict[str, np.ndarray], quantity: str = "|E|^2", part: str = 
         s = max(int(arrow_stride), 1)
         X, Y = np.meshgrid(f["x"][::s], f["y"][::s])
         # One phase for both transverse components (taken where |Et| peaks), so the arrows show E_t's real shape.
-        Ex, Ey = np.nan_to_num(f["Ex"]), np.nan_to_num(f["Ey"])
+        k1, k2, _ = roles("E", frame_of(f))
+        Ex, Ey = np.nan_to_num(f[k1]), np.nan_to_num(f[k2])
         k = np.argmax(np.abs(Ex) ** 2 + np.abs(Ey) ** 2)
         ref = Ex.ravel()[k] if abs(Ex.ravel()[k]) >= abs(Ey.ravel()[k]) else Ey.ravel()[k]
         ph = np.conj(ref) / abs(ref) if abs(ref) > 0 else 1.0
-        U, V = np.real(f["Ex"][::s, ::s] * ph), np.real(f["Ey"][::s, ::s] * ph)
+        U, V = np.real(f[k1][::s, ::s] * ph), np.real(f[k2][::s, ::s] * ph)
         mag = np.nanmax(np.hypot(U, V)) or 1.0
         L = 0.9 * s * (f["x"][1] - f["x"][0]) / mag
         xs, ys = [], []
@@ -363,23 +379,31 @@ def field_figure(f: dict[str, np.ndarray], quantity: str = "|E|^2", part: str = 
             ys += [y0, y1, np.nan, y1, y1 - h * np.sin(ang - 0.4), np.nan, y1, y1 - h * np.sin(ang + 0.4), np.nan]
         fig.add_trace(go.Scattergl(x=xs, y=ys, mode="lines", line=dict(color="cyan", width=1.2), name="E<sub>t</sub> (phase-aligned)",
                                    hoverinfo="skip"))
-    fig.update_xaxes(title="x (µm)", range=[f["x"][0], f["x"][-1]])
-    fig.update_yaxes(title="y (µm)", range=[f["y"][0], f["y"][-1]])
+    xt, yt, _, _ = axis_names(f)
+    fig.update_xaxes(title=xt, range=[f["x"][0], f["x"][-1]])
+    fig.update_yaxes(title=yt, range=[f["y"][0], f["y"][-1]])
     return _layout(fig, title, equal=True, height=560)
 
 
 def field_components_figure(f: dict[str, np.ndarray], title: str = "") -> go.Figure:
-    """|Ex|, |Ey|, |Ez| and Sz side by side, sharing axes."""
+    """|Ex|, |Ey|, |Ez| and Sz side by side (|Er|, |Ephi|, |Ez|, Sphi in cylindrical coordinates), sharing axes."""
     from plotly.subplots import make_subplots
 
-    names = ["|Ex|", "|Ey|", "|Ez|", "Sz"]
+    names = component_names(f)
     fig = make_subplots(rows=1, cols=4, subplot_titles=names, shared_yaxes=True, horizontal_spacing=0.03)
     for i, q in enumerate(names):
-        z = field_quantity(f, q[1:3] if q.startswith("|E") and len(q) == 4 else q, "abs")
+        z = field_quantity(f, q[1:-1] if q.startswith("|") else q, "abs")
         fig.add_trace(go.Heatmap(x=f["x"], y=f["y"], z=z, colorscale="Inferno", showscale=False), row=1, col=i + 1)
         fig.update_yaxes(scaleanchor=f"x{i + 1}" if i else "x", row=1, col=i + 1)
     fig.update_layout(title=title, template="plotly_white", height=330, margin=dict(l=40, r=10, t=60, b=30))
     return fig
+
+
+def component_names(f: dict[str, Any]) -> list[str]:
+    """Titles of the component overview: |E| of each component and the Poynting flux."""
+    fr = frame_of(f)
+    E = ["Er", "Ephi", "Ez"] if fr == "cylindrical" else ["Ex", "Ey", "Ez"]
+    return [f"|{c}|" for c in E] + ["Sphi" if fr == "cylindrical" else "Sz"]
 
 
 COLORMAPS = ["Inferno", "Viridis", "Magma", "Turbo", "Cividis", "Greys", "Hot", "RdBu_r", "PuOr", "Twilight"]
@@ -389,7 +413,7 @@ def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title
                  scale: str = "linear", zmin: float | None = None, zmax: float | None = None, symmetric: bool = False,
                  normalise: bool = False, db_floor: float = -40.0, smooth: bool = False, outlines: bool = True,
                  arrows: bool = False, arrow_stride: int = 8, window: tuple | None = None,
-                 arrow_keys: tuple[str, str] = ("Ex", "Ey"),
+                 arrow_keys: tuple[str, str] | None = None,
                  cut_x: float | None = None, cut_y: float | None = None, height: int = 560) -> go.Figure:
     """A real 2D map on the sampled grid with full control of the colour scale.
 
@@ -425,7 +449,7 @@ def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title
     fig = go.Figure(go.Heatmap(
         x=f["x"], y=f["y"], z=z, colorscale=cmap, zmin=lo, zmax=hi, zsmooth="best" if smooth else False,
         colorbar=dict(title=dict(text=label, side="right"), thickness=14, len=0.9, outlinewidth=0),
-        hovertemplate="x = %{x:.4f} µm<br>y = %{y:.4f} µm<br>%{z:.5g}<extra></extra>"))
+        hovertemplate=f"{axis_names(f)[2]} = %{{x:.4f}} µm<br>{axis_names(f)[3]} = %{{y:.4f}} µm<br>%{{z:.5g}}<extra></extra>"))
     if outlines and "region_tag" in f:
         xs, ys = _region_edges(f)
         if len(xs):
@@ -444,13 +468,17 @@ def image_figure(f: dict[str, np.ndarray], z: np.ndarray, label: str = "", title
         wx0, wx1, wy0, wy1 = window
         x0, x1 = (wx0 if wx0 is not None else x0), (wx1 if wx1 is not None else x1)
         y0, y1 = (wy0 if wy0 is not None else y0), (wy1 if wy1 is not None else y1)
-    fig.update_xaxes(title="x (µm)", range=[x0, x1], constrain="domain")
-    fig.update_yaxes(title="y (µm)", range=[y0, y1], constrain="domain")
+    xt, yt, _, _ = axis_names(f)
+    fig.update_xaxes(title=xt, range=[x0, x1], constrain="domain")
+    fig.update_yaxes(title=yt, range=[y0, y1], constrain="domain")
     return _layout(fig, title, equal=True, height=height)
 
 
-def _arrow_segments(f: dict[str, np.ndarray], stride: int = 8, keys: tuple[str, str] = ("Ex", "Ey")) -> tuple[list, list]:
-    """Line segments (NaN separated) for arrows of a phase-aligned transverse field (E, or u for elastic modes)."""
+def _arrow_segments(f: dict[str, np.ndarray], stride: int = 8, keys: tuple[str, str] | str | None = None) -> tuple[list, list]:
+    """Line segments (NaN separated) for arrows of a phase-aligned field in the mesh plane (E by
+    default, ``keys = "u"`` for elastic modes, or two component names)."""
+    if keys is None or isinstance(keys, str):
+        keys = roles(keys or "E", frame_of(f))[:2]
     s = max(int(stride), 1)
     X, Y = np.meshgrid(f["x"][::s], f["y"][::s])
     # One phase for both transverse components (taken where |Et| peaks), so the arrows show E_t's real shape.
@@ -483,15 +511,16 @@ def cuts_figure(f: dict[str, np.ndarray], z: np.ndarray, cut_x: float | None, cu
     if cut_y is not None:
         j = int(np.argmin(np.abs(f["y"] - cut_y)))
         fig.add_trace(go.Scatter(x=f["x"], y=z[j, :], mode="lines", line=dict(color=PALETTE[0], width=2),
-                                 name=f"y = {f['y'][j]:.4g} µm"), row=1, col=1)
+                                 name=f"{axis_names(f)[3]} = {f['y'][j]:.4g} µm"), row=1, col=1)
         _mark_interfaces(fig, f["x"], f.get("region_tag")[j, :] if "region_tag" in f else None, 1)
     if cut_x is not None:
         i = int(np.argmin(np.abs(f["x"] - cut_x)))
         fig.add_trace(go.Scatter(x=f["y"], y=z[:, i], mode="lines", line=dict(color=PALETTE[1], width=2),
-                                 name=f"x = {f['x'][i]:.4g} µm"), row=1, col=2)
+                                 name=f"{axis_names(f)[2]} = {f['x'][i]:.4g} µm"), row=1, col=2)
         _mark_interfaces(fig, f["y"], f.get("region_tag")[:, i] if "region_tag" in f else None, 2)
-    fig.update_xaxes(title="x (µm)", row=1, col=1)
-    fig.update_xaxes(title="y (µm)", row=1, col=2)
+    xt, yt, _, _ = axis_names(f)
+    fig.update_xaxes(title=xt, row=1, col=1)
+    fig.update_xaxes(title=yt, row=1, col=2)
     fig.update_yaxes(title=label, row=1, col=1)
     _layout(fig, "", height=height)
     fig.update_layout(legend=dict(orientation="h", x=0, y=1.14), margin=dict(t=34))
@@ -632,11 +661,13 @@ def mark_pump(fig: go.Figure, pump_wavelength_um: float, x: str = "wavelength_um
 
 
 # ----------------------------------------------------------------------------- crystal axes
-def axes_figure(R: np.ndarray, title: str = "") -> go.Figure:
-    """Crystal axes X, Y, Z (columns of R) drawn in the lab frame (x, y = wafer normal, z = propagation)."""
+def axes_figure(R: np.ndarray, title: str = "", cylindrical: bool = False) -> go.Figure:
+    """Crystal axes X, Y, Z (columns of R) drawn in the lab frame (x, y = wafer normal, z = propagation);
+    ``cylindrical``: the same frame named as the local cylindrical one at φ = 0 (x = r, y = z axis, z = φ)."""
     fig = go.Figure()
     lab = np.eye(3)
-    for i, (n, c) in enumerate(zip("xyz", ("#999", "#999", "#999"))):
+    names = ("r", "z (axis)", "φ") if cylindrical else tuple("xyz")
+    for i, (n, c) in enumerate(zip(names, ("#999", "#999", "#999"))):
         v = lab[:, i] * 1.25
         fig.add_trace(go.Scatter3d(x=[0, v[0]], y=[0, v[2]], z=[0, v[1]], mode="lines+text", text=["", f"lab {n}"],
                                    line=dict(color=c, width=3, dash="dash"), showlegend=False, hoverinfo="skip"))
@@ -652,10 +683,125 @@ def axes_figure(R: np.ndarray, title: str = "") -> go.Figure:
     s = 1.1
     fig.add_trace(go.Mesh3d(x=[-s, s, s, -s], y=[-s, -s, s, s], z=[0, 0, 0, 0], i=[0, 0], j=[1, 2], k=[2, 3],
                             color="lightgrey", opacity=0.25, hoverinfo="skip", showlegend=False))
-    fig.update_layout(scene=dict(xaxis_title="x", yaxis_title="z (propagation)", zaxis_title="y (wafer normal)",
+    titles = (("r", "φ (at φ = 0)", "z (rotation axis)") if cylindrical
+              else ("x", "z (propagation)", "y (wafer normal)"))
+    fig.update_layout(scene=dict(xaxis_title=titles[0], yaxis_title=titles[1], zaxis_title=titles[2],
                                  aspectmode="cube", xaxis=dict(range=[-1.3, 1.3]), yaxis=dict(range=[-1.3, 1.3]),
                                  zaxis=dict(range=[-1.3, 1.3]), camera=dict(eye=dict(x=1.5, y=-1.6, z=0.9))),
                       title=title, height=460, margin=dict(l=0, r=0, t=40, b=0), legend=dict(x=0, y=0))
+    return fig
+
+
+def _box_mesh(x0, x1, y0, y1, z0, z1, color, name, opacity=0.35):
+    """A box as a Mesh3d in plot coordinates (lab x, lab z, lab y)."""
+    X = [x0, x1, x1, x0, x0, x1, x1, x0]
+    Y = [y0, y0, y1, y1, y0, y0, y1, y1]
+    Z = [z0, z0, z0, z0, z1, z1, z1, z1]
+    i = [0, 0, 4, 4, 0, 0, 1, 1, 2, 2, 3, 3]
+    j = [1, 2, 5, 6, 1, 5, 2, 6, 3, 7, 0, 4]
+    k = [2, 3, 6, 7, 5, 4, 6, 5, 7, 6, 4, 7]
+    # plot axes: (lab x, lab z, lab y), so the wafer normal / rotation axis points up
+    return go.Mesh3d(x=X, y=Z, z=Y, i=i, j=j, k=k, color=color, opacity=opacity, name=name, showlegend=True,
+                     hoverinfo="name", flatshading=True)
+
+
+def _triad(fig, origin, R, scale, names, colors, legend, width=7, prefix="crystal", group_name=None):
+    """Arrows along the columns of R (lab coordinates) from ``origin`` (lab), drawn in plot axes."""
+    o = np.asarray(origin, float)
+    for i, (n, c) in enumerate(zip(names, colors)):
+        v = o + scale * np.asarray(R)[:, i]
+        fig.add_trace(go.Scatter3d(x=[o[0], v[0]], y=[o[2], v[2]], z=[o[1], v[1]], mode="lines+text",
+                                   text=["", n], textfont=dict(color=c, size=12), line=dict(color=c, width=width),
+                                   name=group_name or f"{prefix} {n}", showlegend=legend and (group_name is None or i == 0),
+                                   legendgroup=prefix if group_name else f"{prefix}{n}", hoverinfo="name"))
+        d = v - o
+        fig.add_trace(go.Cone(x=[v[0]], y=[v[2]], z=[v[1]], u=[d[0]], v=[d[2]], w=[d[1]], sizemode="absolute",
+                              sizeref=0.25 * scale, anchor="tip", colorscale=[[0, c], [1, c]], showscale=False,
+                              hoverinfo="skip", legendgroup=prefix if group_name else f"{prefix}{n}"))
+
+
+CRYSTAL_COLORS = ("#E45756", "#54A24B", "#4C78A8")
+
+
+def orientation_schematic(R: np.ndarray, cylindrical: dict[str, Any] | None = None, title: str = "") -> go.Figure:
+    """The structure in 3D with the crystal axes (columns of R, lab frame) drawn on it.
+
+    Cartesian: a straight waveguide along the propagation direction z, wafer normal y up.
+    Cylindrical: a ring about the rotation axis (lab y, up), the phi = 0 meridional half-plane (the
+    mesh cross-section, where the tensors are evaluated: lab x = r, y = z, z = phi) highlighted, the
+    local (r, phi, z) frame there, and the crystal axes at four azimuths: the same everywhere for
+    ``tensor_frame: lab`` (fixed crystal), turning with phi for ``local``.
+    """
+    fig = go.Figure()
+    R = np.asarray(R, float)
+    xyz = ("X", "Y", "Z (c)")
+    if cylindrical is None:
+        fig.add_trace(_box_mesh(-0.5, 0.5, -0.2, 0.2, -1.6, 1.6, "#9db4cc", "waveguide (core)"))
+        fig.add_trace(_box_mesh(-1.6, 1.6, -0.75, -0.2, -1.6, 1.6, "#d9dee5", "substrate", opacity=0.18))
+        # cross-section plane z = 0 (the mesh)
+        fig.add_trace(go.Mesh3d(x=[-1.6, 1.6, 1.6, -1.6], y=[0, 0, 0, 0], z=[-0.75, -0.75, 0.75, 0.75], i=[0, 0],
+                                j=[1, 2], k=[2, 3], color="#f2b134", opacity=0.18, name="cross-section (mesh) z = 0",
+                                showlegend=True, hoverinfo="name"))
+        _triad(fig, (-1.5, -0.75, -1.5), np.eye(3), 0.6, ("x", "y (wafer normal)", "z (propagation)"), ("#666",) * 3,
+               True, width=3, prefix="lab", group_name="lab axes x, y, z")
+        _triad(fig, (0, 0.2, 0), R, 1.0, xyz, CRYSTAL_COLORS, True)
+        note = "Crystal axes on the straight guide: propagation along lab z, wafer normal y"
+        rng = 1.7
+    else:
+        frame = str(cylindrical.get("tensor_frame", "lab")).lower()
+        r0, w, h = 1.3, 0.35, 0.3
+        ph = np.linspace(0, 2 * np.pi, 73)
+        # ring: outer, inner, top, bottom surfaces as a swept rectangle
+        corners = [(r0 - w / 2, -h / 2), (r0 + w / 2, -h / 2), (r0 + w / 2, h / 2), (r0 - w / 2, h / 2)]
+        X, Y, Z = [], [], []
+        for p in ph:
+            for rr, yy in corners:
+                X.append(rr * np.cos(p)); Y.append(yy); Z.append(rr * np.sin(p))
+        I, J, K = [], [], []
+        n = len(corners)
+        for a in range(len(ph) - 1):
+            for c in range(n):
+                p0, p1 = a * n + c, a * n + (c + 1) % n
+                q0, q1 = p0 + n, p1 + n
+                I += [p0, p0]; J += [p1, q1]; K += [q1, q0]
+        fig.add_trace(go.Mesh3d(x=X, y=Z, z=Y, i=I, j=J, k=K, color="#9db4cc", opacity=0.45, name="ring (body of revolution)",
+                                showlegend=True, hoverinfo="name", flatshading=True))
+        # rotation axis
+        fig.add_trace(go.Scatter3d(x=[0, 0], y=[0, 0], z=[-0.9, 1.1], mode="lines+text", text=["", "rotation axis z"],
+                                   line=dict(color="#555", width=4, dash="dash"), name="rotation axis (lab y = z)",
+                                   showlegend=True, hoverinfo="name"))
+        # phi = 0 meridional half-plane (lab z = 0, x >= 0): the mesh cross-section
+        fig.add_trace(go.Mesh3d(x=[0, 2.0, 2.0, 0], y=[0, 0, 0, 0], z=[-0.6, -0.6, 0.6, 0.6], i=[0, 0], j=[1, 2],
+                                k=[2, 3], color="#f2b134", opacity=0.4, showlegend=True, hoverinfo="name",
+                                name="φ = 0 half-plane: mesh cross-section, tensors evaluated here"))
+        # azimuth arrow (direction of +phi and of propagation for m > 0)
+        pa = np.linspace(-0.35, 0.9, 30)
+        fig.add_trace(go.Scatter3d(x=1.95 * np.cos(pa), y=1.95 * np.sin(pa), z=0 * pa + 0.45, mode="lines",
+                                   line=dict(color="#f2b134", width=5), name="+φ (mode exp(imφ), m > 0)",
+                                   showlegend=True, hoverinfo="name"))
+        # local cylindrical frame at phi = 0: r = lab x, phi = lab z, z = lab y
+        _triad(fig, (r0 + 0.45, -0.45, 0), np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]], float), 0.45,
+               ("r", "φ", "z"), ("#333",) * 3, True, width=4, prefix="local", group_name="local (r, φ, z) at φ = 0")
+        Rs = []
+        for k, p in enumerate((0.0, np.pi / 2, np.pi, 3 * np.pi / 2)):
+            c, s_ = np.cos(p), np.sin(p)
+            Q = np.array([[c, 0, -s_], [0, 1, 0], [s_, 0, c]])  # rotation about the axis taking phi = 0 to phi
+            Rk = Q @ R if frame == "local" else R
+            Rs.append(Rk)
+            _triad(fig, (r0 * c, 0, r0 * s_), Rk, 0.55 if k else 0.8, xyz, CRYSTAL_COLORS, k == 0,
+                   width=7 if k == 0 else 4)
+        note = ("Crystal fixed (tensor_frame: lab): the same axes at every φ, so they must be symmetric about the "
+                "rotation axis" if frame != "local" else
+                "Crystal co-rotating (tensor_frame: local): the axes turn with φ")
+        rng = 1.75
+    hide = dict(showticklabels=False, showgrid=False, zeroline=False, showbackground=False, title="")
+    fig.update_layout(
+        scene=dict(aspectmode="cube", xaxis=dict(range=[-rng, rng], **hide), yaxis=dict(range=[-rng, rng], **hide),
+                   zaxis=dict(range=[-rng, rng], **hide), camera=dict(eye=dict(x=0.95, y=-1.15, z=0.7))),
+        title=dict(text=(title + "<br>" if title else "") + f"<span style='font-size:11px'>{note}</span>"),
+        height=520, margin=dict(l=0, r=0, t=60, b=0),
+        legend=dict(x=0.0, xanchor="left", y=0.92, font=dict(size=10), bgcolor="rgba(255,255,255,0.8)"))
+    fig.update_scenes(domain=dict(x=[0.3, 1.0], y=[0.0, 1.0]))
     return fig
 
 
@@ -791,6 +937,8 @@ def mesh_map_figure(v: dict[str, np.ndarray], z: np.ndarray, label: str = "", ti
         cmap = "RdBu_r" if (signed or symmetric) and scale != "dB" else "Inferno"
     dark = cmap in ("Inferno", "Magma", "Viridis", "Turbo", "Cividis", "Hot", "Twilight")
     x, y, tri = v["x"], v["y"], np.asarray(v["tri"])
+    xt, yt, xn, yn = axis_names(v)
+    hover = f"{xn} = %{{x:.4f}} µm<br>{yn} = %{{y:.4f}} µm<br>%{{intensity:.5g}}<extra></extra>"
     good = np.all(np.isfinite(z[tri]), axis=1)
     tri = tri[good]
     zz = np.where(np.isfinite(z), z, lo)
@@ -802,12 +950,12 @@ def mesh_map_figure(v: dict[str, np.ndarray], z: np.ndarray, label: str = "", ti
     if flat:
         fig.add_trace(go.Mesh3d(x=x, y=y, z=np.zeros_like(x), i=tri[:, 0], j=tri[:, 1], k=tri[:, 2],
                                 intensity=zz[tri].mean(axis=1), intensitymode="cell", name=label,
-                                hovertemplate="x = %{x:.4f} µm<br>y = %{y:.4f} µm<br>%{intensity:.5g}<extra></extra>",
+                                hovertemplate=hover,
                                 **common))
     else:
         fig.add_trace(go.Mesh3d(x=x, y=y, z=np.zeros_like(x), i=tri[:, 0], j=tri[:, 1], k=tri[:, 2], intensity=zz,
                                 name=label,
-                                hovertemplate="x = %{x:.4f} µm<br>y = %{y:.4f} µm<br>%{intensity:.5g}<extra></extra>",
+                                hovertemplate=hover,
                                 **common))
     xr = [float(np.nanmin(x)), float(np.nanmax(x))]
     yr = [float(np.nanmin(y)), float(np.nanmax(y))]
@@ -858,7 +1006,7 @@ def mesh_map_figure(v: dict[str, np.ndarray], z: np.ndarray, label: str = "", ti
     ax = dict(showline=True, linecolor="#b8c0cc", mirror=True, ticks="outside", tickcolor="#b8c0cc", gridcolor=GRID,
               zeroline=False, showbackground=False, showspikes=False)
     fig.update_layout(scene=dict(
-        xaxis=dict(title="x (µm)", range=xr, tickangle=0, **ax), yaxis=dict(title="y (µm)", range=yr, tickangle=0, **ax),
+        xaxis=dict(title=xt, range=xr, tickangle=0, **ax), yaxis=dict(title=yt, range=yr, tickangle=0, **ax),
         zaxis=dict(visible=False, range=[-lift, 4 * lift]),
         aspectmode="manual", aspectratio=dict(x=big if w >= h else big * w / h, y=big * h / w if w >= h else big, z=0.01),
         camera=dict(eye=dict(x=0, y=0, z=1.6), up=dict(x=0, y=1, z=0), center=dict(x=0, y=0, z=0),
@@ -870,11 +1018,13 @@ def mesh_map_figure(v: dict[str, np.ndarray], z: np.ndarray, label: str = "", ti
     return fig
 
 
-def mesh_components_figure(v: dict[str, np.ndarray], names: tuple[str, ...] = ("|Ex|", "|Ey|", "|Ez|", "Sz"),
+def mesh_components_figure(v: dict[str, np.ndarray], names: tuple[str, ...] | None = None,
                            title: str = "", height: int = 330) -> go.Figure:
-    """Small maps of several quantities on the triangulation (one flat colour per sub-triangle)."""
+    """Small maps of several quantities on the triangulation (one flat colour per sub-triangle);
+    by default |E| of each component and the Poynting flux (:func:`component_names`)."""
     from plotly.subplots import make_subplots
 
+    names = tuple(names or component_names(v))
     fig = make_subplots(rows=1, cols=len(names), subplot_titles=names, horizontal_spacing=0.01,
                         specs=[[{"type": "scene"}] * len(names)])
     tri = np.asarray(v["tri"])
@@ -883,8 +1033,8 @@ def mesh_components_figure(v: dict[str, np.ndarray], names: tuple[str, ...] = ("
     for c, q in enumerate(names):
         if q.startswith("|") and q.endswith("|"):
             z = np.abs(v[q[1:-1]])
-        elif q == "Sz":
-            z = 0.5 * np.real(v["Ex"] * np.conj(v["Hy"]) - v["Ey"] * np.conj(v["Hx"]))
+        elif q in ("Sz", "Sphi"):
+            z = poynting(v)
         else:
             z = np.real(v[q])
         zc = np.nan_to_num(np.real(z))[tri].mean(axis=1)

@@ -22,6 +22,8 @@ from typing import Any
 
 import numpy as np
 
+from .components import component_map
+
 __all__ = ["reference_lattice", "sample_on_mesh", "region_edges", "cell_corners"]
 
 
@@ -71,9 +73,10 @@ def region_edges(points: np.ndarray, tri: np.ndarray, tags: np.ndarray) -> np.nd
     return np.asarray(points)[:, :2][uniq[sel]]
 
 
-def sample_on_mesh(msh, cell_tags, fields: dict[str, Any], level: int) -> dict[str, np.ndarray]:
+def sample_on_mesh(msh, cell_tags, fields: dict[str, Any], level: int, frame: str = "cartesian") -> dict[str, np.ndarray]:
     """Evaluate the UFL expressions ``fields`` (name -> vector-valued expression with 3 components)
-    at the lattice points of every local cell; ``name`` + x/y/z become the ``mesh_`` components."""
+    at the lattice points of every local cell; ``name`` + x/y/z (or r/phi/z in the cylindrical
+    ``frame``, :mod:`capivarax.components`) become the ``mesh_`` components."""
     import ufl
     from dolfinx import fem
 
@@ -92,6 +95,6 @@ def sample_on_mesh(msh, cell_tags, fields: dict[str, Any], level: int) -> dict[s
     }
     for name, expr in fields.items():
         v = fem.Expression(expr, X).eval(msh, cells).reshape(ncell, npc, -1)
-        for j, c in enumerate("xyz"):
-            out[f"mesh_{name}{c}"] = v[:, :, j].ravel().astype(np.complex128)
+        for c, j, sgn in component_map(name, frame):
+            out[f"mesh_{name}{c}"] = sgn * v[:, :, j].ravel().astype(np.complex128)
     return out
