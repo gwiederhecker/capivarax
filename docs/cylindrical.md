@@ -36,6 +36,8 @@ relabelling, axial vectors (H) change sign, and tensors (also `local` ones) are 
 signs (`capivarax.components`).  This is checked in `tests/test_cylindrical.py` against Faraday's
 law in cylindrical form, `Z₀H_r = ((im/r) E_z − ∂_z E_φ)/(i k₀)`.
 
+The **Materials & orientation** tab draws a 3D schematic of the structure (straight guide or ring) with the crystal axes on it, the φ = 0 half-plane where the mesh lies and the tensors are evaluated, the local (r, φ, z) frame there, and the crystal axes at four azimuths (fixed for `tensor_frame: lab`, turning with φ for `local`).
+
 **Crystal orientation** keeps the lab axes of every other capivarax input: at `φ = 0` lab
 `x = r`, `y = z` (rotation axis, wafer normal), `z = φ`.  So `orientation: z-cut` puts the
 crystal c axis along the rotation axis, as for a z-cut wafer.

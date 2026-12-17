@@ -692,6 +692,119 @@ def axes_figure(R: np.ndarray, title: str = "", cylindrical: bool = False) -> go
     return fig
 
 
+def _box_mesh(x0, x1, y0, y1, z0, z1, color, name, opacity=0.35):
+    """A box as a Mesh3d in plot coordinates (lab x, lab z, lab y)."""
+    X = [x0, x1, x1, x0, x0, x1, x1, x0]
+    Y = [y0, y0, y1, y1, y0, y0, y1, y1]
+    Z = [z0, z0, z0, z0, z1, z1, z1, z1]
+    i = [0, 0, 4, 4, 0, 0, 1, 1, 2, 2, 3, 3]
+    j = [1, 2, 5, 6, 1, 5, 2, 6, 3, 7, 0, 4]
+    k = [2, 3, 6, 7, 5, 4, 6, 5, 7, 6, 4, 7]
+    # plot axes: (lab x, lab z, lab y), so the wafer normal / rotation axis points up
+    return go.Mesh3d(x=X, y=Z, z=Y, i=i, j=j, k=k, color=color, opacity=opacity, name=name, showlegend=True,
+                     hoverinfo="name", flatshading=True)
+
+
+def _triad(fig, origin, R, scale, names, colors, legend, width=7, prefix="crystal", group_name=None):
+    """Arrows along the columns of R (lab coordinates) from ``origin`` (lab), drawn in plot axes."""
+    o = np.asarray(origin, float)
+    for i, (n, c) in enumerate(zip(names, colors)):
+        v = o + scale * np.asarray(R)[:, i]
+        fig.add_trace(go.Scatter3d(x=[o[0], v[0]], y=[o[2], v[2]], z=[o[1], v[1]], mode="lines+text",
+                                   text=["", n], textfont=dict(color=c, size=12), line=dict(color=c, width=width),
+                                   name=group_name or f"{prefix} {n}", showlegend=legend and (group_name is None or i == 0),
+                                   legendgroup=prefix if group_name else f"{prefix}{n}", hoverinfo="name"))
+        d = v - o
+        fig.add_trace(go.Cone(x=[v[0]], y=[v[2]], z=[v[1]], u=[d[0]], v=[d[2]], w=[d[1]], sizemode="absolute",
+                              sizeref=0.25 * scale, anchor="tip", colorscale=[[0, c], [1, c]], showscale=False,
+                              hoverinfo="skip", legendgroup=prefix if group_name else f"{prefix}{n}"))
+
+
+CRYSTAL_COLORS = ("#E45756", "#54A24B", "#4C78A8")
+
+
+def orientation_schematic(R: np.ndarray, cylindrical: dict[str, Any] | None = None, title: str = "") -> go.Figure:
+    """The structure in 3D with the crystal axes (columns of R, lab frame) drawn on it.
+
+    Cartesian: a straight waveguide along the propagation direction z, wafer normal y up.
+    Cylindrical: a ring about the rotation axis (lab y, up), the phi = 0 meridional half-plane (the
+    mesh cross-section, where the tensors are evaluated: lab x = r, y = z, z = phi) highlighted, the
+    local (r, phi, z) frame there, and the crystal axes at four azimuths: the same everywhere for
+    ``tensor_frame: lab`` (fixed crystal), turning with phi for ``local``.
+    """
+    fig = go.Figure()
+    R = np.asarray(R, float)
+    xyz = ("X", "Y", "Z (c)")
+    if cylindrical is None:
+        fig.add_trace(_box_mesh(-0.5, 0.5, -0.2, 0.2, -1.6, 1.6, "#9db4cc", "waveguide (core)"))
+        fig.add_trace(_box_mesh(-1.6, 1.6, -0.75, -0.2, -1.6, 1.6, "#d9dee5", "substrate", opacity=0.18))
+        # cross-section plane z = 0 (the mesh)
+        fig.add_trace(go.Mesh3d(x=[-1.6, 1.6, 1.6, -1.6], y=[0, 0, 0, 0], z=[-0.75, -0.75, 0.75, 0.75], i=[0, 0],
+                                j=[1, 2], k=[2, 3], color="#f2b134", opacity=0.18, name="cross-section (mesh) z = 0",
+                                showlegend=True, hoverinfo="name"))
+        _triad(fig, (-1.5, -0.75, -1.5), np.eye(3), 0.6, ("x", "y (wafer normal)", "z (propagation)"), ("#666",) * 3,
+               True, width=3, prefix="lab", group_name="lab axes x, y, z")
+        _triad(fig, (0, 0.2, 0), R, 1.0, xyz, CRYSTAL_COLORS, True)
+        note = "Crystal axes on the straight guide: propagation along lab z, wafer normal y"
+        rng = 1.7
+    else:
+        frame = str(cylindrical.get("tensor_frame", "lab")).lower()
+        r0, w, h = 1.3, 0.35, 0.3
+        ph = np.linspace(0, 2 * np.pi, 73)
+        # ring: outer, inner, top, bottom surfaces as a swept rectangle
+        corners = [(r0 - w / 2, -h / 2), (r0 + w / 2, -h / 2), (r0 + w / 2, h / 2), (r0 - w / 2, h / 2)]
+        X, Y, Z = [], [], []
+        for p in ph:
+            for rr, yy in corners:
+                X.append(rr * np.cos(p)); Y.append(yy); Z.append(rr * np.sin(p))
+        I, J, K = [], [], []
+        n = len(corners)
+        for a in range(len(ph) - 1):
+            for c in range(n):
+                p0, p1 = a * n + c, a * n + (c + 1) % n
+                q0, q1 = p0 + n, p1 + n
+                I += [p0, p0]; J += [p1, q1]; K += [q1, q0]
+        fig.add_trace(go.Mesh3d(x=X, y=Z, z=Y, i=I, j=J, k=K, color="#9db4cc", opacity=0.45, name="ring (body of revolution)",
+                                showlegend=True, hoverinfo="name", flatshading=True))
+        # rotation axis
+        fig.add_trace(go.Scatter3d(x=[0, 0], y=[0, 0], z=[-0.9, 1.1], mode="lines+text", text=["", "rotation axis z"],
+                                   line=dict(color="#555", width=4, dash="dash"), name="rotation axis (lab y = z)",
+                                   showlegend=True, hoverinfo="name"))
+        # phi = 0 meridional half-plane (lab z = 0, x >= 0): the mesh cross-section
+        fig.add_trace(go.Mesh3d(x=[0, 2.0, 2.0, 0], y=[0, 0, 0, 0], z=[-0.6, -0.6, 0.6, 0.6], i=[0, 0], j=[1, 2],
+                                k=[2, 3], color="#f2b134", opacity=0.4, showlegend=True, hoverinfo="name",
+                                name="φ = 0 half-plane: mesh cross-section, tensors evaluated here"))
+        # azimuth arrow (direction of +phi and of propagation for m > 0)
+        pa = np.linspace(-0.35, 0.9, 30)
+        fig.add_trace(go.Scatter3d(x=1.95 * np.cos(pa), y=1.95 * np.sin(pa), z=0 * pa + 0.45, mode="lines",
+                                   line=dict(color="#f2b134", width=5), name="+φ (mode exp(imφ), m > 0)",
+                                   showlegend=True, hoverinfo="name"))
+        # local cylindrical frame at phi = 0: r = lab x, phi = lab z, z = lab y
+        _triad(fig, (r0 + 0.45, -0.45, 0), np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]], float), 0.45,
+               ("r", "φ", "z"), ("#333",) * 3, True, width=4, prefix="local", group_name="local (r, φ, z) at φ = 0")
+        Rs = []
+        for k, p in enumerate((0.0, np.pi / 2, np.pi, 3 * np.pi / 2)):
+            c, s_ = np.cos(p), np.sin(p)
+            Q = np.array([[c, 0, -s_], [0, 1, 0], [s_, 0, c]])  # rotation about the axis taking phi = 0 to phi
+            Rk = Q @ R if frame == "local" else R
+            Rs.append(Rk)
+            _triad(fig, (r0 * c, 0, r0 * s_), Rk, 0.55 if k else 0.8, xyz, CRYSTAL_COLORS, k == 0,
+                   width=7 if k == 0 else 4)
+        note = ("Crystal fixed (tensor_frame: lab): the same axes at every φ, so they must be symmetric about the "
+                "rotation axis" if frame != "local" else
+                "Crystal co-rotating (tensor_frame: local): the axes turn with φ")
+        rng = 1.75
+    hide = dict(showticklabels=False, showgrid=False, zeroline=False, showbackground=False, title="")
+    fig.update_layout(
+        scene=dict(aspectmode="cube", xaxis=dict(range=[-rng, rng], **hide), yaxis=dict(range=[-rng, rng], **hide),
+                   zaxis=dict(range=[-rng, rng], **hide), camera=dict(eye=dict(x=0.95, y=-1.15, z=0.7))),
+        title=dict(text=(title + "<br>" if title else "") + f"<span style='font-size:11px'>{note}</span>"),
+        height=520, margin=dict(l=0, r=0, t=60, b=0),
+        legend=dict(x=0.0, xanchor="left", y=0.92, font=dict(size=10), bgcolor="rgba(255,255,255,0.8)"))
+    fig.update_scenes(domain=dict(x=[0.3, 1.0], y=[0.0, 1.0]))
+    return fig
+
+
 def _eps_pair(material, w: float, orientation: Any):
     try:
         return material.eps_crystal(w), material.eps_lab(w, orientation)

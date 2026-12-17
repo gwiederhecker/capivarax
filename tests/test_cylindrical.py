@@ -226,3 +226,16 @@ def test_cylindrical_tensor_and_parity_helpers():
     assert np.allclose(voigt_components(C, CYLINDRICAL), rotate_voigt_stiffness(C, P))
     par = parity("y", "pec", CYLINDRICAL)
     assert par == {"Er": -1, "Ephi": -1, "Ez": +1, "Hr": +1, "Hphi": +1, "Hz": -1}
+
+
+def test_orientation_schematic_figures():
+    from capivarax.ui.plots import orientation_schematic
+
+    R = np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0]], float)
+    names = {t.name for t in orientation_schematic(R).data}
+    assert "waveguide (core)" in names and "crystal X" in names
+    for frame in ("lab", "local"):
+        fig = orientation_schematic(R, {"system": "cylindrical", "tensor_frame": frame})
+        names = {t.name for t in fig.data}
+        assert any(n and n.startswith("φ = 0 half-plane") for n in names)
+        assert frame in fig.layout.title.text

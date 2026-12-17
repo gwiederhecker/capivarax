@@ -830,6 +830,7 @@ class App:
         self.or_spec_md = pn.pane.Markdown("")
         self.or_mats_md = pn.pane.Markdown("")
         self.or_axes = pn.pane.Plotly(height=430)
+        self.or_schematic = pn.pane.Plotly(height=530)
         self.or_index = pn.pane.Plotly(height=340)
         self.or_ref_md = note("")
         self.or_region.param.watch(self._on_or_region, "value")
@@ -850,6 +851,7 @@ class App:
             pn.Column(
                 pn.Row(card("Crystal axes in the lab frame", self.or_axes),
                        card("Tensors", self.or_wl, self.or_spec_md, self.or_mats_md)),
+                card("Structure and crystal axes (3D schematic)", self.or_schematic),
                 card("Principal indices", self.or_index, self.or_ref_md)),
         )
 
@@ -973,6 +975,8 @@ class App:
                                   f"{_fmt_matrix(R)}")
         self.or_mats_md.object = eps_txt
         self.or_axes.object = P.axes_figure(R, f"{self.or_region.value}: {mat_name}", cylindrical=cyl)
+        self.or_schematic.object = P.orientation_schematic(R, P.cylindrical_spec(self.cfg),
+                                                           f"{self.or_region.value}: {mat_name}")
         lo, hi = wl * 0.6, wl * 1.6
         for dm in getattr(mat.optical, "models", {}).values():  # stay inside every model's validity range
             r = getattr(dm, "wavelength_range", None)
