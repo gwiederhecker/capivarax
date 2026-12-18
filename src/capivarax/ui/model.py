@@ -983,3 +983,175 @@ def displacement_quantity(f: dict[str, np.ndarray], quantity: str) -> np.ndarray
     comp = f["u" + quantity[len("Re u_"):]]
     # common phase: the solver makes the largest dof real; transverse and axial parts are 90 deg apart
     return phase_aligned(comp)
+
+
+# ------------------------------------------------------------------ Brillouin gain (physics: brillouin)
+BRILLOUIN_KEYS = ("brillouin", "acoustic_solver")
+
+
+def is_brillouin(cfg: dict[str, Any]) -> bool:
+    return str(cfg.get("physics", "")).lower() == "brillouin"
+
+
+def brillouin_input(cfg: dict[str, Any], optical: dict[str, Any] | None, *, scattering: str = "backward",
+                    pump_mode: int = 0, stokes_mode: int = 0, optical_modes: int = 4, wavelength: float = 1.55,
+                    acoustic_modes: int = 60, degree: int = 2, boundary: Any = "free",
+                    frequency_target_GHz: float | None = None, mechanical_q: float = 1000.0,
+                    spectrum: tuple[float, float] | None = None, maps: bool = True) -> dict[str, Any]:
+    """A ``physics: brillouin`` run from the current input: name, materials and geometry are kept
+    (without PML, twist, symmetry, cylindrical coordinates); the optical solver settings come from
+    the input when it is optical (or Brillouin), else from ``optical`` (the settings put aside by the
+    Optical | Mechanical switch) or the defaults; the elastic settings and the pump/Stokes choice
+    from the arguments.  Fields are written as native FEM files only (no grid)."""
+    name = str(cfg.get("name") or "run")
+    out: dict[str, Any] = {"name": name if is_brillouin(cfg) else f"{name} (Brillouin)", "physics": "brillouin"}
+    if cfg.get("materials"):
+        out["materials"] = copy.deepcopy(cfg["materials"])
+    g = copy.deepcopy(cfg.get("geometry") or {})
+    for k in ("pml", "twist", "symmetry", "clip", "coordinates"):
+        g.pop(k, None)
+    out["geometry"] = g
+    src = cfg if physics_of(cfg) == "optical" else (optical or DEFAULT_SETTINGS["optical"])
+    s = copy.deepcopy(src.get("solver") or {})
+    for k in ("driver", "beta", "neff", "material_wavelength", "azimuthal_order", "transform", "select"):
+        s.pop(k, None)
+    s.setdefault("element", {"family": "N1curl", "degree": 2})
+    s["num_modes"] = max(int(optical_modes), int(pump_mode) + 1, int(stokes_mode) + 1)
+    out["wavelength"] = float(wavelength)
+    out["solver"] = s
+    a: dict[str, Any] = {"num_modes": int(acoustic_modes), "element": {"degree": int(degree)},
+                         "boundary": copy.deepcopy(boundary)}
+    if frequency_target_GHz:
+        a["frequency_target_GHz"] = float(frequency_target_GHz)
+    out["acoustic_solver"] = a
+    b: dict[str, Any] = {"scattering": scattering, "pump_mode": int(pump_mode), "stokes_mode": int(stokes_mode),
+                         "mechanical_q": float(mechanical_q), "maps": "significant" if maps else "none"}
+    if spectrum and spectrum[0] is not None and spectrum[1] is not None and spectrum[1] > spectrum[0]:
+        b["spectrum"] = {"start_GHz": float(spectrum[0]), "stop_GHz": float(spectrum[1]), "points": 4001}
+    out["brillouin"] = b
+    out["output"] = {"fields": {"grid": None}}
+    return out
+
+
+class BrillouinResults:
+    """A ``results.json`` written by ``physics: brillouin`` and its FEM files."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self.dir = os.path.dirname(self.path)
+        with open(self.path, encoding="utf-8") as fh:
+            self.data: dict[str, Any] = json.load(fh)
+        if self.data.get("physics") != "brillouin":
+            raise ValueError("not a Brillouin results file")
+
+    @staticmethod
+    def is_brillouin(path: str) -> bool:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                head = fh.read(400)
+            return '"physics": "brillouin"' in head
+        except OSError:
+            return False
+
+    @property
+    def name(self) -> str:
+        return self.data.get("name") or self.path
+
+    @property
+    def modes(self) -> list[dict[str, Any]]:
+        return (self.data.get("brillouin") or {}).get("modes", [])
+
+    def rows(self) -> list[dict[str, Any]]:
+        """One row per acoustic mode: frequency, gain and the overlap totals (real parts, N/(W m))."""
+        rows = []
+        for c in self.modes:
+            o = c["overlap_N_per_W_per_m"]
+            rows.append({
+                "mode": c["acoustic_mode"], "frequency_GHz": c["frequency_GHz"], "family": c.get("family") or "",
+                "G_over_Qm_per_W_per_m": c["gain_over_Qm_per_W_per_m"], "G_peak_per_W_per_m": c["gain_peak_per_W_per_m"],
+                "total_mN_per_W_per_m": o["total"][0] * 1e3, "photoelastic_mN_per_W_per_m": o["photoelastic"][0] * 1e3,
+                "moving_boundary_mN_per_W_per_m": o["moving_boundary"][0] * 1e3,
+                "roto_optic_mN_per_W_per_m": o["roto_optic"][0] * 1e3,
+                "m_eff_kg_per_m": c.get("effective_mass_kg_per_m"), "maps": bool(c.get("overlap_file")),
+            })
+        return rows
+
+    def optical_rows(self) -> list[dict[str, Any]]:
+        opt = self.data.get("optical") or {}
+        pi, si = (opt.get("pump") or {}).get("index"), (opt.get("stokes") or {}).get("index")
+        rows = []
+        for m in opt.get("modes", []):
+            n = m.get("neff")
+            n = n[0] if isinstance(n, (list, tuple)) else n
+            role = " + ".join(r for r, i in (("pump", pi), ("Stokes", si)) if i == m.get("index"))
+            rows.append({"mode": m.get("index"), "neff": n, "role": role, "TE_fraction": m.get("te_fraction"),
+                         "longitudinal_fraction": m.get("longitudinal_fraction"),
+                         "A_eff_um2": m.get("effective_area_um2")})
+        return rows
+
+    def summary(self) -> str:
+        d, b, opt = self.data, self.data.get("brillouin") or {}, self.data.get("optical") or {}
+        m = d.get("mesh", {})
+        parts = [f"**{self.name}**", f"{b.get('scattering', '?')} scattering",
+                 f"λ = {opt.get('wavelength_um', '?')} µm",
+                 f"pump {opt.get('pump', {}).get('index')} → Stokes {opt.get('stokes', {}).get('index')}",
+                 f"q = {b.get('wavenumber_per_um', float('nan')):.5g} /µm",
+                 f"{len(self.modes)} acoustic modes",
+                 f"{m.get('num_cells', '?')} cells ({m.get('num_cells_solid', '?')} solid)"]
+        if "elapsed_s" in d:
+            parts.append(f"{d['elapsed_s']:.1f} s")
+        return " · ".join(parts)
+
+    def spectrum(self, q_m: float | None = None, start: float | None = None, stop: float | None = None,
+                 points: int = 4001) -> tuple[np.ndarray, np.ndarray]:
+        """Gain spectrum (GHz, 1/(W m)); recomputed for another ``q_m`` or range (sum of Lorentzians)."""
+        from ..brillouin import gain_spectrum
+
+        sp = (self.data.get("brillouin") or {}).get("spectrum") or {}
+        if q_m is None and start is None and sp:
+            return np.asarray(sp["frequency_GHz"]), np.asarray(sp["gain_per_W_per_m"])
+        fs = [c["frequency_GHz"] for c in self.modes] or [0.0, 1.0]
+        lo = start if start is not None else (sp["frequency_GHz"][0] if sp else min(fs) * 0.95)
+        hi = stop if stop is not None else (sp["frequency_GHz"][-1] if sp else max(fs) * 1.05)
+        f = np.linspace(lo, hi, int(points))
+        return f, gain_spectrum(f, self.modes, q_m)
+
+    def components(self, i: int) -> dict[str, dict[str, complex]]:
+        """Per-component overlaps (N/(W m)) of the ``i``-th coupled mode, by mechanism."""
+        c = self.modes[i]
+        out = {}
+        for key, lab in (("photoelastic_components_N_per_W_per_m", "photoelastic"),
+                         ("roto_optic_components_N_per_W_per_m", "roto-optic"),
+                         ("moving_boundary_components_N_per_W_per_m", "moving boundary")):
+            out[lab] = {k: complex(*v) for k, v in (c.get(key) or {}).items()}
+        return out
+
+    def file(self, name: str | None) -> str | None:
+        p = os.path.join(self.dir, name) if name else None
+        return p if p and os.path.exists(p) else None
+
+    def overlap_file(self, i: int) -> str | None:
+        return self.file(self.modes[i].get("overlap_file"))
+
+    def displacement_file(self, i: int) -> str | None:
+        return self.file(self.modes[i].get("fem_file"))
+
+
+#: map quantities of an overlap file: f (normalised integrand) and dEps (permittivity change) components
+def overlap_quantities() -> list[str]:
+    from ..brillouin import COMPONENTS
+
+    q = ["f_pe (sum)"] + [f"f_pe_{c}" for c in COMPONENTS] + [f"deps_pe_{c}" for c in COMPONENTS]
+    return q + ["f_ro (sum)"] + [f"f_ro_{c}" for c in COMPONENTS] + [f"deps_ro_{c}" for c in COMPONENTS]
+
+
+def overlap_quantity(v: dict[str, np.ndarray], quantity: str, part: str = "real") -> np.ndarray:
+    """A map from an overlap-file view (:func:`fem_view`): one component, or the sum of the nine."""
+    from ..brillouin import COMPONENTS
+
+    if quantity.endswith("(sum)"):
+        base = quantity.split()[0]
+        z = sum(np.asarray(v[f"{base}_{c}"]) for c in COMPONENTS)
+    else:
+        z = np.asarray(v[quantity])
+    return {"real": np.real, "imag": np.imag, "abs": np.abs}[part](z)

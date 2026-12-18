@@ -1116,3 +1116,52 @@ def boundary_figure(m: dict[str, np.ndarray], solid_cell: np.ndarray, ends: np.n
     fig.update_layout(dragmode="select", clickmode="event+select",
                       legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"))
     return fig
+
+
+# ----------------------------------------------------------------------------- Brillouin gain
+def gain_spectrum_figure(f: np.ndarray, G: np.ndarray, rows: list[dict[str, Any]], selected: int | None = None,
+                         log: bool = True, title: str = "", height: int = 420) -> go.Figure:
+    """Brillouin gain spectrum G(f) (1/(W m)) with one marker per acoustic mode at its peak (click to pick)."""
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=f, y=G, mode="lines", name="G(f)", line=dict(color=PALETTE[0], width=1.6),
+                             hovertemplate="%{x:.5f} GHz<br>G = %{y:.4g} 1/(W m)<extra></extra>"))
+    fams = sorted({r.get("family") or "mode" for r in rows}, key=lambda k: list(FAMILY_COLORS).index(k)
+                  if k in FAMILY_COLORS else 99)
+    for fam in fams:
+        sub = [(i, r) for i, r in enumerate(rows) if (r.get("family") or "mode") == fam]
+        fig.add_trace(go.Scatter(
+            x=[r["frequency_GHz"] for _, r in sub], y=[r["G_peak_per_W_per_m"] for _, r in sub], mode="markers",
+            name=fam, marker=dict(size=7, color=FAMILY_COLORS.get(fam, "#7f7f7f")),
+            customdata=[[i, r["mode"], r["G_over_Qm_per_W_per_m"]] for i, r in sub],
+            hovertemplate="acoustic mode %{customdata[1]}<br>%{x:.5f} GHz<br>G peak = %{y:.4g} 1/(W m)"
+                          "<br>G/Q_m = %{customdata[2]:.4g}<extra></extra>"))
+    if selected is not None and 0 <= selected < len(rows):
+        r = rows[selected]
+        fig.add_trace(go.Scatter(x=[r["frequency_GHz"]], y=[r["G_peak_per_W_per_m"]], mode="markers", name="selected",
+                                 hoverinfo="skip", marker=dict(size=15, color="rgba(0,0,0,0)", line=dict(width=2, color=INK))))
+    fig.update_xaxes(title="frequency Ω/2π (GHz)")
+    if log:
+        pos = np.asarray(G)[np.asarray(G) > 0]
+        top = float(pos.max()) if len(pos) else 1.0
+        fig.update_yaxes(title="gain G_B (1/(W m))", type="log", range=[np.log10(top) - 6, np.log10(top) + 0.3])
+    else:
+        fig.update_yaxes(title="gain G_B (1/(W m))")
+    return _layout(fig, title, height=height)
+
+
+def overlap_components_figure(comps: dict[str, dict[str, complex]], title: str = "", height: int = 380) -> go.Figure:
+    """Per-component overlap integrals (mN/(W m)): photoelastic and roto-optic by (i, j) = E_s,i^* dEps_ij
+    E_p,j; moving boundary by (a, b) in the interface frame (n, t, z).  Bars: real part; hover: imaginary."""
+    fig = go.Figure()
+    colors = {"photoelastic": "#d62728", "roto-optic": "#9467bd", "moving boundary": "#1f77b4"}
+    for lab, d in comps.items():
+        if not d or max(abs(v) for v in d.values()) == 0:
+            continue
+        keys = list(d)
+        pref = "MB " if lab == "moving boundary" else ("RO " if lab == "roto-optic" else "PE ")
+        fig.add_trace(go.Bar(x=[pref + k for k in keys], y=[d[k].real * 1e3 for k in keys], name=lab,
+                             marker_color=colors.get(lab), customdata=[d[k].imag * 1e3 for k in keys],
+                             hovertemplate="%{x}<br>Re = %{y:.5g}<br>Im = %{customdata:.3g} mN/(W m)<extra></extra>"))
+    fig.update_yaxes(title="overlap (mN/(W m))")
+    fig.update_layout(barmode="group", bargap=0.25)
+    return _layout(fig, title, height=height)
