@@ -36,6 +36,10 @@ GPL-3.0-or-later.
   (`docs/acoustic.md`, `validation/silica_rod_acoustic.py`), an exact hexagonal CdS rod and silicon
   rods along [100]/[110]/[111]; acoustic PML for leaky modes (complex frequency at real q), validated
   against the exact anti-resonant silica capillary in Si3N4 (`validation/capillary_acoustic_pml.py`).
+* Brillouin gain, `physics: brillouin`: pump and Stokes optical modes (forward or backward), acoustic modes
+  at the phase-matched q on the same mesh, anisotropic photoelastic + roto-optic + moving-boundary overlaps
+  with every tensor component reported, gain per mode and gain spectrum; silica rod vs APL Photonics 4,
+  071101 (2019) Fig. 9 (`docs/brillouin.md`, `validation/silica_rod_brillouin.py`).
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
 ## Install
@@ -117,6 +121,7 @@ res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"
 * `docs/formulation.md`: weak form, drivers, boundary handling, group index, extension to twist/PML.
 * `docs/dispersion.md`: GVD, D_int and gamma: method, input, output, validation.
 * `docs/fem_fields.md`: saved mode fields in native FEM form (`fem_*.npz`: nodes, triangles, nodal values) and how to read, evaluate and integrate them.
+* `docs/brillouin.md`: Brillouin gain: pump/Stokes choice, phase matching, coupling formulas (anisotropic), normalisation, outputs, validation.
 * `docs/cylindrical.md`: axisymmetric resonators (rings, disks, rods) in cylindrical coordinates: azimuthal order m (optics), eigenfrequency at given m (acoustics), tensors, PML, infinite-cylinder benchmarks.
 * `docs/twist.md`: helically twisted guides (helicoidal coordinates), angular momentum, PCF example.
 * `docs/validation.md`: what is validated, to what accuracy, and what is not.

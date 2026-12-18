@@ -24,6 +24,7 @@ Run everything: `pytest` (about 30 s on 4 cores). `pytest -m "not slow"` runs on
 
 | acoustic: free silica rod vs exact Pochhammer-Chree (L, T, F, n = 2, 3), group velocity vs d Omega/dq of the exact root, rotated isotropic / cubic-about-z invariance, clamped side, runner + UI helpers | `test_elastic` | 1e-4 (coarse mesh), v_g 1e-5 |
 | acoustic anisotropy: hexagonal CdS rod vs exact layered solution; Si rods along [111]/[110] vs Young's modulus (long-wave limit) | `test_elastic_aniso_pml` | 3e-6, 1e-6 |
+| Brillouin: static deformation (q = 0) finite difference of beta vs the overlap formula (isotropic ellipse; rotated biaxial crystal with roto-optic term); silica rod backward SBS (q, AR03 gain, AR01 near-cancellation); maps integrate to the reported components; mirrored vs solved backward Stokes | `test_brillouin` | 0.6 %, 3 %, 1e-6 |
 | acoustic PML: leaky anti-resonant capillary (silica ring in Si3N4) vs exact, left-vector group velocity (mirror and non-mirror crystal) vs finite difference, runner + UI round trip | `test_elastic_aniso_pml` | Re 1e-5, Im 2 %, v_g 1e-4 |
 
 ## Acoustic modes (`validation/silica_rod_acoustic.py`)
@@ -91,3 +92,8 @@ radial PML to 2e-9 (Re) / 1.4e-7 (Im); elastic plane-strain / anti-plane rod fre
   congruence test, the tilted parallel plate and the slab cuts; an independent solver on a rotated
   ridge is still the missing piece.
 * Lossy fixed-beta driver (GNHEP path) beyond running; MPI-parallel runs (field sampling is serial).
+
+## Brillouin gain (`validation/silica_rod_brillouin.py`)
+Silica rod in air, backward HE11 -> HE11 at 1.55 um, d = 0.4-1.5 um, vs APL Photonics 4, 071101 (2019) Fig. 9:
+AR01 self-cancellation at d = 1.084 um (paper 1.1), AR01 photoelastic zero at 0.528 um (paper 0.51), moving-boundary
+maximum 1.27 mN/(W m) at 0.70 um (paper about 1.2 at 0.7), same gain map. See `validation/silica_rod_brillouin_results.md`.
