@@ -1,4 +1,4 @@
-"""Command line: ``capivarax run input.yaml``, ``mesh``, ``batch``, ``materials``, ``orient``, ``ui``."""
+"""Command line: ``capivarax run input.yaml``, ``check``, ``mesh``, ``batch``, ``materials``, ``orient``, ``ui``."""
 
 from __future__ import annotations
 
@@ -26,6 +26,10 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("input")
     me.add_argument("--out", default="mesh.npz")
     me.add_argument("--msh", default=None, help="also write the gmsh .msh file")
+    ck = sub.add_parser("check", help="validate an input without meshing (schema, materials, region overlaps)")
+    ck.add_argument("input")
+    ck.add_argument("--plot", default=None, metavar="FILE.png", help="also draw the regions (matplotlib)")
+    ck.add_argument("--mesh", action="store_true", help="also mesh it with gmsh and print element counts")
     ba = sub.add_parser("batch", help="run every unfinished point of a parameter-sweep directory (sweep.json)")
     ba.add_argument("directory")
     u = sub.add_parser("ui", help="start the browser user interface (needs panel and plotly)")
@@ -88,6 +92,27 @@ def main(argv: list[str] | None = None) -> int:
         arr = mesh_arrays(bundle)
         np.savez_compressed(args.out, **arr)
         print(f"wrote {args.out}: {len(arr['triangles'])} triangles, {len(arr['points'])} vertices")
+        return 0
+    if args.cmd == "check":
+        from .builder import GeometryError, Model
+
+        try:
+            model = Model.from_yaml(args.input)
+            warnings = model.check()
+        except GeometryError as exc:
+            print(f"error: {exc}")
+            return 1
+        print(model)
+        for w in warnings:
+            print("warning:", w)
+        if args.plot:
+            model.plot(args.plot)
+            print(f"wrote {args.plot}")
+        if args.mesh:
+            s = model.mesh_summary()
+            print(f"mesh: {s['triangles']} triangles, {s['vertices']} vertices, edge length "
+                  f"{s['h_min']:.3g}..{s['h_max']:.3g} um; per region: {s['per_region']}")
+        print("ok" if not warnings else f"ok with {len(warnings)} warning(s)")
         return 0
     if args.cmd == "batch":
         from .ui.sweeps import run_batch

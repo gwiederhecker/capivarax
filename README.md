@@ -40,6 +40,9 @@ GPL-3.0-or-later.
   at the phase-matched q on the same mesh, anisotropic photoelastic + roto-optic + moving-boundary overlaps
   with every tensor component reported, gain per mode and gain spectrum; silica rod vs APL Photonics 4,
   071101 (2019) Fig. 9 (`docs/brillouin.md`, `validation/silica_rod_brillouin.py`).
+* Python geometry API (`capivarax.builder`): build cross-sections from shapes in a script and emit the
+  input YAML, with checks, a quick plot and the exact mesh (`docs/python_api.md`, `examples/python/`);
+  `CLAUDE.md` is the guide for writing geometry scripts with Claude.
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
 ## Install
@@ -60,6 +63,7 @@ docker run --rm -p 5006:5006 -v "$PWD/runs:/work" ghcr.io/gwiederhecker/capivara
 ## Use
 ```bash
 capivarax run examples/tfln_ridge_xcut.yaml
+capivarax check examples/si_wire.yaml --plot geom.png   # validate + draw, no solve
 capivarax materials                       # list
 capivarax materials LiNbO3 --wavelength 1.55 --orientation x-cut-y-prop
 capivarax orient '{"euler": {"seq": "ZXZ", "angles_deg": [0, 30, 0]}}'
