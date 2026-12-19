@@ -55,6 +55,8 @@ m.save("si3n4.yaml")                                     # then: capivarax run s
   `brillouin`, `dispersion`) go through `m.set(...)` verbatim; their keys are in the schema and in
   `examples/*.yaml`. The builder holds no physics.
 * `output.directory` is relative to the YAML file's folder.
+* If the user has the UI open (`capivarax ui --folder DIR`), save into that folder: the UI picks the
+  input and its results up by itself (folder watching, `docs/ui.md`).
 
 ### Checking before running
 1. `m.check()`: schema, unknown materials, regions outside the domain (error), cut off by the

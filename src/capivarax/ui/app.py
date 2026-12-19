@@ -1,6 +1,8 @@
 """Panel application: structure, materials and orientation, mesh, runs and sweeps, modes, dispersion.
 
-Launch with ``capivarax ui [--workspace DIR]``.  For a server deployment either
+Launch with ``capivarax ui [--workspace DIR] [--no-watch] [--poll S] [--lock-folder]``.  The workspace is
+also the watched folder: inputs and results that scripts (``capivarax.builder``) or the CLI write there
+show up in the open session (``ui/watch.py``), and the folder can be changed from the Structure tab.  For a server deployment either
 ``capivarax ui --address 0.0.0.0 --allow-websocket-origin host:port --no-browser`` or
 ``panel serve path/to/capivarax/ui/app.py`` with ``CAPIVARAX_WORKSPACE`` set.
 
@@ -35,6 +37,7 @@ from .brillouin_tab import BrillouinTab
 from . import model as M
 from . import plots as P
 from . import sweeps as S
+from . import watch as W
 from .contextclick import ContextClickPlot
 
 # Columns with a fixed width but content-driven height are intended; silence Bokeh's W-1005 about them.
@@ -232,9 +235,18 @@ def _parse_values(text: str) -> list[float] | None:
 
 
 class App(BrillouinTab):
-    def __init__(self, workspace: str = "."):
+    def __init__(self, workspace: str = ".", watch: bool = True, poll_s: float = 1.5, lock_folder: bool = False):
         self.workspace = os.path.abspath(workspace)
         os.makedirs(self.workspace, exist_ok=True)
+        # folder watching (see _build_folder): the input file the editor is tied to, and its text as last
+        # loaded or saved, so edits that are not on disk yet are never replaced without asking
+        self.watch_default, self.poll_s, self.lock_folder = bool(watch), float(poll_s), bool(lock_folder)
+        self.watcher: W.FolderWatcher | None = None
+        self.input_path: str | None = None
+        self._clean_text = ""
+        self._pending: tuple[str, str] | None = None  # ("open" | "reload", path) waiting for the user
+        self._fo_events: list[str] = []
+        self._watch_cb = None
         self.cfg: dict[str, Any] = M.parse_input(M.DEFAULT_INPUT)
         self.lib = None
         self.results: M.Results | None = None
@@ -272,8 +284,10 @@ class App(BrillouinTab):
         self._build_acoustic()
         self._build_brillouin()
         self._set_cfg(self.cfg, source="init")
+        self._mark_clean()
         self._refresh_results_list()
         self._refresh_sweep_list()
+        self._set_folder(self.workspace, initial=True)
 
     # ================================================================== state sync
     def _set_cfg(self, cfg: dict[str, Any], source: str) -> None:
@@ -390,9 +404,13 @@ class App(BrillouinTab):
             if "elapsed_s" in r.data:
                 rr.append(("Time", f"{r.data['elapsed_s']:.1f} s"))
             txt += "<h4>Loaded results</h4>" + kv_html(rr)
-        txt += (f"<h4>Workspace</h4><div class='cx-note'><code>{html.escape(self.workspace)}</code><br>Every run keeps its "
-                "<code>input.yaml</code> under <code>runs/</code> and can be repeated with <code>capivarax run</code>.</div>")
+        watching = (f"watched for new inputs and results (every {self.poll_s:g} s)"
+                    if getattr(self, "fo_watch", None) is not None and self.fo_watch.value else "not watched")
+        txt += (f"<h4>Folder</h4><div class='cx-note'><code>{html.escape(self.workspace)}</code>, {watching}.<br>"
+                "Every run keeps its <code>input.yaml</code> under <code>runs/</code> and can be repeated with "
+                "<code>capivarax run</code>.</div>")
         self.status.object = txt
+        self._refresh_file_state()
 
     # ================================================================== 1 structure
     def _build_structure(self) -> None:
@@ -457,10 +475,15 @@ class App(BrillouinTab):
                                        "Hatched regions have no elastic data (no material): they are left out and the "
                                        "solid surface next to them is traction-free unless clamped in "
                                        "<b>Boundaries</b>.", alert_type="info", visible=False)
+        self._build_folder()
         self.tab_structure = pn.Row(
-            card("Input file", pn.Row(self.example, load_ex), pn.Row(self.file_in, self.download), self.editor,
-                 note("Same YAML as <code>capivarax run</code>. The forms in the other tabs write into it."),
-                 width=580, sizing_mode="fixed"),
+            pn.Column(
+                self.folder_card,
+                card("Input file", self.fo_file, pn.Row(self.fo_save, self.fo_saveas_name, self.fo_saveas),
+                     pn.Row(self.example, load_ex), pn.Row(self.file_in, self.download), self.editor,
+                     note("Same YAML as <code>capivarax run</code>. The forms in the other tabs write into it."),
+                     sizing_mode="stretch_width"),
+                width=580, sizing_mode="fixed"),
             pn.Column(
                 self.messages,
                 card("Cross-section", self.geom_pane),
@@ -471,6 +494,287 @@ class App(BrillouinTab):
                      note("Material and mesh sizes are editable here; orientation is set in <b>Materials &amp; "
                           "orientation</b>. Later regions override earlier ones where they overlap."))),
         )
+
+    # ---- watched folder: inputs written by scripts (capivarax.builder) or the CLI appear here
+    def _build_folder(self) -> None:
+        self.fo_path = pn.widgets.TextInput(name="Folder (inputs are read and runs stored here)", value=self.workspace,
+                                            width=420, disabled=self.lock_folder)
+        self.fo_use = pn.widgets.Button(name="Use folder", button_type="primary", width=110, align="end",
+                                        disabled=self.lock_folder)
+        self.fo_use.on_click(lambda e: self._set_folder(self.fo_path.value))
+        self.fo_browse = pn.widgets.Select(name="Browse", options={}, width=420, disabled=self.lock_folder)
+        self.fo_browse.param.watch(self._on_browse, "value")
+        self.fo_watch = pn.widgets.Checkbox(name="Watch for new and changed files", value=self.watch_default)
+        self.fo_follow = pn.widgets.Checkbox(name="Open new inputs and results automatically", value=True)
+        self.fo_watch.param.watch(lambda e: self._refresh_status(), "value")
+        self.fo_check = pn.widgets.Button(name="Check now", width=110, align="end")
+        self.fo_check.on_click(lambda e: self._poll_folder(force=True))
+        self.fo_inputs = pn.widgets.Select(name="Inputs in this folder (newest first)", options={}, width=420)
+        self.fo_open = pn.widgets.Button(name="Open", button_type="primary", button_style="outline", width=110,
+                                         align="end")
+        self.fo_open.on_click(lambda e: self.fo_inputs.value and self._request_open(self.fo_inputs.value))
+        self.fo_alert = pn.pane.Alert("", alert_type="warning", visible=False, margin=(4, 0, 4, 0))
+        self.fo_discard = pn.widgets.Button(name="Discard my edits", button_type="warning", width=200, visible=False)
+        self.fo_keep = pn.widgets.Button(name="Keep my edits", button_type="primary", button_style="outline",
+                                         width=150, visible=False)
+        self.fo_discard.on_click(lambda e: self._resolve_pending(discard=True))
+        self.fo_keep.on_click(lambda e: self._resolve_pending(discard=False))
+        self.fo_log = pn.pane.HTML("", margin=(0, 0, 0, 0))
+        self.fo_file = pn.pane.HTML("", margin=(0, 0, 4, 0))
+        self.fo_save = pn.widgets.Button(name="Save", button_type="primary", width=90, align="end", disabled=True)
+        self.fo_save.on_click(lambda e: self._save_input())
+        self.fo_saveas_name = pn.widgets.TextInput(name="Save as (in the folder)", placeholder="my_guide.yaml",
+                                                   width=250)
+        self.fo_saveas = pn.widgets.Button(name="Save as", button_type="primary", button_style="outline", width=100,
+                                           align="end")
+        self.fo_saveas.on_click(lambda e: self._save_input(self.fo_saveas_name.value))
+        self.folder_card = card(
+            "Folder", pn.Row(self.fo_path, self.fo_use), pn.Row(self.fo_browse, self.fo_check),
+            pn.Row(self.fo_watch, self.fo_follow),
+            pn.Row(self.fo_inputs, self.fo_open), self.fo_alert, pn.Row(self.fo_discard, self.fo_keep), self.fo_log,
+            note("A script that saves an input here (<code>Model.save</code>) or runs it (<code>capivarax run</code>, "
+                 "<code>Model.run</code>) shows up in this session: new inputs open in the editor and new results in "
+                 "<b>Modes</b>, unless you have edits that are not saved; then you are asked first."),
+            sizing_mode="stretch_width")
+
+    def _set_folder(self, folder: str, initial: bool = False) -> None:
+        """Make ``folder`` the workspace: runs go there, and its inputs and results are listed and watched."""
+        folder = os.path.abspath(os.path.expanduser((folder or "").strip() or "."))
+        if not os.path.isdir(folder):
+            self._fo_event(f"<b>{html.escape(folder)}</b> is not a folder", bad=True)
+            return
+        changed = folder != self.workspace
+        self.workspace = folder
+        self.watcher = W.FolderWatcher(folder)
+        self.watcher.scan()  # baseline: what is there now is listed, not announced
+        self._fill_browse(folder)
+        self._refresh_inputs_list()
+        if changed or initial:
+            self.examples = _examples(folder)
+            self.example.options = list(self.examples)
+        if changed:
+            self._refresh_results_list()
+            self._refresh_sweep_list()
+            self._fo_event(f"Now using <code>{html.escape(folder)}</code>")
+        self._refresh_status()
+
+    def _fill_browse(self, folder: str) -> None:
+        opts = {"(pick a folder to move to)": ""}
+        if os.path.dirname(folder) != folder:
+            opts["↑ parent folder"] = ".."
+        for d in W.list_subfolders(folder):
+            opts[d + "/"] = d
+        self._browsing = True
+        try:
+            self.fo_browse.options = opts
+            self.fo_browse.value = ""
+        finally:
+            self._browsing = False
+
+    def _on_browse(self, event) -> None:
+        if getattr(self, "_browsing", False) or not event.new:
+            return
+        base = self.fo_path.value.strip() or self.workspace
+        new = os.path.normpath(os.path.join(os.path.abspath(os.path.expanduser(base)), event.new))
+        self.fo_path.value = new
+        self._fill_browse(new)
+
+    def _refresh_inputs_list(self) -> None:
+        paths = self.watcher.inputs if self.watcher else []
+        opts = {os.path.relpath(p, self.workspace): p for p in paths}
+        cur = self.fo_inputs.value
+        self.fo_inputs.options = opts
+        if self.input_path in paths:
+            self.fo_inputs.value = self.input_path
+        elif cur in paths:
+            self.fo_inputs.value = cur
+        elif paths:
+            self.fo_inputs.value = paths[0]
+
+    def _fo_event(self, text: str, bad: bool = False) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        cls = " class='cx-bad'" if bad else ""
+        self._fo_events = [f"<div{cls}>{stamp} · {text}</div>", *self._fo_events][:4]
+        self.fo_log.object = "<div class='cx-note'>" + "".join(self._fo_events) + "</div>"
+
+    def _rel(self, path: str) -> str:
+        r = os.path.relpath(path, self.workspace)
+        return path if r.startswith("..") else r
+
+    # ---- the input file tied to the editor
+    def _mark_clean(self) -> None:
+        self._clean_text = M.dump_input(self.cfg)
+        self._refresh_file_state()
+
+    def _dirty(self) -> bool:
+        """Edits (forms or editor) that are not in the file, or not in the example/upload they started from."""
+        if M.dump_input(self.cfg) != self._clean_text:
+            return True
+        try:
+            return M.parse_input(self.editor.value) != self.cfg
+        except Exception:  # noqa: BLE001  (editor holds YAML that does not parse: unsaved by definition)
+            return True
+
+    def _refresh_file_state(self) -> None:
+        if not hasattr(self, "fo_file"):
+            return
+        dirty = self._dirty()
+        if self.input_path:
+            state = "<span class='cx-bad'>unsaved edits</span>" if dirty else "<span class='cx-ok'>saved</span>"
+            gone = "" if os.path.exists(self.input_path) else " (deleted on disk; Save writes it again)"
+            txt = f"Editing <code>{html.escape(self._rel(self.input_path))}</code> · {state}{gone}"
+        else:
+            txt = ("Not tied to a file (example, upload or new input)"
+                   + (", <span class='cx-bad'>edited</span>" if dirty else "") + ". <b>Save as</b> puts it in the folder.")
+        self.fo_file.object = f"<div class='cx-note'>{txt}</div>"
+        self.fo_save.disabled = not self.input_path
+
+    def _open_input(self, path: str) -> bool:
+        try:
+            txt = W.read_input_text(path)
+            cfg = M.parse_input(txt)
+        except Exception as e:  # noqa: BLE001
+            self._fo_event(f"could not read <code>{html.escape(self._rel(path))}</code>: {html.escape(str(e))}", bad=True)
+            return False
+        self._set_cfg(cfg, source="file")
+        self.input_path = os.path.abspath(path)
+        self._mark_clean()
+        self._refresh_inputs_list()
+        return True
+
+    def _request_open(self, path: str) -> None:
+        """Open ``path`` in the editor, asking first if that would drop unsaved edits."""
+        if self._dirty():
+            self._ask("open", path)
+        elif self._open_input(path):
+            self._fo_event(f"opened <code>{html.escape(self._rel(path))}</code>")
+
+    def _ask(self, action: str, path: str) -> None:
+        self._pending = (action, path)
+        rel = html.escape(self._rel(path))
+        if action == "reload":
+            msg = (f"<b>{rel}</b> changed on disk, and you have edits here that are not saved. Discard them and load "
+                   "the file, or keep them (<b>Save</b> then overwrites the file).")
+        else:
+            msg = (f"Open <b>{rel}</b>? You have edits that are not saved; opening discards them. Keep them to "
+                   "<b>Save</b> or <b>Save as</b> first.")
+        self.fo_alert.object = msg
+        self.fo_alert.visible = self.fo_discard.visible = self.fo_keep.visible = True
+
+    def _resolve_pending(self, discard: bool) -> None:
+        pend, self._pending = self._pending, None
+        self.fo_alert.visible = self.fo_discard.visible = self.fo_keep.visible = False
+        if not pend:
+            return
+        action, path = pend
+        if discard:
+            if self._open_input(path):
+                self._fo_event(f"{'reloaded' if action == 'reload' else 'opened'} <code>"
+                               f"{html.escape(self._rel(path))}</code>, edits discarded")
+        else:
+            self._fo_event(f"kept your edits; <code>{html.escape(self._rel(path))}</code> was not loaded")
+
+    def _save_input(self, name: str | None = None) -> None:
+        """Write the current input to its file (``name`` None) or to ``name`` in the folder (Save as)."""
+        if name is None:
+            path = self.input_path
+            if not path:
+                return
+        else:
+            name = (name or "").strip()
+            if not name or os.path.isabs(name) or ".." in name.replace("\\", "/").split("/"):
+                self._fo_event("Save as: give a file name inside the folder, e.g. <code>my_guide.yaml</code>", bad=True)
+                return
+            if not name.lower().endswith(W.INPUT_EXTENSIONS):
+                name += ".yaml"
+            path = os.path.join(self.workspace, name)
+            if os.path.exists(path) and os.path.abspath(path) != self.input_path:
+                self._fo_event(f"<code>{html.escape(name)}</code> exists already; pick another name (or open it and "
+                               "use Save)", bad=True)
+                return
+        text = (json.dumps(self.cfg, indent=2) + "\n" if path.lower().endswith(".json") else M.dump_input(self.cfg))
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError as e:
+            self._fo_event(f"could not save: {html.escape(str(e))}", bad=True)
+            return
+        self.input_path = os.path.abspath(path)
+        if self._pending and self._pending[1] == self.input_path:  # saving answers a pending reload: ours wins
+            self._resolve_pending(discard=False)
+        if self.watcher:
+            self.watcher.acknowledge(path)
+            self.watcher.scan()
+            self._refresh_inputs_list()
+        self._mark_clean()
+        self._fo_event(f"saved <code>{html.escape(self._rel(path))}</code>")
+
+    # ---- polling
+    def _start_watch(self) -> None:
+        if self._watch_cb is None:
+            self._watch_cb = pn.state.add_periodic_callback(self._poll_folder, period=int(self.poll_s * 1000))
+
+    def _poll_folder(self, force: bool = False) -> None:
+        """One look at the folder (periodic callback, or ``force`` from Check now); reacts to what scripts or
+        the CLI wrote.  A file is reported once it has stopped changing, so Check now looks twice."""
+        if self.watcher is None or not (self.fo_watch.value or force):
+            return
+        try:
+            ch = self.watcher.scan()
+            if force and not ch:
+                time.sleep(0.05)
+                ch = self.watcher.scan()
+        except Exception as e:  # noqa: BLE001
+            self._fo_event(f"could not scan the folder: {html.escape(str(e))}", bad=True)
+            return
+        if not ch:
+            return
+        self._refresh_inputs_list()
+        follow = self.fo_follow.value
+        cur = self.input_path
+        if cur and cur in ch.changed_inputs + ch.new_inputs:
+            self._open_file_changed(cur)
+        if cur and cur in ch.removed_inputs:
+            self._fo_event(f"<code>{html.escape(self._rel(cur))}</code> was deleted on disk", bad=True)
+        # new inputs, and other inputs a script saved again (re-running a script is the usual loop)
+        new = [p for p in ch.new_inputs + ch.changed_inputs if p != cur]
+        if new:
+            rel = ", ".join(f"<code>{html.escape(self._rel(p))}</code>" for p in new)
+            if follow and self._pending is None and not self._dirty():
+                self._open_input(new[0])
+                self._fo_event(f"new or changed input {rel}, opened")
+            elif follow and self._pending is None:
+                self._ask("open", new[0])
+                self._fo_event(f"new or changed input {rel}")
+            else:
+                self._fo_event(f"new or changed input {rel}")
+        if ch.new_results:
+            sel = ch.new_results[0] if follow else None
+            self._refresh_results_list(select=sel)
+            labs = ", ".join(f"<code>{html.escape(self._rel(os.path.dirname(p)))}</code>" for p in ch.new_results)
+            self._fo_event(f"new results in {labs}" + (", loaded" if follow else ""))
+        if ch.sweep_results:
+            self._refresh_results_list()
+            self._refresh_sweep_list()
+            self._fo_event(f"{len(ch.sweep_results)} sweep point(s) finished")
+        self._refresh_status()
+
+    def _open_file_changed(self, path: str) -> None:
+        try:
+            cfg = M.parse_input(W.read_input_text(path))
+        except Exception as e:  # noqa: BLE001
+            self._fo_event(f"<code>{html.escape(self._rel(path))}</code> changed but does not parse: "
+                           f"{html.escape(str(e))}", bad=True)
+            return
+        if cfg == self.cfg:  # same content (e.g. our own save, or a script saving the same model again)
+            self._mark_clean()
+            return
+        if self._dirty():
+            self._ask("reload", path)
+            return
+        self._open_input(path)
+        self._fo_event(f"<code>{html.escape(self._rel(path))}</code> changed on disk, reloaded")
 
     # ---- coordinate system (both solvers)
     def _coords_to_forms(self, cfg: dict[str, Any]) -> None:
@@ -661,6 +965,7 @@ class App(BrillouinTab):
         except Exception as e:  # noqa: BLE001
             self.messages.object = f"**YAML error**: {e}"
             self.messages.alert_type = "danger"
+            self._refresh_file_state()
             return
         self._set_cfg(cfg, source="editor")
 
@@ -680,6 +985,8 @@ class App(BrillouinTab):
             self.messages.alert_type = "danger"
             return
         self._set_cfg(cfg, source="file")
+        self.input_path = None
+        self._mark_clean()
 
     def _fem_download(self):
         """The native FEM field file of the selected optical mode (``fem_*.npz``)."""
@@ -1637,6 +1944,8 @@ class App(BrillouinTab):
         for p in paths:
             d = os.path.dirname(p)
             lab = labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)
+            if lab == ".":  # an input run in the folder itself (a script's `capivarax run x.yaml`)
+                lab = os.path.relpath(d, self.workspace)
             (ac_opts if M.AcousticResults.is_acoustic(p) else br_opts if M.BrillouinResults.is_brillouin(p)
              else opts)[lab] = p
         if hasattr(self, "br_res_select"):
@@ -2949,6 +3258,8 @@ class App(BrillouinTab):
     def view(self) -> pn.template.FastListTemplate:
         self.tabs = pn.Tabs(*self._tab_items(), dynamic=False)
         self._shown_tabs = self._tab_names()
+        if pn.state.curdoc is not None and pn.state.curdoc.session_context is not None:
+            self._start_watch()  # per browser session; stopped by Panel when the session ends
         from .. import __version__
 
         solver = pn.Column(pn.pane.HTML("<div class='cx-side'><h4 style='margin-top:4px'>Solver</h4></div>"), self.physics,
@@ -2961,20 +3272,34 @@ class App(BrillouinTab):
             accent=ACCENT, header_background=NAVY, theme_toggle=False, main_layout=None, raw_css=[RAW_CSS])
 
 
-def create_app(workspace: str | None = None):
-    return App(workspace or os.environ.get("CAPIVARAX_WORKSPACE", ".")).view()
+def create_app(workspace: str | None = None, watch: bool | None = None, poll_s: float | None = None,
+               lock_folder: bool | None = None):
+    """The app for one browser session.  Unset arguments come from ``CAPIVARAX_WORKSPACE``,
+    ``CAPIVARAX_WATCH`` (0 = off), ``CAPIVARAX_POLL`` (seconds) and ``CAPIVARAX_LOCK_FOLDER`` (1 = on)."""
+    env = os.environ
+    if watch is None:
+        watch = env.get("CAPIVARAX_WATCH", "1").strip().lower() not in ("0", "false", "no", "off")
+    if poll_s is None:
+        poll_s = float(env.get("CAPIVARAX_POLL", "1.5"))
+    if lock_folder is None:
+        lock_folder = env.get("CAPIVARAX_LOCK_FOLDER", "0").strip().lower() in ("1", "true", "yes", "on")
+    return App(workspace or env.get("CAPIVARAX_WORKSPACE", "."), watch=watch, poll_s=poll_s,
+               lock_folder=lock_folder).view()
 
 
 def serve(workspace: str = ".", port: int = 5006, address: str = "localhost",
-          allow_websocket_origin: list[str] | None = None, show: bool = True) -> None:
+          allow_websocket_origin: list[str] | None = None, show: bool = True, watch: bool = True,
+          poll_s: float = 1.5, lock_folder: bool = False) -> None:
     workspace = os.path.abspath(workspace)
+    if poll_s <= 0:
+        raise ValueError("--poll must be positive")
     origins = allow_websocket_origin or [f"localhost:{port}", f"127.0.0.1:{port}"]
     if address not in ("localhost", "127.0.0.1") and not allow_websocket_origin:
         print(f"Serving on {address}:{port}. Browsers on other machines need "
               f"--allow-websocket-origin <host>:{port} (the host name they use).")
     print(f"capivarax UI: http://{'localhost' if address in ('0.0.0.0', 'localhost') else address}:{port}  "
           f"(workspace {workspace}); Ctrl+C to stop")
-    pn.serve({"/": lambda: create_app(workspace)}, port=port, address=address, websocket_origin=origins, show=show,
+    pn.serve({"/": lambda: create_app(workspace, watch=watch, poll_s=poll_s, lock_folder=lock_folder)}, port=port, address=address, websocket_origin=origins, show=show,
              title="capivarax")
 
 

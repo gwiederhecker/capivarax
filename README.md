@@ -95,9 +95,11 @@ output: {directory: out, fields: {grid: [201, 126]}}
 ### Browser interface
 ```bash
 capivarax ui                              # opens http://localhost:5006, runs stored under ./runs
-capivarax ui --workspace ~/sims           # another workspace
+capivarax ui --folder ~/sims              # another folder (also selectable in the UI)
 ```
-Eight tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, region
+The folder is watched: inputs a script saves there (`capivarax.builder`) open in the UI, and runs
+started from a script load their results, so scripts and the browser work on the same files
+(`docs/ui.md`, "folder watching"). Eight tabs follow the usual workflow: **Structure** (YAML editor with live geometry preview, region
 table, twist), **Materials &
 orientation** (per-region crystal cut, typed rotation or Euler angles, with R, eps_crystal, eps_lab
 and a 3D view of the crystal axes), **Mesh** (gmsh mesh, quality statistics, finite-element unknown
