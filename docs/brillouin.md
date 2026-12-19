@@ -21,6 +21,13 @@ mode phase-matched to them, for straight waveguides of anisotropic materials (`c
 The displacement is copied cell by cell onto the optical mesh as a discontinuous field of the same degree
 (an exact copy), so all integrals are quadratures on the shared triangles; nothing is resampled.
 
+In the browser UI (**Brillouin** tab) this is two steps. **1. Solve optical modes** runs the optical part
+of the Brillouin input alone (same materials, geometry, mesh, wavelength and solver settings, so the same
+mode order) and shows each mode's profile with its n_eff, TE fraction and effective area; the **Pump** and
+**Stokes** buttons under a profile pick that index, and q is estimated from the two n_eff. The gallery says
+when it is out of date (wavelength or optical settings changed). **2. Run Brillouin gain** then does the
+whole calculation.
+
 ## Physics
 
 Conventions as everywhere in capivarax: fields `~ exp(i(k z - omega t))`, Stokes `omega_s = omega_p - Omega`.

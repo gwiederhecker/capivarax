@@ -223,3 +223,27 @@ def test_ui_helpers(rod_run):
     opt = yaml.safe_load(open(os.path.join(os.path.dirname(__file__), "..", "examples", "si_wire.yaml")))
     b = M.brillouin_input(opt, None, scattering="forward", pump_mode=0, stokes_mode=1, acoustic_modes=10)
     assert M.validate_input(b) == [] and b["solver"]["num_modes"] >= 2 and b["brillouin"]["scattering"] == "forward"
+
+
+def test_optical_preview_matches_brillouin_order(rod_run, tmp_path):
+    """The UI's first step (optical modes alone) numbers the modes as the Brillouin run does."""
+    import copy
+
+    from capivarax.ui import model as M
+
+    r, _, cfg = rod_run
+    pv = M.brillouin_preview_input(cfg)
+    assert pv["physics"] == "optical" and "brillouin" not in pv and "acoustic_solver" not in pv
+    assert pv["geometry"] == cfg["geometry"] and pv["solver"] == cfg["solver"] and M.validate_input(pv) == []
+    pv["output"]["directory"] = str(tmp_path)
+    res = run(pv)
+    neff = [m["neff"][0] for m in res["solves"][0]["modes"]]
+    brn = [m["neff"][0] for m in r["optical"]["modes"]]
+    assert neff == pytest.approx(brn, abs=1e-9)
+    # the preview goes out of date when an optical setting changes, not when a Brillouin one does
+    other = copy.deepcopy(cfg)
+    other["brillouin"]["scattering"] = "forward"
+    other["acoustic_solver"]["num_modes"] = 3
+    assert M.preview_key(other) == M.preview_key(cfg)
+    other["wavelength"] = 1.3
+    assert M.preview_key(other) != M.preview_key(cfg)

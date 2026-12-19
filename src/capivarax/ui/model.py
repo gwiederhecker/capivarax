@@ -1033,6 +1033,29 @@ def brillouin_input(cfg: dict[str, Any], optical: dict[str, Any] | None, *, scat
     return out
 
 
+def brillouin_preview_input(bcfg: dict[str, Any]) -> dict[str, Any]:
+    """The optical part of a ``physics: brillouin`` input (:func:`brillouin_input`) as an ordinary
+    optical run: same materials, geometry, mesh, wavelength and solver settings, so its modes come in
+    the same order as the pump/Stokes indices of the Brillouin run.  Fields are written as FEM files."""
+    out = copy.deepcopy(bcfg)
+    out.pop("brillouin", None)
+    out.pop("acoustic_solver", None)
+    out["physics"] = "optical"
+    name = str(bcfg.get("name") or "run")
+    if name.endswith(" (Brillouin)"):
+        name = name[: -len(" (Brillouin)")]
+    out["name"] = f"{name} (Brillouin optical modes)"
+    out["output"] = {"fields": {"grid": None}}
+    return out
+
+
+def preview_key(bcfg: dict[str, Any]) -> str:
+    """What the optical modes of a Brillouin input depend on, to tell when a preview is out of date."""
+    p = brillouin_preview_input(bcfg)
+    p.pop("name", None)
+    return json.dumps(p, sort_keys=True, default=str)
+
+
 class BrillouinResults:
     """A ``results.json`` written by ``physics: brillouin`` and its FEM files."""
 
