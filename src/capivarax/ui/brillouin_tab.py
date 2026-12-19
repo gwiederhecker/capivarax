@@ -27,6 +27,10 @@ class BrillouinTab:
     br_job_dir: str | None = None
     br_results: M.BrillouinResults | None = None
     br_rows: list[dict[str, Any]] = []
+    br_pv_job: M.Job | None = None
+    br_pv_dir: str | None = None
+    br_preview: M.Results | None = None
+    br_preview_key: str | None = None
 
     def _build_brillouin(self) -> None:
         from .app import card, note
@@ -48,7 +52,27 @@ class BrillouinTab:
         self.br_q_note = note("")
         for w in (self.br_scatter, self.br_pump, self.br_stokes, self.br_wl):
             w.param.watch(lambda e: self._br_q_estimate(), "value")
-        self.br_run = pn.widgets.Button(name="Run Brillouin gain", button_type="success", width=190, height=40)
+        for w in (self.br_pump, self.br_stokes):
+            w.param.watch(lambda e: self._br_mark_gallery(), "value")
+        for w in (self.br_wl, self.br_nopt):
+            w.param.watch(lambda e: self._br_preview_stale(), "value")
+        # step 1: solve the optical modes alone, to see which index is which mode
+        self.br_pv_run = pn.widgets.Button(name="1. Solve optical modes", button_type="primary", width=190, height=40)
+        self.br_pv_run.on_click(self._br_preview_start)
+        self.br_pv_cancel = pn.widgets.Button(name="Cancel", button_type="danger", button_style="outline", width=100,
+                                              height=40, disabled=True)
+        self.br_pv_cancel.on_click(lambda e: self.br_pv_job and self.br_pv_job.cancel())
+        self.br_pv_qty = pn.widgets.Select(name="Show", options={"|E|²": "E2", "S_z": "Sz", "|E_x|": "abs(Ex)",
+                                                                 "|E_y|": "abs(Ey)", "|E_z|": "abs(Ez)"},
+                                           value="E2", width=110)
+        self.br_pv_qty.param.watch(lambda e: self._br_show_gallery(), "value")
+        self.br_pv_status = note("Solve the optical modes first to see which index is which mode, then pick the "
+                                 "pump and Stokes modes below their profiles (or type the indices above).")
+        self.br_pv_progress = pn.indicators.Progress(value=-1, max=100, active=False, bar_color="primary", height=10,
+                                                     visible=False)
+        self.br_gallery = pn.FlexBox(sizing_mode="stretch_width")
+        self._br_cards: list[dict[str, Any]] = []
+        self.br_run = pn.widgets.Button(name="2. Run Brillouin gain", button_type="success", width=190, height=40)
         self.br_run.on_click(self._br_start)
         self.br_cancel = pn.widgets.Button(name="Cancel", button_type="danger", button_style="outline", width=100,
                                            height=40, disabled=True)
@@ -66,13 +90,17 @@ class BrillouinTab:
                  "surface; the clamped edges of <b>Boundaries</b> in Mechanical mode apply), and the gain of each is "
                  "computed from the photoelastic, roto-optic and moving-boundary overlaps."),
             pn.Row(self.br_scatter),
-            pn.Row(self.br_pump, self.br_stokes, self.br_nopt, self.br_wl),
+            pn.Row(self.br_nopt, self.br_wl, self.br_pump, self.br_stokes),
             self.br_q_note,
             pn.Row(self.br_nac, self.br_deg, self.br_target),
             pn.Row(self.br_qm, self.br_f0, self.br_f1),
             self.br_maps,
             pn.Row(self.br_run, self.br_cancel), self.br_progress, self.br_status,
             width=620)
+        gallery = card(
+            "Optical modes at the pump wavelength",
+            pn.Row(self.br_pv_run, self.br_pv_cancel, self.br_pv_qty), self.br_pv_progress, self.br_pv_status,
+            self.br_gallery, sizing_mode="stretch_width")
         logc = card("Log", self.br_log, width=520)
 
         self.br_res_select = pn.widgets.Select(name="Brillouin results in the workspace (newest first)", options={},
@@ -120,7 +148,7 @@ class BrillouinTab:
                  "with F = (D_n/ε0, E_t, E_z). They add up to the totals in the table."),
             pn.Row(self.br_qty, self.br_part, self.br_save), self.br_map_note, self.br_map,
             sizing_mode="stretch_width")
-        self.tab_brillouin = pn.Column(pn.Row(setup, logc), results, detail, sizing_mode="stretch_width")
+        self.tab_brillouin = pn.Column(pn.Row(setup, logc), gallery, results, detail, sizing_mode="stretch_width")
 
     # ------------------------------------------------------------------ input
     def _br_cfg_to_forms(self, cfg: dict[str, Any]) -> None:
@@ -165,10 +193,13 @@ class BrillouinTab:
 
     def _br_q_estimate(self) -> None:
         """q from the optical results shown in Modes, when they are at the chosen wavelength."""
-        r = getattr(self, "results", None)
         txt = "q = β_p ± β_s is computed after the optical solve."
         try:
-            if r is not None:
+            for r, where in ((self.br_preview if self._br_preview_current() else None, "the optical modes below"),
+                             (getattr(self, "results", None), "the optical results in <b>Modes</b>")):
+                if r is None:
+                    continue
+                found = False
                 for s in r.solves:
                     wl = s.get("wavelength_um")
                     if wl is None or abs(wl - float(self.br_wl.value or 0)) > 1e-9:
@@ -178,12 +209,160 @@ class BrillouinTab:
                     if max(i, j) < len(n):
                         k0 = 2 * np.pi / wl
                         q = k0 * (n[i] + n[j] if self.br_scatter.value == "backward" else n[i] - n[j])
-                        txt = (f"From the optical results in <b>Modes</b> at {wl:g} µm: n_p = {n[i]:.6f}, "
+                        txt = (f"From {where} at {wl:g} µm: n_p = {n[i]:.6f}, "
                                f"n_s = {n[j]:.6f}, so q ≈ {q:.5g} /µm (recomputed by the run).")
+                        found = True
+                    break
+                if found:
                     break
         except Exception:  # noqa: BLE001
             pass
         self.br_q_note.object = f"<div class='cx-note'>{txt}</div>"
+
+    # ------------------------------------------------------------------ optical preview
+    def _br_preview_current(self) -> bool:
+        """The preview was solved with the optical settings the Brillouin run would use now."""
+        if self.br_preview is None or self.br_preview_key is None:
+            return False
+        try:
+            return M.preview_key(self._br_input()) == self.br_preview_key
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _br_preview_stale(self) -> None:
+        if self.br_preview is not None and not self._br_preview_current():
+            self.br_pv_status.object = ("<div class='cx-note'><b>The optical settings changed since these modes were "
+                                        "solved</b>; solve them again so the indices match the Brillouin run.</div>")
+
+    def _br_preview_start(self, event=None) -> None:
+        if self.br_pv_job and self.br_pv_job.running:
+            return
+        bcfg = self._br_input()
+        cfg = M.brillouin_preview_input(bcfg)
+        problems = M.validate_input(cfg)
+        if problems:
+            self.br_pv_status.object = ("<div class='cx-note'><b>Fix the input first:</b> "
+                                        + html.escape("; ".join(problems)) + "</div>")
+            return
+        try:
+            self.br_pv_job, self.br_pv_dir = M.start_run(self.workspace, cfg)
+        except Exception as e:  # noqa: BLE001
+            self.br_pv_status.object = f"<div class='cx-note'><b>Could not start:</b> {html.escape(str(e))}</div>"
+            return
+        self._br_pv_key_running = M.preview_key(bcfg)
+        self.br_pv_run.disabled, self.br_pv_cancel.disabled = True, False
+        self.br_pv_progress.visible, self.br_pv_progress.active = True, True
+        self.br_pv_status.object = (f"<div class='cx-note'>Solving {cfg['solver']['num_modes']} optical modes at "
+                                    f"{cfg['wavelength']:g} µm…</div>")
+        self._br_pv_cb = pn.state.add_periodic_callback(self._br_preview_poll, period=500)
+
+    def _br_preview_poll(self) -> None:
+        j = self.br_pv_job
+        if j is None:
+            return
+        self.br_log.object = "```\n" + "\n".join(j.log[-200:]) + "\n```"
+        if j.running:
+            self.br_pv_status.object = (f"<div class='cx-note'>Solving the optical modes "
+                                        f"({time.time() - j.started:.0f} s)…</div>")
+            return
+        self._br_pv_cb.stop()
+        self.br_pv_run.disabled, self.br_pv_cancel.disabled = False, True
+        self.br_pv_progress.visible, self.br_pv_progress.active = False, False
+        res = os.path.join(self.br_pv_dir, "out", "results.json")
+        if not (j.ok and os.path.exists(res)):
+            self.br_pv_status.object = (f"<div class='cx-note'><b>The optical solve failed or was cancelled</b> "
+                                        f"(exit code {j.returncode}). Log on the right.</div>")
+            return
+        self._br_load_preview(res, self._br_pv_key_running)
+        self._refresh_results_list()
+
+    def _br_load_preview(self, path: str, key: str | None = None) -> None:
+        """Show the optical modes of ``path`` (an optical results.json) as the pump/Stokes choice."""
+        try:
+            r = M.Results(path)
+        except Exception as e:  # noqa: BLE001
+            self.br_pv_status.object = f"<div class='cx-note'>Could not load the modes: {html.escape(str(e))}</div>"
+            return
+        self.br_preview, self.br_preview_key = r, key
+        n = len(r.solves[0].get("modes", [])) if r.solves else 0
+        if n:
+            for w in (self.br_pump, self.br_stokes):
+                w.end = max(n - 1, 0)
+                if w.value > n - 1:
+                    w.value = 0
+        self.br_pv_status.object = (f"<div class='cx-note'>{n} optical modes, numbered as in the Brillouin run "
+                                    f"(decreasing n_eff). Pick the pump and Stokes modes; the same mode may be "
+                                    f"both. These modes are also in the <b>Modes</b> tab.</div>")
+        self._br_show_gallery()
+        self._br_q_estimate()
+
+    def _br_show_gallery(self) -> None:
+        r = self.br_preview
+        if r is None or not r.solves:
+            self.br_gallery.objects = []
+            self._br_cards = []
+            return
+        from .expr import evaluate
+
+        modes = r.solves[0].get("modes", [])
+        cards = []
+        for i, md in enumerate(modes):
+            idx = int(md.get("index", i))
+            neff = md.get("neff")
+            neff = neff[0] if isinstance(neff, (list, tuple)) else neff
+            te = M._real(md.get("te_fraction"))
+            aeff = M._real(md.get("effective_area_um2"))
+            info = f"<b>Mode {idx}</b> · n_eff = {neff:.6f}" if isinstance(neff, (int, float)) else f"<b>Mode {idx}</b>"
+            extra = []
+            if te is not None:
+                extra.append(f"TE fraction {te:.2f}")
+            if aeff is not None:
+                extra.append(f"A_eff {aeff:.3g} µm²")
+            title = pn.pane.HTML(f"<div style='font-size:0.85em'>{info}<br>{' · '.join(extra)}</div>",
+                                 margin=(2, 4))
+            fig = None
+            try:
+                v = r.point_view(0, i)
+                if v is not None:
+                    z = np.real(evaluate(self.br_pv_qty.value, v)).astype(float)
+                    fig = P.mesh_map_figure(v, z, label="", normalise=True, outlines=True,
+                                            window=self._br_preview_window(v, z), height=220)
+                    fig.update_layout(margin=dict(l=2, r=2, t=2, b=2), showlegend=False, width=250)
+                    fig.update_traces(showscale=False, selector=dict(type="mesh3d"))
+            except Exception as e:  # noqa: BLE001
+                title.object += f"<div class='cx-note'>{html.escape(str(e))}</div>"
+            plot = pn.pane.Plotly(fig, height=220, width=250, config={"displayModeBar": False}) if fig else \
+                pn.pane.HTML("<div class='cx-note'>No field saved.</div>", height=40)
+            bp = pn.widgets.Button(name="Pump", width=80, button_type="primary", button_style="outline")
+            bs = pn.widgets.Button(name="Stokes", width=80, button_type="warning", button_style="outline")
+            bp.on_click(lambda e, k=idx: setattr(self.br_pump, "value", k))
+            bs.on_click(lambda e, k=idx: setattr(self.br_stokes, "value", k))
+            cards.append({"index": idx, "pump": bp, "stokes": bs,
+                          "box": pn.Column(title, plot, pn.Row(bp, bs), width=262, margin=(0, 8, 8, 0),
+                                           styles={"border": "1px solid #d0d7de", "border-radius": "6px"})})
+        self._br_cards = cards
+        self.br_gallery.objects = [c["box"] for c in cards]
+        self._br_mark_gallery()
+
+    @staticmethod
+    def _br_preview_window(v: dict[str, np.ndarray], z: np.ndarray) -> tuple | None:
+        """Zoom on where the mode is (|value| above 1 % of its maximum), with a margin."""
+        x, y = np.asarray(v["x"]), np.asarray(v["y"])
+        a = np.abs(np.asarray(z))
+        on = np.isfinite(a) & (a > 1e-2 * np.nanmax(a)) if np.nanmax(a) > 0 else None
+        if on is None or not on.any():
+            return None
+        x0, x1, y0, y1 = x[on].min(), x[on].max(), y[on].min(), y[on].max()
+        pad = 0.35 * max(x1 - x0, y1 - y0)
+        return (x0 - pad, x1 + pad, y0 - pad, y1 + pad)
+
+    def _br_mark_gallery(self) -> None:
+        for c in getattr(self, "_br_cards", []):
+            ip, is_ = c["index"] == self.br_pump.value, c["index"] == self.br_stokes.value
+            c["pump"].button_style = "solid" if ip else "outline"
+            c["stokes"].button_style = "solid" if is_ else "outline"
+            c["box"].styles = {"border": "2px solid #0d6efd" if (ip or is_) else "1px solid #d0d7de",
+                               "border-radius": "6px"}
 
     # ------------------------------------------------------------------ run
     def _br_start(self, event=None) -> None:
