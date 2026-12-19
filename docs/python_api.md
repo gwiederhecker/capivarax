@@ -22,6 +22,9 @@ m.check(); m.plot("tfln.png"); m.save("tfln.yaml")       # capivarax run tfln.ya
 Units and frame as everywhere in capivarax (`docs/conventions.md`): um, degrees, `y` = wafer
 normal, `z` = propagation.
 
+With the browser UI open on the same folder (`capivarax ui --folder DIR`), `m.save(...)` and
+`m.run(...)` show up there as they happen: see "folder watching" in `docs/ui.md`.
+
 ## Shapes
 
 | constructor | YAML shape | notes |

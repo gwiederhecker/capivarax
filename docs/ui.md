@@ -120,6 +120,49 @@ The "phase-aligned" part rotates the quantity by the phase at its peak before ta
 The solver fixes one phase per mode, so E_t and E_z are 90 degrees apart and the plain real part of
 one of them is numerically zero.
 
+## Working from scripts and the UI together (folder watching)
+The workspace is a **watched folder**. Anything that writes an input or a run there shows up in an
+open UI session within a couple of seconds, so a script in VS Code (or Claude Code) and the browser can
+be used interchangeably on the same files:
+
+```python
+# in a script or notebook, with the UI open on ~/sims
+m = Model("Si3N4 strip"); ...
+m.save("~/sims/strip.yaml")      # the UI opens it in the editor and draws it
+m.run("~/sims/strip.yaml")       # same as `capivarax run`: the results load in Modes / Dispersion
+```
+
+* **Folder card** (Structure tab): type a folder or browse to it and press **Use folder**. Runs from the
+  UI then go to its `runs/`, and its inputs and results are listed. **Watch for new and changed files**
+  turns polling on or off; **Check now** looks once. With **Open new inputs and results automatically**
+  a new or re-saved input opens in the editor and a new `results.json` is loaded; otherwise they are
+  only listed (inputs in the folder's list, results in Modes).
+* **Inputs** are YAML/JSON mappings with a `geometry` block, in the folder and one level of
+  subfolders (not under `runs/` or in output folders). **Results** are `results.json` files up to four
+  levels deep; points of a parameter sweep refresh the **Sweeps** tab instead of loading one by one.
+* **Unsaved edits are never replaced silently.** The editor is tied to the file it was opened from
+  (shown above the editor as *saved* or *unsaved edits*). If that file changes on disk while you have
+  edits, or a script writes a new input, the UI asks: **Discard my edits** loads the file, **Keep my
+  edits** leaves them (**Save** then overwrites the file). With no edits, a changed file just reloads.
+* **Save** writes the open file; **Save as** writes a new file in the folder (it never overwrites
+  another file). The UI writes plain YAML, so comments in a hand-written file are not kept: keep the
+  script as the source and let it re-save. Two inputs in the same folder that both use the default
+  `output.directory: out` overwrite each other's results; give each its own directory or subfolder.
+* The watcher polls (`os.scandir`, modification time and size, `capivarax/ui/watch.py`): no extra
+  dependency, and it works on WSL, network drives and synced folders. A file is read once it has
+  stopped changing for one poll, so half-written files are not loaded.
+
+```bash
+capivarax ui --folder ~/sims             # same as --workspace
+capivarax ui --folder ~/sims --poll 3    # check every 3 s (default 1.5)
+capivarax ui --no-watch                  # start with watching off (Check now still works)
+capivarax ui --lock-folder ...           # the browser cannot change the folder (served UI)
+```
+With `panel serve`, the same settings come from `CAPIVARAX_WORKSPACE`, `CAPIVARAX_WATCH=0`,
+`CAPIVARAX_POLL` and `CAPIVARAX_LOCK_FOLDER=1`.
+
+![a script re-saved the open file while it had edits](screenshots/folder-watch/watch_conflict.png)
+
 ## Local use
 On Windows, use WSL (Ubuntu): conda-forge has no Windows builds of SLEPc or complex PETSc, so the
 environment cannot be created natively. Start the UI with `capivarax ui --no-browser` inside WSL and
@@ -143,7 +186,8 @@ capivarax ui --address 0.0.0.0 --port 5006 --allow-websocket-origin myhost.examp
 CAPIVARAX_WORKSPACE=/srv/capivarax panel serve "$(python -c 'import capivarax.ui.app as a; print(a.__file__)')" \
     --address 0.0.0.0 --allow-websocket-origin myhost.example.org:5006
 ```
-Everyone connected shares the workspace. Panel's `--basic-auth` or `--oauth-provider` options add
+Everyone connected shares the workspace. Use `--lock-folder` (or `CAPIVARAX_LOCK_FOLDER=1`) so the
+browser cannot point the UI at other server folders. Panel's `--basic-auth` or `--oauth-provider` options add
 authentication, and a reverse proxy can add TLS. Long runs are separate processes, so
 they can also be handed to a batch system later by replacing `model.Job`.
 

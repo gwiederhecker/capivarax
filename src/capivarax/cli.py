@@ -33,7 +33,13 @@ def main(argv: list[str] | None = None) -> int:
     ba = sub.add_parser("batch", help="run every unfinished point of a parameter-sweep directory (sweep.json)")
     ba.add_argument("directory")
     u = sub.add_parser("ui", help="start the browser user interface (needs panel and plotly)")
-    u.add_argument("--workspace", default=".", help="directory where runs are stored and searched")
+    u.add_argument("--workspace", "--folder", default=".",
+                   help="folder where inputs and runs are read, stored and watched (changeable in the UI)")
+    u.add_argument("--no-watch", action="store_true",
+                   help="start with folder watching off (new inputs and results then need a manual refresh)")
+    u.add_argument("--poll", type=float, default=1.5, metavar="SECONDS", help="how often the folder is checked")
+    u.add_argument("--lock-folder", action="store_true",
+                   help="do not let the browser change the folder (for a UI served to other machines)")
     u.add_argument("--port", type=int, default=5006)
     u.add_argument("--address", default="localhost", help="0.0.0.0 to serve on a network")
     u.add_argument("--allow-websocket-origin", action="append", default=None)
@@ -122,7 +128,8 @@ def main(argv: list[str] | None = None) -> int:
         from .ui.app import serve
 
         serve(workspace=args.workspace, port=args.port, address=args.address,
-              allow_websocket_origin=args.allow_websocket_origin, show=not args.no_browser)
+              allow_websocket_origin=args.allow_websocket_origin, show=not args.no_browser,
+              watch=not args.no_watch, poll_s=args.poll, lock_folder=args.lock_folder)
         return 0
     if args.cmd == "materials":
         from .materials import load_library
