@@ -71,9 +71,43 @@ m.save("si3n4.yaml")                                     # then: capivarax run s
 Mesh guidance: global `mesh(size=...)` about lambda/(4 n_clad) for optics; `mesh_size` in high-index
 cores about lambda/(10 n_core); `edge_mesh_size` + `edge_distance` for thin walls and sharp corners;
 `mesh(order=2)` for curved boundaries (circles, rings, PCF holes) with degree-2 elements.
+`m.refine("core", mesh_size=..., edge_mesh_size=...)` changes an existing region's sizes;
+`m.mesh_zone(rect(...) or circle(...), size=, transition=)` refines an area across materials without
+adding a region (slots, coupler gaps); `m.copy().scale_mesh(f)` scales every size; `m.plot_mesh(color_by="size")`
+draws the real mesh.
+
+## Running and inspecting simulations: `capivarax.api`
+
+For anything beyond "write the YAML and run it" (loops, sweeps, custom post-processing, FEM data),
+keep the problem live in Python instead of writing files. Full reference: `docs/python_api.md`
+("Simulations from Python"); examples `examples/python/fem_data_tour.py`,
+`width_wavelength_sweep.py`, `mesh_convergence.py`, `brillouin_api.py`.
+
+```python
+from capivarax import api
+sim = m.optical()                         # mesh + solver in memory (also api.optical("x.yaml"))
+modes = sim.solve(1.55, num_modes=4)       # OpticalMode: neff, beta, properties (= results.json record)
+modes[0].properties["effective_area_um2"]; modes[0].plot("|E|")      # also "Ex", "Sz", part="real"
+f = modes[0].field()                       # FEMField: f.eval("Ex", x, y), f.integrate(...)
+sim.mesh.summary(); sim.dofs.counts()      # MeshData / DofInfo (subspace, entity, coords, constrained)
+A = sim.matrices(1.55)                     # scipy CSR K0, K1, K2, M; T = K0 + b K1 + b^2 K2 - k0^2 M
+A.reduced(); A.residual(modes[0])          # free dofs only; check against the solver
+ac = sim.acoustic(); ac.solve(q)           # elastic modes on the same mesh (AcousticMode)
+b = m.brillouin(); r = b.run(num_acoustic=40)   # couplings, b.spectrum(f, r["couplings"]), b.maps(...)
+res = api.sweep(fn, width=[...], wl=[...])      # fn(**point) -> dict of numbers; res.grid/plot/save
+api.mesh_convergence(m, [2, 1, 0.5], lambda s: {"neff": s.solve(1.55, 1)[0].neff.real})
+```
+* Sweeps: put geometry parameters first and cache the simulation per geometry with
+  `functools.lru_cache(maxsize=1)`, so wavelength/material points reuse the mesh. `sim.set_material`
+  and `sim.set_orientation` change a live problem without remeshing; geometry needs a new `m.optical()`.
+* `sim.solver` / `mode.function` / `mode.expressions()` give the dolfinx-level objects for anything
+  not wrapped. Matrix and dof access is serial.
+* Plots: every object has `.plot(..., ax=, path=)`; functions in `capivarax.plotting`. In a script
+  save with `path=`; in a notebook or the VS Code interactive window they show inline.
 
 ## Repository
-* `src/capivarax/builder.py`: this Python API (no FEM imports at module level).
+* `src/capivarax/builder.py`: the geometry API (no FEM imports at module level);
+  `src/capivarax/api.py`: live simulations, FEM data, matrices, sweeps; `plotting.py`: plots.
 * `src/capivarax/geometry.py`: YAML geometry -> gmsh mesh; `runner.py`: `capivarax run`.
 * Solvers: `solver.py` (optics), `elastic.py` (acoustics), `brillouin.py`; UI in `src/capivarax/ui`
   (holds no physics: it edits the YAML and runs the CLI).

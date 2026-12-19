@@ -81,6 +81,57 @@
             },
             "algorithm": {
               "type": "integer"
+            },
+            "refine": {
+              "type": "array",
+              "description": "Mesh-only refinement zones, independent of the materials: element size `size` (um) inside a rectangle or circle, graded to the global size over `transition` (um, default 0).",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "shape",
+                  "size"
+                ],
+                "properties": {
+                  "shape": {
+                    "enum": [
+                      "rectangle",
+                      "circle"
+                    ]
+                  },
+                  "center": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "width": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "height": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "radius": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "size": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "transition": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              }
             }
           }
         },
