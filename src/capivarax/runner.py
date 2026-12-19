@@ -52,7 +52,7 @@ from .symmetry import apply_symmetry, check_tensors
 from .solver import Mode, OpticalModeSolver, SolverSettings
 from .transforms import Composite, Cylindrical, make_transform, make_twist, twist_rate
 
-__all__ = ["load_input", "run", "run_acoustic", "build_problem", "build_elastic_problem", "sample_fields",
+__all__ = ["load_input", "run", "run_acoustic", "run_brillouin", "build_problem", "build_elastic_problem", "sample_fields",
            "sample_displacement", "fem_fields", "fem_displacement"]
 
 
@@ -228,8 +228,10 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
     physics = str(cfg.get("physics", "optical")).lower()
     if physics == "acoustic":
         return run_acoustic(cfg, base_dir, write=write, verbose=verbose)
+    if physics == "brillouin":
+        return run_brillouin(cfg, base_dir, write=write, verbose=verbose)
     if physics != "optical":
-        raise ValueError(f"physics must be 'optical' or 'acoustic', not {physics!r}")
+        raise ValueError(f"physics must be 'optical', 'acoustic' or 'brillouin', not {physics!r}")
     cfg_full = cfg                      # as given (kept in the results)
     cfg, sym = apply_symmetry(cfg)      # reduced domain + wall conditions, if geometry.symmetry is set
     solver = build_problem(cfg, base_dir)
@@ -699,3 +701,255 @@ def _jsonable(o: Any) -> Any:
     if isinstance(o, complex):
         return [o.real, o.imag]
     return o
+
+
+# ------------------------------------------------------------------ Brillouin gain
+def _optical_record(solver: OpticalModeSolver, md: Mode) -> dict[str, Any]:
+    p = solver.mode_properties(md, group_index=False)
+    return {k: p[k] for k in ("index", "neff", "beta_per_um", "te_fraction", "longitudinal_fraction",
+                              "effective_area_um2", "power_fraction")
+            if k in p}
+
+
+def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, verbose: bool = False) -> dict[str, Any]:
+    """``physics: brillouin``: SBS gain between a pump and a Stokes optical mode through every
+    acoustic mode phase-matched to them (:mod:`capivarax.brillouin`).
+
+    Input keys: ``geometry`` and ``wavelength`` (one value) as for optics; ``solver`` = the optical
+    solver (``num_modes``: how many optical modes to list, ``n_target``, ``element``, ``boundary``);
+    ``acoustic_solver`` = the elastic solver (``num_modes``, ``element``, ``boundary``,
+    ``frequency_target_GHz``); ``brillouin``::
+
+        scattering: backward          # or forward
+        pump_mode: 0                   # optical mode indices (order of decreasing n_eff)
+        stokes_mode: 0
+        stokes_field: auto             # backward only: mirror (E_z -> -E_z) | solve (backward
+                                       # eigenproblem) | auto (mirror when every medium is z-symmetric)
+        mechanical_q: 1000             # Q_m = Omega_m / gamma_m of every acoustic mode
+        spectrum: {start_GHz: 5, stop_GHz: 15, points: 4001}   # default: around the modes
+        maps: true                     # integrand / permittivity-change maps (fem_overlap_*.npz)
+
+    Optics and acoustics share the mesh (solid regions form the elastic domain).  Writes
+    ``results.json``, ``brillouin_modes.csv``, ``brillouin_spectrum.csv`` and, with
+    ``output.fields``, the native FEM files of pump, Stokes, every acoustic mode and the overlap maps.
+    """
+    from .brillouin import (COMPONENTS, MB_COMPONENTS, BrillouinCoupling, gain_spectrum,
+                            phase_matching_wavenumber)
+    from .elastic import ElasticModeSolver, ElasticSettings
+
+    t0 = time.time()
+    geo = cfg.get("geometry") or {}
+    for key in ("twist", "symmetry", "pml", "coordinates"):
+        if geo.get(key):
+            raise ValueError(f"physics: brillouin does not support geometry.{key} yet")
+    if (cfg.get("solver") or {}).get("transform"):
+        raise ValueError("physics: brillouin does not support solver.transform")
+    wls = _wavelengths(cfg)
+    if len(wls) != 1:
+        raise ValueError("physics: brillouin needs a single wavelength (the pump wavelength)")
+    wl = wls[0]
+    bcfg = dict(cfg.get("brillouin") or {})
+    scattering = str(bcfg.get("scattering", "backward")).lower()
+    if scattering not in ("forward", "backward"):
+        raise ValueError("brillouin.scattering must be 'forward' or 'backward'")
+    ip, is_ = int(bcfg.get("pump_mode", 0)), int(bcfg.get("stokes_mode", 0))
+    Qm = float(bcfg.get("mechanical_q", 1000.0))
+    how = str(bcfg.get("stokes_field", "auto")).lower()
+    maps = bcfg.get("maps", "significant")
+    if maps is True:
+        maps = "significant"
+    maps = "none" if maps in (False, None) else str(maps).lower()
+    if maps not in ("none", "significant", "all"):
+        raise ValueError("brillouin.maps must be none, significant (default: modes with G >= maps_min_relative_gain x "
+                         "the strongest) or all")
+    maps_rel = float(bcfg.get("maps_min_relative_gain", 1e-3))
+
+    osolver = build_problem(cfg, base_dir)
+    scfg = cfg.get("solver", {}) or {}
+    n_opt = max(int(scfg.get("num_modes", 4)), ip + 1, is_ + 1)
+    n_target = scfg.get("n_target")
+    acfg = cfg.get("acoustic_solver", {}) or {}
+    esolver = ElasticModeSolver(osolver.bundle, osolver.lib, ElasticSettings.from_dict(acfg))
+    n_ac = int(acfg.get("num_modes", 40))
+
+    ocfg = cfg.get("output", {}) or {}
+    outdir = os.path.join(base_dir, ocfg.get("directory", "out")) if write else None
+    grid, on_mesh, fem_out = _field_output(ocfg)
+    msh = osolver.mesh
+    if outdir and msh.comm.rank == 0:
+        os.makedirs(outdir, exist_ok=True)
+
+    fwd = osolver.solve_wavelength(wl, n_opt, n_target)
+    if max(ip, is_) >= len(fwd):
+        raise RuntimeError(f"only {len(fwd)} optical modes found; cannot use pump {ip} / Stokes {is_}")
+    pump = fwd[ip]
+    bwd = None
+    if scattering == "forward":
+        stokes = fwd[is_]
+        stokes_how = "forward mode"
+    else:
+        sym = osolver.z_mirror_symmetric(wl)
+        if how == "auto":
+            how = "mirror" if sym else "solve"
+        if how == "mirror":
+            if not sym:
+                raise ValueError("brillouin.stokes_field: mirror needs z-mirror-symmetric media (no eps_xz, eps_yz); "
+                                 "use stokes_field: solve")
+            stokes = osolver.mirror_mode(fwd[is_])
+            stokes_how = "z-mirror image of the forward mode (E_z -> -E_z, beta -> -beta)"
+        elif how == "solve":
+            bwd = osolver.solve_wavelength(wl, n_opt, n_target, backward=True)
+            if is_ >= len(bwd):
+                raise RuntimeError(f"only {len(bwd)} backward optical modes found")
+            stokes = bwd[is_]
+            stokes_how = "backward eigenproblem (Re beta < 0), same index ordering"
+        else:
+            raise ValueError("brillouin.stokes_field must be auto, mirror or solve")
+    osolver.set_wavelength(wl)  # material tensors at the pump wavelength for the overlaps
+    q = phase_matching_wavenumber(pump.beta.real, stokes.beta.real, scattering)
+    if verbose:
+        print(f"pump n_eff={pump.neff.real:.6f}  Stokes n_eff={stokes.neff.real:.6f}  q={q:.6f}/um")
+    amodes = esolver.solve_wavenumber(q, n_ac)
+    bc = BrillouinCoupling(osolver, esolver)
+
+    results: dict[str, Any] = {
+        "format": "capivarax-results/1",
+        "code_version": __version__,
+        "physics": "brillouin",
+        "name": cfg.get("name", ""),
+        "input": cfg,
+        "mesh": {
+            "num_cells": int(msh.topology.index_map(2).size_global),
+            "num_cells_solid": int(esolver.mesh.topology.index_map(2).size_global),
+            "geometric_order": int(msh.geometry.cmap.degree),
+            "num_dofs_optical": int(osolver.V.dofmap.index_map.size_global * osolver.V.dofmap.index_map_bs),
+            "num_dofs_acoustic": esolver.num_dofs(),
+            "num_interface_facets": None,
+            "quadrature_degree": bc.qdeg,
+        },
+        "conventions": {
+            "frame": "x, y transverse (mesh); z propagation; all fields ~ exp(i(k z - omega t))",
+            "phase_matching": "q = beta_p - beta_s (signed): forward q = beta_p - |beta_s|, backward q = beta_p + |beta_s|; "
+                              "both optical modes at the pump wavelength",
+            "coupling": "Q = eps0 [int E_s^* . dEps[u^*] . E_p dA + oint (u^*.n) F_s^* . dtau . F_p dl] (Wolff 2015; "
+                        "anisotropic photoelastic -eps_r (p:S) eps_r, roto-optic W eps_r - eps_r W, Kottke 2008 boundary term)",
+            "normalisation": "overlaps int f dA = Q / (max|u| sqrt(P_p P_s)) in N/(W m) with P = 2 Re int E x H^*.z dA "
+                             "(Wiederhecker et al. APL Photonics 4, 071101 (2019) Eq. 9); G/Q_m = 2 omega |int f|^2 / (m_eff Omega_m^2)",
+            "components": "photoelastic/roto-optic (ij) = E_s,i^* dEps_ij E_p,j; moving boundary (ab) in the interface frame "
+                          "n (medium 1 -> 2), t = z x n, z, with F = (D_n/eps0, E_t, E_z)",
+            "phase": "the free phase of each acoustic mode is chosen to make the moving-boundary overlap real positive "
+                     "(the volume overlap when there is no boundary term), so signs compare between modes",
+        },
+        "optical": {
+            "wavelength_um": wl,
+            "modes": [_optical_record(osolver, m) for m in fwd],
+            "backward_modes": [_optical_record(osolver, m) for m in bwd] if bwd else None,
+            "pump": {"index": ip, "neff": pump.neff.real, "beta_per_um": pump.beta.real},
+            "stokes": {"index": is_, "neff": stokes.neff.real, "beta_per_um": stokes.beta.real, "field": stokes_how},
+        },
+        "brillouin": {"scattering": scattering, "wavenumber_per_um": q, "mechanical_q": Qm},
+        "acoustic": {"num_modes_requested": n_ac, "solid_regions": [r.name for r in esolver.solid_regions]},
+    }
+    couplings = []
+    skipped = []
+    for md in amodes:
+        props = esolver.mode_properties(md)
+        if md.frequency_GHz < 1e-6 * max(abs(q), 1.0) or not np.isfinite(md.omega) or md.omega <= 0:
+            skipped.append(md.index)  # rigid-body (zero-frequency) modes at q = 0
+            continue
+        c = bc.coupling(pump, stokes, md, mechanical_q=Qm)
+        c["group_velocity_m_per_s"] = props.get("group_velocity_m_per_s")
+        c["azimuthal_order"] = props.get("azimuthal_order")
+        couplings.append(c)
+        c["_md"] = md
+        if verbose:
+            print(f"  {md.frequency_GHz:9.5f} GHz {str(c['family']):5s} G/Qm = {c['gain_over_Qm_per_W_per_m']:.4e} 1/(W m)")
+    # field files: every acoustic mode; overlap maps for the significant ones (re-evaluated per mode)
+    gmax = max([c["gain_over_Qm_per_W_per_m"] for c in couplings] or [0.0])
+    for c in couplings:
+        md = c.pop("_md")
+        if not (outdir and fem_out):
+            continue
+        stem = f"q{q:.6g}_m{md.index}"
+        np.savez_compressed(os.path.join(outdir, f"fem_acoustic_{stem}.npz"), **fem_displacement(esolver, md))
+        c["fem_file"] = f"fem_acoustic_{stem}.npz"
+        if maps == "all" or (maps == "significant" and c["gain_over_Qm_per_W_per_m"] >= maps_rel * gmax):
+            bc.coupling(pump, stokes, md, mechanical_q=Qm)  # sets the fields of this mode
+            fn = f"fem_overlap_{stem}.npz"
+            np.savez_compressed(os.path.join(outdir, fn), **overlap_maps(bc, md, c))
+            c["overlap_file"] = fn
+    results["mesh"]["num_interface_facets"] = int(getattr(bc, "num_interface_facets", 0) or 0)
+    results["acoustic"]["skipped_zero_frequency_modes"] = skipped
+    results["brillouin"]["modes"] = couplings
+    if couplings:
+        fs = np.array([c["frequency_GHz"] for c in couplings])
+        sp = bcfg.get("spectrum") or {}
+        lo = float(sp.get("start_GHz", max(fs.min() * 0.95, 0.0)))
+        hi = float(sp.get("stop_GHz", fs.max() * 1.05))
+        npts = int(sp.get("points", 4001))
+        f = np.linspace(lo, hi, npts)
+        G = gain_spectrum(f, couplings)
+        k = int(np.argmax([c["gain_over_Qm_per_W_per_m"] for c in couplings]))
+        results["brillouin"]["spectrum"] = {"frequency_GHz": f.tolist(), "gain_per_W_per_m": G.tolist()}
+        results["brillouin"]["strongest_mode"] = {"acoustic_mode": couplings[k]["acoustic_mode"],
+                                                  "frequency_GHz": couplings[k]["frequency_GHz"],
+                                                  "gain_peak_per_W_per_m": couplings[k]["gain_peak_per_W_per_m"]}
+    if outdir and msh.comm.rank == 0:
+        if fem_out:
+            for lab, md in (("pump", pump), ("stokes", stokes)):
+                fn = f"fem_{lab}.npz"
+                np.savez_compressed(os.path.join(outdir, fn), **fem_fields(osolver, md))
+                results["optical"][lab]["fem_file"] = fn
+        keys = (["acoustic_mode", "frequency_GHz", "gain_over_Qm_per_W_per_m", "gain_peak_per_W_per_m",
+                 "effective_mass_kg_per_m"]
+                + [f"{t}_{r}" for t in ("total", "photoelastic", "roto_optic", "moving_boundary") for r in ("re", "im")]
+                + [f"pe_{c}_{r}" for c in COMPONENTS for r in ("re", "im")]
+                + [f"ro_{c}_{r}" for c in COMPONENTS for r in ("re", "im")]
+                + [f"mb_{c}_{r}" for c in MB_COMPONENTS for r in ("re", "im")])
+        rows = []
+        for c in couplings:
+            o = c["overlap_N_per_W_per_m"]
+            row = [c["acoustic_mode"], c["frequency_GHz"], c["gain_over_Qm_per_W_per_m"], c["gain_peak_per_W_per_m"],
+                   c["effective_mass_kg_per_m"]]
+            row += [v for t in ("total", "photoelastic", "roto_optic", "moving_boundary") for v in o[t]]
+            row += [v for cc in COMPONENTS for v in c["photoelastic_components_N_per_W_per_m"][cc]]
+            row += [v for cc in COMPONENTS for v in c["roto_optic_components_N_per_W_per_m"][cc]]
+            row += [v for cc in MB_COMPONENTS for v in c["moving_boundary_components_N_per_W_per_m"][cc]]
+            rows.append(row)
+        np.savetxt(os.path.join(outdir, "brillouin_modes.csv"), np.asarray(rows, float).reshape(-1, len(keys)),
+                   delimiter=",", header=",".join(keys), comments="")
+        if couplings:
+            sp = results["brillouin"]["spectrum"]
+            np.savetxt(os.path.join(outdir, "brillouin_spectrum.csv"),
+                       np.c_[sp["frequency_GHz"], sp["gain_per_W_per_m"]], delimiter=",",
+                       header="frequency_GHz,gain_per_W_per_m", comments="")
+    results["elapsed_s"] = time.time() - t0
+    if outdir and msh.comm.rank == 0:
+        with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
+            json.dump(_jsonable(results), fh, indent=1)
+    return _jsonable(results)
+
+
+def overlap_maps(bc, md, record: dict | None = None) -> dict[str, np.ndarray]:
+    """Integrand maps of the last :meth:`BrillouinCoupling.coupling` call in native FEM form
+    (``capivarax-fem/1``, kind ``brillouin``): ``deps_pe_<ij>``, ``deps_ro_<ij>`` (relative
+    permittivity change per um of peak displacement, 1/um) and ``f_pe_<ij>``, ``f_ro_<ij>``
+    (normalised integrands, N/(W m um^2): integrating over the cross-section in um^2 gives the
+    reported components in N/(W m)); ``mb_cell`` / ``mb_<ab>``: the moving-boundary line integral of
+    every interface facet, booked to the cell on its '+' side (N/(W m); they add up to the totals)."""
+    from .femfield import export_fem
+
+    ex = bc.integrand_expressions()
+    s = bc.opt.settings
+    deg = min(2 * s.degree + bc.ela.settings.degree, 4)
+    meta = {"kind": "Brillouin overlap integrands", "acoustic_mode": md.index, "frequency_GHz": md.frequency_GHz,
+            "wavenumber_per_um": md.q,
+            "units": "deps_*: relative permittivity change per um of peak displacement (1/um); f_*: N/(W m um^2); "
+                     "mb_*: N/(W m) per facet",
+            "components": "field deps_pe_x holds (xx, xy, xz), and so on"}
+    if record:
+        meta["overlap_N_per_W_per_m"] = record.get("overlap_N_per_W_per_m")
+    out = export_fem(bc.mesh, bc.opt.bundle.cell_tags, ex, deg, continuous=False, kind="brillouin",
+                     regions=bc.opt.regions, meta=meta)
+    out.update(bc.boundary_cell_contributions())
+    return out

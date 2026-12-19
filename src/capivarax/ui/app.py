@@ -31,6 +31,7 @@ from .. import boundary as B
 from ..symmetry import check_tensors
 from ..transforms import twist_rate
 from . import expr as X
+from .brillouin_tab import BrillouinTab
 from . import model as M
 from . import plots as P
 from . import sweeps as S
@@ -230,7 +231,7 @@ def _parse_values(text: str) -> list[float] | None:
     return [float(v) for v in vals] if vals else None
 
 
-class App:
+class App(BrillouinTab):
     def __init__(self, workspace: str = "."):
         self.workspace = os.path.abspath(workspace)
         os.makedirs(self.workspace, exist_ok=True)
@@ -269,6 +270,7 @@ class App:
         self._build_dispersion()
         self._build_sweeps()
         self._build_acoustic()
+        self._build_brillouin()
         self._set_cfg(self.cfg, source="init")
         self._refresh_results_list()
         self._refresh_sweep_list()
@@ -283,6 +285,8 @@ class App:
                 self.editor.value = M.dump_input(cfg)
             if source != "forms" and M.physics_of(cfg) == "optical":
                 self._cfg_to_forms(cfg)
+            if hasattr(self, "br_pump"):
+                self._br_cfg_to_forms(cfg)
             if source != "coords":
                 self._coords_to_forms(cfg)
             if source != "mesh":
@@ -747,6 +751,7 @@ class App:
         else:
             items = common + [("Boundaries", self.tab_boundaries), ("Run & sweeps", self.tab_run),
                               ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion), ("Sweeps", self.tab_sweeps)]
+        items.append(("Brillouin", self.tab_brillouin))  # optics + acoustics on one mesh: in both sets
         # Tabs take their titles from the objects' (constant) names when the list is replaced: wrap each once
         wraps = self.__dict__.setdefault("_tab_wraps", {})
         return [(n, wraps.setdefault(id(obj), pn.Column(obj, name=n, sizing_mode="stretch_width"))) for n, obj in items]
@@ -1463,6 +1468,9 @@ class App:
             self.run_status.object = ("The input is for the **mechanical** solver (`physics: acoustic`). Choose "
                                       "**Optical** in the sidebar: the input is converted and keeps its geometry.")
             return
+        if M.is_brillouin(self.cfg):
+            self.run_status.object = "The input is a Brillouin gain run (`physics: brillouin`): start it in the **Brillouin** tab."
+            return
         problems = M.validate_input(self.cfg)
         if problems and not ("dispersion" in self.cfg and all("dispersion" in p or "wavelength" in p for p in problems)):
             self.run_status.object = "**Fix the input first:**\n" + "\n".join(f"* {p}" for p in problems)
@@ -1625,11 +1633,16 @@ class App:
                 labels[sw.point_results(pt["index"])] = (
                     f"{os.path.basename(sd)} · point {pt['index']}: "
                     + ", ".join(f"{lab} = {v:g}" for lab, v in zip(sw.labels, pt["values"])))
-        opts, ac_opts = {}, {}
+        opts, ac_opts, br_opts = {}, {}, {}
         for p in paths:
             d = os.path.dirname(p)
             lab = labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)
-            (ac_opts if M.AcousticResults.is_acoustic(p) else opts)[lab] = p
+            (ac_opts if M.AcousticResults.is_acoustic(p) else br_opts if M.BrillouinResults.is_brillouin(p)
+             else opts)[lab] = p
+        if hasattr(self, "br_res_select"):
+            self._refresh_br_results_list(br_opts, select if select and select in br_opts.values() else None)
+            if select in br_opts.values():
+                select = None
         if hasattr(self, "ac_res_select"):
             self._refresh_ac_results_list(ac_opts, select if select and select in ac_opts.values() else None)
             if select in ac_opts.values():
@@ -1683,6 +1696,10 @@ class App:
                 self.physics.value = "mechanical"
             self._load_acoustic(path)
             self._goto("Modes")
+            return
+        if M.BrillouinResults.is_brillouin(path):
+            self._load_brillouin(path)
+            self._goto("Brillouin")
             return
         if switch:
             self.physics.value = "optical"

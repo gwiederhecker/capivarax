@@ -180,11 +180,15 @@ class ElasticModeSolver:
             lookup = np.zeros(pm.topology.index_map(tdim).size_local + pm.topology.index_map(tdim).num_ghosts, np.int32)
             lookup[ct.indices] = ct.values
             sub_tags = lookup[parent]
+            #: parent-mesh cell of every (local + ghost) sub-mesh cell (optics and acoustics share triangles)
+            self.parent_cells = np.asarray(parent, np.int32)
             self.mesh = sub
             self.cell_tags = meshtags(sub, tdim, np.arange(nsub, dtype=np.int32), sub_tags.astype(np.int32))
         else:
             self.mesh = pm
             self.cell_tags = ct
+            n_all = pm.topology.index_map(tdim).size_local + pm.topology.index_map(tdim).num_ghosts
+            self.parent_cells = np.arange(n_all, dtype=np.int32)
         msh = self.mesh
         s = self.settings
         el = element("Lagrange", msh.basix_cell(), s.degree, shape=(3,), dtype=PETSc.RealType)

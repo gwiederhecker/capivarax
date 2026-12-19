@@ -54,6 +54,14 @@ def main(argv: list[str] | None = None) -> int:
                              f"  loss={md['loss_dB_per_cm']:.4g} dB/cm  PML {md['pml_energy_fraction']:.3f}"
                              if "frequency_imag_GHz" in md else ""))
             return 0
+        if res.get("physics") == "brillouin":
+            b = res["brillouin"]
+            print(f"{b['scattering']} SBS, q = {b['wavenumber_per_um']:.6f}/um, {len(b.get('modes', []))} acoustic modes")
+            if b.get("strongest_mode"):
+                st = b["strongest_mode"]
+                print(f"strongest: acoustic mode {st['acoustic_mode']} at {st['frequency_GHz']:.6f} GHz, "
+                      f"peak gain {st['gain_peak_per_W_per_m']:.6g} 1/(W m)")
+            return 0
         for s in res["solves"]:
             key = f"wl={s['wavelength_um']}" if "wavelength_um" in s else f"beta={s['beta_per_um']}"
             if "azimuthal_order" in s:

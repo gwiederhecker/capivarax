@@ -1,0 +1,38 @@
+# Backward intramode Brillouin gain of a 1 um diameter silica rod in air at 1.55 um
+# (Wiederhecker, Dainese and Mayer Alegre, APL Photonics 4, 071101 (2019), Fig. 9;
+# validation/silica_rod_brillouin.py sweeps the diameter).  Silica as in the paper's Table II:
+# n = 1.45, rho = 2203 kg/m^3, Y = 73.1 GPa, nu = 0.17 (c11 = 78.57, c12 = 16.09 GPa),
+# p11 = 0.121, p12 = 0.27, p44 = -0.0745.
+name: silica rod d = 1 um, backward SBS HE11 -> HE11
+physics: brillouin
+materials:
+  define:
+    SiO2_tutorial:
+      crystal_class: isotropic
+      optical: {type: isotropic, n: 1.45}
+      acoustic:
+        density: 2203
+        stiffness_voigt: {c11: 78.57e9, c12: 16.09e9}
+        photoelastic_voigt: {p11: 0.121, p12: 0.27, p44: -0.0745}
+    Air_n1: {optical: {type: isotropic, n: 1.0}}
+geometry:
+  domain: {shape: rectangle, center: [0, 0], width: 8, height: 8, material: Air_n1}
+  regions:
+    - {name: rod, shape: circle, center: [0, 0], radius: 0.5, material: SiO2_tutorial, mesh_size: 0.05}
+  mesh: {size: 0.4, order: 2}
+wavelength: 1.55
+solver:                      # optical modes (pump and Stokes are picked from these)
+  num_modes: 2
+  element: {family: N1curl, degree: 2}
+acoustic_solver:             # elastic modes at the phase-matched q (air is void: free surface)
+  num_modes: 150
+  element: {degree: 2}
+brillouin:
+  scattering: backward       # q = beta_p + |beta_s|; the Stokes field is the backward mode
+  pump_mode: 0
+  stokes_mode: 0
+  mechanical_q: 1000         # gamma_m = Omega_m / 1000, as in the paper
+  spectrum: {start_GHz: 5, stop_GHz: 15, points: 5001}
+output:
+  directory: out_silica_rod_brillouin
+  fields: {grid: null}       # native FEM files: pump, Stokes, acoustic modes, overlap maps

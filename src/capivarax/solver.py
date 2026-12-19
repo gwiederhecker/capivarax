@@ -295,9 +295,14 @@ class OpticalModeSolver:
             return num_modes
         return int(self.settings.select_candidates or max(4 * num_modes, 16))
 
-    def solve_wavelength(self, wl: float, num_modes: int = 4, n_target: float | None = None) -> list[Mode]:
-        """Fixed wavelength (um): quadratic eigenproblem in beta."""
+    def solve_wavelength(self, wl: float, num_modes: int = 4, n_target: float | None = None,
+                         backward: bool = False) -> list[Mode]:
+        """Fixed wavelength (um): quadratic eigenproblem in beta.
+
+        ``backward=True``: the modes propagating towards -z (``Re beta < 0``, shift at
+        ``-k0 n_target``), ordered by decreasing ``|Re n_eff|`` as the forward ones."""
         k0 = 2 * np.pi / wl
+        sgn = -1.0 if backward else 1.0
         nev = self._nev(num_modes)
         # Default shift just above the largest material index: never exactly on a
         # (TEM-like) eigenvalue, and nearest to the most confined modes.
@@ -312,8 +317,8 @@ class OpticalModeSolver:
         pep.setType(SLEPc.PEP.Type.TOAR)
         pep.setDimensions(nev=nev, ncv=self.settings.ncv or max(2 * nev + 10, 24))
         pep.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
-        pep.setTarget(k0 * n_target)
-        self._last_target = k0 * n_target
+        pep.setTarget(sgn * k0 * n_target)
+        self._last_target = sgn * k0 * n_target
         pep.setWhichEigenpairs(SLEPc.PEP.Which.TARGET_MAGNITUDE)
         pep.setScale(SLEPc.PEP.Scale.SCALAR)
         self._linear_solver_setup(pep.getST())
@@ -328,7 +333,7 @@ class OpticalModeSolver:
             modes.append(Mode(i, wl, k0, complex(beta), float(res), u))
         pep.destroy()
         A0.destroy()
-        return self._finalise(modes, wl, num_modes)
+        return self._finalise(modes, wl, num_modes, sgn)
 
     def solve_beta(self, beta: float, material_wavelength: float, num_modes: int = 4, n_target: float | None = None) -> list[Mode]:
         """Fixed real propagation constant ``beta`` (1/um): eigenproblem in k0^2."""
@@ -388,18 +393,18 @@ class OpticalModeSolver:
         B.axpy(-1.0, A)
         return B.norm() <= tol * max(A.norm(), 1.0)
 
-    def _finalise(self, modes: list[Mode], wl: float, num_modes: int) -> list[Mode]:
+    def _finalise(self, modes: list[Mode], wl: float, num_modes: int, sgn: float = 1.0) -> list[Mode]:
         nmax = self.max_index(wl)
         k0 = 2 * np.pi / wl
         cap = nmax * self.neff_cap_factor() * (1 + 1e-6)
-        keep = [md for md in modes if md.beta.real > 0 and md.beta.real / k0 <= cap]
+        keep = [md for md in modes if sgn * md.beta.real > 0 and sgn * md.beta.real / k0 <= cap]
         # Keep the modes nearest the shift (SLEPc may converge more than requested; with a PML
         # these extra ones are often layer modes of higher Re(n_eff)), then order by Re(n_eff).
         tgt = getattr(self, "_last_target", None)
         if tgt is not None:
             keep.sort(key=lambda md: abs(md.beta - tgt))
             keep = keep[:num_modes]
-        keep.sort(key=lambda md: -md.beta.real)
+        keep.sort(key=lambda md: -sgn * md.beta.real)
         if self.settings.select_region is None:
             keep = keep[:num_modes]
         for md in keep:
@@ -441,6 +446,29 @@ class OpticalModeSolver:
         M.mult(a, tmp)
         aa = tmp.dot(a)
         return float(abs(ab) / np.sqrt(abs(aa) * abs(bb)))
+
+    def z_mirror_symmetric(self, wl: float, tol: float = 1e-12) -> bool:
+        """Every region's eps and mu invariant under z -> -z (no xz / yz entries), no twist or transform."""
+        if not self.transform.is_identity():
+            return False
+        for r in self.regions:
+            for T in (self.region_eps(r, wl), self.region_mu(r)):
+                T = np.asarray(T)
+                if np.abs(T[:2, 2]).max() > tol * np.abs(T).max() or np.abs(T[2, :2]).max() > tol * np.abs(T).max():
+                    return False
+        return True
+
+    def mirror_mode(self, md: Mode) -> Mode:
+        """The z-mirror image of a mode: ``(e_t, e_z) -> (e_t, -e_z)``, ``beta -> -beta`` (the mode
+        travelling the other way with the same transverse field; exact when the media are z-mirror
+        symmetric, :meth:`z_mirror_symmetric`).  Keeps the polarisation of a degenerate pair."""
+        u = fem.Function(self.V)
+        u.x.array[:] = md.u.x.array
+        _, zmap = self.V.sub(1).collapse()
+        u.x.array[np.asarray(zmap)] *= -1
+        u.x.scatter_forward()
+        out = Mode(md.index, md.wavelength, md.k0, -md.beta, md.residual, u, {"mirrored_from": md.index})
+        return out
 
     def track(self, wavelengths, start_mode: int = 0, num_modes: int = 6, n_target: float | None = None,
               props: bool = True, verbose: bool = False) -> list[Mode]:

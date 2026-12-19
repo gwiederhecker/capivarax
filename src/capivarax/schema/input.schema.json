@@ -15,10 +15,11 @@
     "physics": {
       "enum": [
         "optical",
-        "acoustic"
+        "acoustic",
+        "brillouin"
       ],
       "default": "optical",
-      "description": "optical (default): electromagnetic modes at given wavelength(s). acoustic: elastic modes of the solid regions at given axial wavenumber(s) q; regions whose material has no density/stiffness are void (traction-free)."
+      "description": "optical (default): electromagnetic modes at given wavelength(s). acoustic: elastic modes of the solid regions at given axial wavenumber(s) q; regions whose material has no density/stiffness are void (traction-free). brillouin: SBS gain between a pump and a Stokes optical mode (solver = optics, acoustic_solver = elastics, both on the same mesh) through every acoustic mode at the phase-matched q."
     },
     "materials": {
       "type": "object",
@@ -718,6 +719,90 @@
           }
         }
       ]
+    },
+    "acoustic_solver": {
+      "$ref": "#/properties/solver",
+      "description": "physics: brillouin. The elastic solver settings (num_modes, element, boundary, frequency_target_GHz), as solver for physics: acoustic"
+    },
+    "brillouin": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "physics: brillouin. Pump/Stokes choice and gain settings (capivarax.brillouin)",
+      "properties": {
+        "scattering": {
+          "enum": [
+            "backward",
+            "forward"
+          ],
+          "default": "backward",
+          "description": "backward: Stokes along -z, q = beta_p + |beta_s| (the backward Stokes field is used); forward: q = beta_p - beta_s"
+        },
+        "pump_mode": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "optical mode index (decreasing n_eff)"
+        },
+        "stokes_mode": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "optical mode index (decreasing n_eff); may equal pump_mode"
+        },
+        "stokes_field": {
+          "enum": [
+            "auto",
+            "mirror",
+            "solve"
+          ],
+          "default": "auto",
+          "description": "backward only. mirror: (E_t, E_z) -> (E_t, -E_z) of the forward mode (keeps the polarisation of a degenerate pair; needs z-mirror-symmetric media); solve: backward eigenproblem; auto: mirror when possible"
+        },
+        "mechanical_q": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1000,
+          "description": "Q_m = Omega_m / gamma_m of every acoustic mode (Lorentzian linewidth)"
+        },
+        "spectrum": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start_GHz": {
+              "type": "number"
+            },
+            "stop_GHz": {
+              "type": "number"
+            },
+            "points": {
+              "type": "integer",
+              "minimum": 2
+            }
+          },
+          "description": "frequency grid of the gain spectrum (default: around the modes)"
+        },
+        "maps": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "none",
+                "significant",
+                "all"
+              ]
+            }
+          ],
+          "default": "significant",
+          "description": "integrand / permittivity-change maps (fem_overlap_*.npz, needs output.fields): significant = modes with G >= maps_min_relative_gain x the strongest"
+        },
+        "maps_min_relative_gain": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.001
+        }
+      }
     }
   },
   "$defs": {
