@@ -1144,6 +1144,9 @@ def gain_spectrum_figure(f: np.ndarray, G: np.ndarray, rows: list[dict[str, Any]
                 line=dict(color=col, width=2.4 if u else 1.2, dash="solid" if u or m != "energy" else "dash"),
                 hovertemplate=f"{lab}<br>%{{x:.5f}} GHz<br>G = %{{y:.4g}} 1/(W m)<extra></extra>"))
         G = np.concatenate([np.asarray(c[1]) for c in curves.values()])
+        fx = np.concatenate([np.asarray(c[0]) for c in curves.values()])
+        if fx.size:
+            fig.update_xaxes(range=[float(fx.min()), float(fx.max())])
     else:
         fig.add_trace(go.Scatter(x=f, y=G, mode="lines", name="G(f)", line=dict(color=PALETTE[0], width=1.6),
                                  hovertemplate="%{x:.5f} GHz<br>G = %{y:.4g} 1/(W m)<extra></extra>"))

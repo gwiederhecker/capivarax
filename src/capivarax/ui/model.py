@@ -1100,13 +1100,13 @@ class BrillouinResults:
             o = c["overlap_N_per_W_per_m"]
             rows.append({
                 "mode": c["acoustic_mode"], "frequency_GHz": c["frequency_GHz"], "family": c.get("family") or "",
+                "Q": c.get("mechanical_q_total") if c.get("mechanical_q_total") is not None else c.get("mechanical_q"),
+                "linewidth_MHz": c.get("linewidth_MHz"),
+                "G_peak_LR_per_W_per_m": c.get("gain_peak_biorthogonal_per_W_per_m"),
                 "G_over_Qm_per_W_per_m": c["gain_over_Qm_per_W_per_m"], "G_peak_per_W_per_m": c["gain_peak_per_W_per_m"],
                 "total_mN_per_W_per_m": o["total"][0] * 1e3, "photoelastic_mN_per_W_per_m": o["photoelastic"][0] * 1e3,
                 "moving_boundary_mN_per_W_per_m": o["moving_boundary"][0] * 1e3,
                 "roto_optic_mN_per_W_per_m": o["roto_optic"][0] * 1e3,
-                "Q": c.get("mechanical_q_total") if c.get("mechanical_q_total") is not None else c.get("mechanical_q"),
-                "linewidth_MHz": c.get("linewidth_MHz"),
-                "G_peak_LR_per_W_per_m": c.get("gain_peak_biorthogonal_per_W_per_m"),
                 "fano": c.get("fano_asymmetry"),
                 "m_eff_kg_per_m": c.get("effective_mass_kg_per_m"), "maps": bool(c.get("overlap_file")),
             })
