@@ -1119,25 +1119,47 @@ def boundary_figure(m: dict[str, np.ndarray], solid_cell: np.ndarray, ends: np.n
 
 
 # ----------------------------------------------------------------------------- Brillouin gain
+#: colours and names of the gain methods (as capivarax.plotting.GAIN_STYLES)
+GAIN_METHOD_STYLES = {"energy": ("#7f7f7f", "energy-normalised"), "modal": ("#1f77b4", "left/right modal"),
+                      "driven": ("#d62728", "driven")}
+
+
 def gain_spectrum_figure(f: np.ndarray, G: np.ndarray, rows: list[dict[str, Any]], selected: int | None = None,
-                         log: bool = True, title: str = "", height: int = 420) -> go.Figure:
-    """Brillouin gain spectrum G(f) (1/(W m)) with one marker per acoustic mode at its peak (click to pick)."""
+                         log: bool = True, title: str = "", height: int = 420,
+                         curves: dict[str, tuple[np.ndarray, np.ndarray]] | None = None, used: str | None = None,
+                         peak_key: str = "G_peak_per_W_per_m") -> go.Figure:
+    """Brillouin gain spectrum G(f) (1/(W m)) with one marker per acoustic mode at its peak (click to pick).
+    ``curves`` ({method: (f, G)}) overlays the gain methods (energy-normalised, left/right modal, driven),
+    ``used`` drawn thick; ``peak_key``: the row value used for the markers."""
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=f, y=G, mode="lines", name="G(f)", line=dict(color=PALETTE[0], width=1.6),
-                             hovertemplate="%{x:.5f} GHz<br>G = %{y:.4g} 1/(W m)<extra></extra>"))
+    if curves:
+        order = [m for m in ("energy", "modal", "driven") if m in curves and m != used] + ([used] if used in curves else [])
+        for m in order:
+            fx, gx = curves[m]
+            col, lab = GAIN_METHOD_STYLES.get(m, (PALETTE[0], m))
+            u = m == used
+            fig.add_trace(go.Scatter(
+                x=fx, y=gx, mode="lines+markers" if m == "driven" and len(fx) < 600 else "lines",
+                name=lab + (" (used)" if u else ""), marker=dict(size=3, color=col),
+                line=dict(color=col, width=2.4 if u else 1.2, dash="solid" if u or m != "energy" else "dash"),
+                hovertemplate=f"{lab}<br>%{{x:.5f}} GHz<br>G = %{{y:.4g}} 1/(W m)<extra></extra>"))
+        G = np.concatenate([np.asarray(c[1]) for c in curves.values()])
+    else:
+        fig.add_trace(go.Scatter(x=f, y=G, mode="lines", name="G(f)", line=dict(color=PALETTE[0], width=1.6),
+                                 hovertemplate="%{x:.5f} GHz<br>G = %{y:.4g} 1/(W m)<extra></extra>"))
     fams = sorted({r.get("family") or "mode" for r in rows}, key=lambda k: list(FAMILY_COLORS).index(k)
                   if k in FAMILY_COLORS else 99)
     for fam in fams:
         sub = [(i, r) for i, r in enumerate(rows) if (r.get("family") or "mode") == fam]
         fig.add_trace(go.Scatter(
-            x=[r["frequency_GHz"] for _, r in sub], y=[r["G_peak_per_W_per_m"] for _, r in sub], mode="markers",
+            x=[r["frequency_GHz"] for _, r in sub], y=[_peak(r, peak_key) for _, r in sub], mode="markers",
             name=fam, marker=dict(size=7, color=FAMILY_COLORS.get(fam, "#7f7f7f")),
             customdata=[[i, r["mode"], r["G_over_Qm_per_W_per_m"]] for i, r in sub],
             hovertemplate="acoustic mode %{customdata[1]}<br>%{x:.5f} GHz<br>G peak = %{y:.4g} 1/(W m)"
                           "<br>G/Q_m = %{customdata[2]:.4g}<extra></extra>"))
     if selected is not None and 0 <= selected < len(rows):
         r = rows[selected]
-        fig.add_trace(go.Scatter(x=[r["frequency_GHz"]], y=[r["G_peak_per_W_per_m"]], mode="markers", name="selected",
+        fig.add_trace(go.Scatter(x=[r["frequency_GHz"]], y=[_peak(r, peak_key)], mode="markers", name="selected",
                                  hoverinfo="skip", marker=dict(size=15, color="rgba(0,0,0,0)", line=dict(width=2, color=INK))))
     fig.update_xaxes(title="frequency Ω/2π (GHz)")
     if log:
@@ -1147,6 +1169,11 @@ def gain_spectrum_figure(f: np.ndarray, G: np.ndarray, rows: list[dict[str, Any]
     else:
         fig.update_yaxes(title="gain G_B (1/(W m))")
     return _layout(fig, title, height=height)
+
+
+def _peak(row: dict[str, Any], key: str) -> float | None:
+    v = row.get(key)
+    return row.get("G_peak_per_W_per_m") if v is None else v
 
 
 def overlap_components_figure(comps: dict[str, dict[str, complex]], title: str = "", height: int = 380) -> go.Figure:

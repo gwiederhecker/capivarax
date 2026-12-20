@@ -828,6 +828,22 @@
           "exclusiveMinimum": 0,
           "description": "frequency at which the modal eigenproblem evaluates Omega eta (default acoustic_solver.frequency_target_GHz); the modal spectrum corrects to first order away from it"
         },
+        "method": {
+          "enum": [
+            "auto",
+            "energy",
+            "modal",
+            "driven"
+          ],
+          "default": "auto",
+          "description": "gain spectrum reported as gain_spectrum: energy = energy-normalised Lorentzians (exact for a Hermitian problem), modal = left/right (bi-orthogonal) modal sum with complex residues, driven = driven acoustic problem (no modes; uses the `driven` grid). auto: energy without viscosity and PML, driven when a significant line has Q < driven_below_q, modal otherwise"
+        },
+        "driven_below_q": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 50,
+          "description": "method: auto switches to the driven problem when a line with at least 1% of the strongest gain has a quality factor below this"
+        },
         "driven": {
           "anyOf": [
             {
@@ -846,12 +862,17 @@
                 "points": {
                   "type": "integer",
                   "minimum": 2
+                },
+                "per_line": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "extra samples around every significant line (default 15)"
                 }
               }
             }
           ],
           "default": false,
-          "description": "also solve the driven acoustic problem (optical force as source, one sparse solve per frequency; no modes, no normalisation) on `points` uniform frequencies (default 101, range of `spectrum`) plus clusters around every significant line: spectrum_driven in results.json, brillouin_spectrum_driven.csv"
+          "description": "solve the driven acoustic problem (optical force as source, one sparse solve per frequency; no modes, no normalisation) on `points` uniform frequencies (default 101, range of `spectrum`) plus clusters around every significant line: spectrum_driven in results.json, brillouin_spectrum_driven.csv; always solved for method: driven"
         },
         "spectrum": {
           "type": "object",
