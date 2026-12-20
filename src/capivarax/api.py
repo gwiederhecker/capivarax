@@ -574,7 +574,7 @@ class OpticalSimulation:
 
     labels = ("e_t", "e_z")
 
-    def __init__(self, src: Any, base_dir: str | None = None, comm=None):
+    def __init__(self, src: Any, base_dir: str | None = None, comm=None, pml: bool = True):
         from .runner import build_problem
         from .symmetry import apply_symmetry, check_tensors
 
@@ -582,7 +582,8 @@ class OpticalSimulation:
         self.input = cfg
         red, self.symmetry = apply_symmetry(cfg)
         self.cfg = red
-        self.solver = build_problem(red, self.base_dir, comm=comm)
+        #: ``pml=False``: geometry.pml is left out of the optical operator (Brillouin: acoustic PML only)
+        self.solver = build_problem(red, self.base_dir, comm=comm, pml=pml)
         s = self.solver
         scfg = red.get("solver", {}) or {}
         self.wavelength = _first(red.get("wavelength", red.get("wavelengths")))
@@ -926,7 +927,13 @@ class BrillouinSimulation:
     >>> b = api.brillouin(model)                       # or BrillouinSimulation(opt_sim)
     >>> res = b.run(pump=0, stokes=0, scattering="backward", num_acoustic=30)
     >>> res["couplings"][k]["gain_peak_per_W_per_m"]; b.spectrum(f_GHz, res["couplings"])
+    >>> b.modal_spectrum(f_GHz, res)                   # left/right (bi-orthogonal) modal sum
+    >>> d = b.driven(f_GHz, res)                       # driven acoustic problem, no modes
     >>> b.maps(res["pump"], res["stokes"], res["acoustic"][k])   # FEMField of the integrands
+
+    ``geometry.pml`` acts on the acoustic problem only (leaky elastic modes); loss is set by
+    ``brillouin.mechanical_q`` (uniform loss tangent), ``brillouin.viscosity`` (material tensors) or
+    the arguments of :meth:`run`.
     """
 
     def __init__(self, src: Any, base_dir: str | None = None, acoustic_settings: dict[str, Any] | None = None):
@@ -934,17 +941,23 @@ class BrillouinSimulation:
 
         cfg = src.input if isinstance(src, OpticalSimulation) else _as_cfg(src, base_dir)[0]
         geo = cfg.get("geometry") or {}
-        for key in ("twist", "symmetry", "pml", "coordinates"):
+        for key in ("twist", "symmetry", "coordinates"):
             if geo.get(key):
                 raise ValueError(f"Brillouin does not support geometry.{key} yet")
         if (cfg.get("solver") or {}).get("transform"):
             raise ValueError("Brillouin does not support solver.transform")
-        self.optical = src if isinstance(src, OpticalSimulation) else OpticalSimulation(src, base_dir)
+        if isinstance(src, OpticalSimulation) and not src.solver.transform.is_identity():
+            raise ValueError("Brillouin: the optical problem must have no PML (the PML of geometry.pml acts on the "
+                             "acoustic problem only); build it with OpticalSimulation(src, pml=False) or pass the model")
+        self.optical = src if isinstance(src, OpticalSimulation) else OpticalSimulation(src, base_dir, pml=False)
         self.acoustic = self.optical.acoustic(acoustic_settings)
         self.coupling_solver = BrillouinCoupling(self.optical.solver, self.acoustic.solver)
         b = self.optical.cfg.get("brillouin") or {}
+        qm = b.get("mechanical_q", 1000.0)
         self.defaults = {"scattering": str(b.get("scattering", "backward")).lower(), "pump": int(b.get("pump_mode", 0)),
-                         "stokes": int(b.get("stokes_mode", 0)), "mechanical_q": float(b.get("mechanical_q", 1000.0)),
+                         "stokes": int(b.get("stokes_mode", 0)), "mechanical_q": None if qm is None else float(qm),
+                         "viscosity": bool(b.get("viscosity", False)),
+                         "viscosity_frequency_GHz": b.get("viscosity_frequency_GHz"),
                          "num_acoustic": int((self.optical.cfg.get("acoustic_solver") or {}).get("num_modes", 40))}
 
     def stokes_mode(self, mode: OpticalMode, scattering: str = "backward", how: str = "auto") -> OpticalMode:
@@ -968,20 +981,32 @@ class BrillouinSimulation:
 
     def coupling(self, pump: OpticalMode, stokes: OpticalMode, amode: AcousticMode,
                  mechanical_q: float | None = None) -> dict[str, Any]:
-        """Overlaps (photoelastic, roto-optic, moving boundary, per component) and gain of one triplet,
-        as in ``results.json`` (:meth:`capivarax.brillouin.BrillouinCoupling.coupling`)."""
+        """Overlaps (photoelastic, roto-optic, moving boundary, per component) and the energy-normalised
+        gain of one triplet (:meth:`capivarax.brillouin.BrillouinCoupling.coupling`); :meth:`run` adds
+        the left/right numbers."""
         self.optical.solver.set_wavelength(pump.material_wavelength)
         amode.properties  # noqa: B018  (sets the family label used in the record)
         qm = mechanical_q if mechanical_q is not None else self.defaults["mechanical_q"]
-        return self.coupling_solver.coupling(pump.raw, stokes.raw, amode.raw, mechanical_q=qm)
+        return self.coupling_solver.coupling(pump.raw, stokes.raw, amode.raw,
+                                             mechanical_q=float("inf") if qm is None else qm)
+
+    _UNSET = object()
 
     def run(self, wavelength: float | None = None, pump: int | None = None, stokes: int | None = None,
-            scattering: str | None = None, num_acoustic: int | None = None, mechanical_q: float | None = None,
-            frequency_target_GHz: float | None = None) -> dict[str, Any]:
+            scattering: str | None = None, num_acoustic: int | None = None, mechanical_q: Any = _UNSET,
+            frequency_target_GHz: float | None = None, viscosity: bool | None = None,
+            viscosity_frequency_GHz: float | None = None) -> dict[str, Any]:
         """Optical modes, Stokes field, phase-matched acoustic modes and every coupling.
 
-        Returns ``{"optical": [...], "pump", "stokes", "q", "acoustic": [...], "couplings": [...]}``
-        (zero-frequency rigid-body modes are skipped)."""
+        Loss: ``mechanical_q`` (uniform loss tangent; ``None`` = none), ``viscosity=True`` (material
+        viscosity tensors at ``viscosity_frequency_GHz``, default the frequency target) and the
+        acoustic PML of the geometry (radiation).
+
+        Returns ``{"optical": [...], "pump", "stokes", "q", "acoustic": [...], "couplings": [...],
+        "analysis": {...}}`` (zero-frequency rigid-body modes are skipped): ``couplings`` are the
+        records of ``results.json`` including the left/right (bi-orthogonal) gain of every mode,
+        ``analysis`` the arrays of :meth:`capivarax.brillouin.BrillouinCoupling.modal_analysis` used
+        by :meth:`modal_spectrum`."""
         d = self.defaults
         sc = (scattering or d["scattering"]).lower()
         ip = d["pump"] if pump is None else int(pump)
@@ -993,17 +1018,57 @@ class BrillouinSimulation:
         p = fwd[ip]
         s = self.stokes_mode(fwd[is_], sc)
         q = self.wavenumber(p, s)
+        qm = d["mechanical_q"] if mechanical_q is self._UNSET else mechanical_q
+        visc = d["viscosity"] if viscosity is None else bool(viscosity)
+        fv = viscosity_frequency_GHz or d["viscosity_frequency_GHz"] or frequency_target_GHz
+        self.coupling_solver.set_loss(qm, visc, fv)
         am = self.acoustic.solve(q, int(num_acoustic or d["num_acoustic"]), frequency_target_GHz)
         am = [a for a in am if a.frequency_GHz >= 1e-6 * max(abs(q), 1.0) and a.raw.omega > 0]
-        cps = [self.coupling(p, s, a, mechanical_q) for a in am]
-        return {"optical": fwd, "pump": p, "stokes": s, "q": q, "acoustic": am, "couplings": cps}
+        self.optical.solver.set_wavelength(p.material_wavelength)
+        self.acoustic.solver.left_vectors([a.raw for a in am])  # cached: group velocities and the analysis reuse them
+        for a in am:
+            a.properties  # noqa: B018  (family labels of the records)
+        cps, an = self.coupling_solver.couplings(p.raw, s.raw, [a.raw for a in am], qm)
+        return {"optical": fwd, "pump": p, "stokes": s, "q": q, "acoustic": am, "couplings": cps, "analysis": an}
 
     @staticmethod
     def spectrum(f_GHz, couplings: list[dict[str, Any]], mechanical_q: float | None = None) -> np.ndarray:
-        """Total gain G(f) in 1/(W m) (sum of Lorentzians)."""
+        """Total gain G(f) in 1/(W m): sum of Lorentzians with energy-normalised overlaps (each mode's
+        own total Q unless ``mechanical_q`` is given)."""
         from .brillouin import gain_spectrum
 
         return gain_spectrum(f_GHz, couplings, mechanical_q)
+
+    @staticmethod
+    def modal_spectrum(f_GHz, result: dict[str, Any], modes=None) -> np.ndarray:
+        """Gain G(f) in 1/(W m) from the left/right modal expansion of :meth:`run` (complex residues:
+        leaky and overlapping lines interfere as in the driven problem).  ``modes``: positions in
+        ``result["analysis"]`` to keep."""
+        from .brillouin import modal_gain_spectrum
+
+        return modal_gain_spectrum(f_GHz, result["analysis"] if "analysis" in result else result, modes)
+
+    def driven_grid(self, result: dict[str, Any], start_GHz: float, stop_GHz: float, points: int = 101, **kw) -> np.ndarray:
+        """Frequencies for :meth:`driven`: uniform samples plus clusters around every significant line."""
+        return self.coupling_solver.driven_grid(result["analysis"], start_GHz, stop_GHz, points, **kw)
+
+    def driven(self, f_GHz, result: dict[str, Any], fields_at=None) -> dict[str, Any]:
+        """Gain from the driven acoustic problem at the frequencies ``f_GHz`` (one sparse LU each):
+        ``[(1 - i/Q) K(q) - i Omega V(q) - Omega^2 M] u = f_opt`` with the loss settings and PML of the
+        last :meth:`run` (``result``), ``G = 2 omega Im<f_opt, u> / (P_p P_s)``.  Returns
+        ``{"frequency_GHz", "gain_per_W_per_m", "fields"}``; ``fields_at`` keeps the displacement at
+        those frequencies as :class:`FEMField` objects (``u_x, u_y, u_z`` in um for ``P_p P_s = 1 W^2``)."""
+        self.optical.solver.set_wavelength(result["pump"].material_wavelength)
+        out = self.coupling_solver.driven_spectrum(result["pump"].raw, result["stokes"].raw, result["q"], f_GHz, fields_at)
+        if out["fields"]:
+            from .elastic import ElasticMode
+            from .femfield import FEMField
+            from .runner import fem_displacement
+
+            ws = self.acoustic.solver
+            out["fields"] = {f: FEMField(fem_displacement(ws, ElasticMode(-1, result["q"], 2e9 * np.pi * f, 0.0, u)))
+                             for f, u in out["fields"].items()}
+        return out
 
     def maps(self, pump: OpticalMode, stokes: OpticalMode, amode: AcousticMode):
         """Integrand and permittivity-change maps of one triplet as a :class:`FEMField`

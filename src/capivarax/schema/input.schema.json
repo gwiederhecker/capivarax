@@ -778,7 +778,7 @@
     "brillouin": {
       "type": "object",
       "additionalProperties": false,
-      "description": "physics: brillouin. Pump/Stokes choice and gain settings (capivarax.brillouin)",
+      "description": "physics: brillouin. Pump/Stokes choice, acoustic loss and gain settings (capivarax.brillouin). geometry.pml acts on the acoustic problem only",
       "properties": {
         "scattering": {
           "enum": [
@@ -810,10 +810,48 @@
           "description": "backward only. mirror: (E_t, E_z) -> (E_t, -E_z) of the forward mode (keeps the polarisation of a degenerate pair; needs z-mirror-symmetric media); solve: backward eigenproblem; auto: mirror when possible"
         },
         "mechanical_q": {
-          "type": "number",
+          "type": [
+            "number",
+            "null"
+          ],
           "exclusiveMinimum": 0,
           "default": 1000,
-          "description": "Q_m = Omega_m / gamma_m of every acoustic mode (Lorentzian linewidth)"
+          "description": "uniform loss tangent of every solid, C -> (1 - i/Q_m) C: linewidth Omega_m/Q_m for every mode (null: none; then the loss must come from viscosity or the PML)"
+        },
+        "viscosity": {
+          "type": "boolean",
+          "default": false,
+          "description": "use the materials' viscosity tensors (acoustic.viscosity_voigt): C -> C - i Omega eta. Modes become complex (left/right analysis); adds to mechanical_q"
+        },
+        "viscosity_frequency_GHz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "frequency at which the modal eigenproblem evaluates Omega eta (default acoustic_solver.frequency_target_GHz); the modal spectrum corrects to first order away from it"
+        },
+        "driven": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "start_GHz": {
+                  "type": "number"
+                },
+                "stop_GHz": {
+                  "type": "number"
+                },
+                "points": {
+                  "type": "integer",
+                  "minimum": 2
+                }
+              }
+            }
+          ],
+          "default": false,
+          "description": "also solve the driven acoustic problem (optical force as source, one sparse solve per frequency; no modes, no normalisation) on `points` uniform frequencies (default 101, range of `spectrum`) plus clusters around every significant line: spectrum_driven in results.json, brillouin_spectrum_driven.csv"
         },
         "spectrum": {
           "type": "object",

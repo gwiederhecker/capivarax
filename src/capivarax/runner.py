@@ -73,14 +73,16 @@ def _library(cfg: dict[str, Any], base_dir: str) -> MaterialLibrary:
     return lib
 
 
-def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None) -> OpticalModeSolver:
+def build_problem(cfg: dict[str, Any], base_dir: str = ".", comm=None, pml: bool = True) -> OpticalModeSolver:
+    """``pml=False``: ignore ``geometry.pml`` in the optical operator (the layer stays in the mesh;
+    ``physics: brillouin`` applies the PML to the acoustic problem only)."""
     cfg, _ = apply_symmetry(cfg)
     lib = _library(cfg, base_dir)
     geom = Geometry.from_dict(cfg["geometry"])
     bundle = build_mesh(geom, comm=comm)
     scfg = cfg.get("solver", {}) or {}
     settings = SolverSettings.from_dict(scfg)
-    transform = geom.pml_transform()
+    transform = geom.pml_transform() if pml else None
     if transform is not None and scfg.get("transform"):
         raise ValueError("geometry.pml and solver.transform cannot be combined yet")
     transform = transform or make_transform(scfg.get("transform"))
@@ -725,21 +727,29 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
         stokes_mode: 0
         stokes_field: auto             # backward only: mirror (E_z -> -E_z) | solve (backward
                                        # eigenproblem) | auto (mirror when every medium is z-symmetric)
-        mechanical_q: 1000             # Q_m = Omega_m / gamma_m of every acoustic mode
+        mechanical_q: 1000             # uniform loss tangent 1/Q_m of every solid (null: none)
+        viscosity: false               # true: material viscosity tensors, C -> C - i Omega eta
+        viscosity_frequency_GHz: 9     # Omega of the modal eigenproblem (default: frequency_target_GHz)
+        driven: false                  # true or {points: 101}: also solve the driven acoustic problem
         spectrum: {start_GHz: 5, stop_GHz: 15, points: 4001}   # default: around the modes
         maps: true                     # integrand / permittivity-change maps (fem_overlap_*.npz)
+
+    ``geometry.pml`` is applied to the **acoustic** problem only (leaky elastic modes; the optical
+    modes must be guided): the gain then uses the left/right modal expansion with the complex norm
+    (:meth:`capivarax.brillouin.BrillouinCoupling.modal_analysis`), and ``driven`` gives the
+    reference without modes.
 
     Optics and acoustics share the mesh (solid regions form the elastic domain).  Writes
     ``results.json``, ``brillouin_modes.csv``, ``brillouin_spectrum.csv`` and, with
     ``output.fields``, the native FEM files of pump, Stokes, every acoustic mode and the overlap maps.
     """
-    from .brillouin import (COMPONENTS, MB_COMPONENTS, BrillouinCoupling, gain_spectrum,
+    from .brillouin import (COMPONENTS, MB_COMPONENTS, BrillouinCoupling, gain_spectrum, modal_gain_spectrum,
                             phase_matching_wavenumber)
     from .elastic import ElasticModeSolver, ElasticSettings
 
     t0 = time.time()
     geo = cfg.get("geometry") or {}
-    for key in ("twist", "symmetry", "pml", "coordinates"):
+    for key in ("twist", "symmetry", "coordinates"):
         if geo.get(key):
             raise ValueError(f"physics: brillouin does not support geometry.{key} yet")
     if (cfg.get("solver") or {}).get("transform"):
@@ -753,7 +763,10 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
     if scattering not in ("forward", "backward"):
         raise ValueError("brillouin.scattering must be 'forward' or 'backward'")
     ip, is_ = int(bcfg.get("pump_mode", 0)), int(bcfg.get("stokes_mode", 0))
-    Qm = float(bcfg.get("mechanical_q", 1000.0))
+    Qm = bcfg.get("mechanical_q", 1000.0)
+    Qm = None if Qm is None else float(Qm)
+    viscosity = bool(bcfg.get("viscosity", False))
+    driven = bcfg.get("driven", False)
     how = str(bcfg.get("stokes_field", "auto")).lower()
     maps = bcfg.get("maps", "significant")
     if maps is True:
@@ -764,7 +777,7 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
                          "the strongest) or all")
     maps_rel = float(bcfg.get("maps_min_relative_gain", 1e-3))
 
-    osolver = build_problem(cfg, base_dir)
+    osolver = build_problem(cfg, base_dir, pml=False)  # the PML acts on the acoustic problem only
     scfg = cfg.get("solver", {}) or {}
     n_opt = max(int(scfg.get("num_modes", 4)), ip + 1, is_ + 1)
     n_target = scfg.get("n_target")
@@ -809,8 +822,9 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
     q = phase_matching_wavenumber(pump.beta.real, stokes.beta.real, scattering)
     if verbose:
         print(f"pump n_eff={pump.neff.real:.6f}  Stokes n_eff={stokes.neff.real:.6f}  q={q:.6f}/um")
-    amodes = esolver.solve_wavenumber(q, n_ac)
     bc = BrillouinCoupling(osolver, esolver)
+    bc.set_loss(Qm, viscosity, bcfg.get("viscosity_frequency_GHz"))
+    amodes = esolver.solve_wavenumber(q, n_ac)
 
     results: dict[str, Any] = {
         "format": "capivarax-results/1",
@@ -847,17 +861,35 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
             "pump": {"index": ip, "neff": pump.neff.real, "beta_per_um": pump.beta.real},
             "stokes": {"index": is_, "neff": stokes.neff.real, "beta_per_um": stokes.beta.real, "field": stokes_how},
         },
-        "brillouin": {"scattering": scattering, "wavenumber_per_um": q, "mechanical_q": Qm},
+        "brillouin": {"scattering": scattering, "wavenumber_per_um": q, "mechanical_q": Qm,
+                      "loss": {"mechanical_q": Qm, "viscosity": viscosity,
+                               "viscosity_frequency_GHz": bc.viscosity_frequency_GHz,
+                               "viscous_regions": list(esolver.viscous_regions) if viscosity else [],
+                               "pml": esolver.pml is not None,
+                               "hermitian": not esolver.nonhermitian}},
         "acoustic": {"num_modes_requested": n_ac, "solid_regions": [r.name for r in esolver.solid_regions]},
     }
+    if esolver.pml is not None:
+        results["acoustic"]["pml"] = esolver.pml_describe()
+    results["conventions"]["loss"] = (
+        "per mode: gain_peak_per_W_per_m = energy-normalised |overlap|^2 with a Lorentzian of the mode's total Q; "
+        "gain_biorthogonal_per_W_per_m = G^ from the left/right expansion (complex norm y^T M u, y = mode at -q): "
+        "G_m(Omega) = Im[G^ (gamma/2)/(Omega_m - Omega - i gamma/2)]; spectrum.gain_modal_per_W_per_m sums the "
+        "complex lines; spectrum_driven solves the driven problem (no modes)")
     couplings = []
     skipped = []
+    good = [md for md in amodes
+            if not (md.frequency_GHz < 1e-6 * max(abs(q), 1.0) or not np.isfinite(md.omega) or md.omega <= 0)]
+    esolver.left_vectors(good)  # cached on the modes: group velocities and the modal analysis reuse them
+    all_props = {md.index: esolver.mode_properties(md) for md in amodes}  # also sets the family labels
+    recs, analysis = bc.couplings(pump, stokes, good, Qm) if good else ([], None)
+    rec_of = {md.index: c for md, c in zip(good, recs)}
     for md in amodes:
-        props = esolver.mode_properties(md)
-        if md.frequency_GHz < 1e-6 * max(abs(q), 1.0) or not np.isfinite(md.omega) or md.omega <= 0:
+        props = all_props[md.index]
+        if md.index not in rec_of:
             skipped.append(md.index)  # rigid-body (zero-frequency) modes at q = 0
             continue
-        c = bc.coupling(pump, stokes, md, mechanical_q=Qm)
+        c = rec_of[md.index]
         c["group_velocity_m_per_s"] = props.get("group_velocity_m_per_s")
         c["azimuthal_order"] = props.get("azimuthal_order")
         couplings.append(c)
@@ -874,7 +906,7 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
         np.savez_compressed(os.path.join(outdir, f"fem_acoustic_{stem}.npz"), **fem_displacement(esolver, md))
         c["fem_file"] = f"fem_acoustic_{stem}.npz"
         if maps == "all" or (maps == "significant" and c["gain_over_Qm_per_W_per_m"] >= maps_rel * gmax):
-            bc.coupling(pump, stokes, md, mechanical_q=Qm)  # sets the fields of this mode
+            bc.coupling(pump, stokes, md, mechanical_q=c.get("mechanical_q") or float("inf"))  # sets the fields of this mode
             fn = f"fem_overlap_{stem}.npz"
             np.savez_compressed(os.path.join(outdir, fn), **overlap_maps(bc, md, c))
             c["overlap_file"] = fn
@@ -889,11 +921,31 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
         npts = int(sp.get("points", 4001))
         f = np.linspace(lo, hi, npts)
         G = gain_spectrum(f, couplings)
-        k = int(np.argmax([c["gain_over_Qm_per_W_per_m"] for c in couplings]))
-        results["brillouin"]["spectrum"] = {"frequency_GHz": f.tolist(), "gain_per_W_per_m": G.tolist()}
+        Gm = modal_gain_spectrum(f, analysis)
+        peaks = [c.get("gain_peak_biorthogonal_per_W_per_m") or 0.0 for c in couplings]
+        k = int(np.argmax(peaks)) if max(peaks) > 0 else int(np.argmax([c["gain_over_Qm_per_W_per_m"] for c in couplings]))
+        results["brillouin"]["spectrum"] = {"frequency_GHz": f.tolist(), "gain_per_W_per_m": G.tolist(),
+                                            "gain_modal_per_W_per_m": Gm.tolist()}
+        results["brillouin"]["modal_analysis"] = {"left_vectors": analysis["left_vectors"],
+                                                  "gram_offdiagonal_max": analysis["gram_offdiagonal_max"],
+                                                  "unpaired_modes": analysis["unpaired"],
+                                                  "force_fraction_in_pml": analysis["force_fraction_in_pml"]}
         results["brillouin"]["strongest_mode"] = {"acoustic_mode": couplings[k]["acoustic_mode"],
                                                   "frequency_GHz": couplings[k]["frequency_GHz"],
-                                                  "gain_peak_per_W_per_m": couplings[k]["gain_peak_per_W_per_m"]}
+                                                  "gain_peak_per_W_per_m": couplings[k]["gain_peak_per_W_per_m"],
+                                                  "gain_peak_biorthogonal_per_W_per_m":
+                                                      couplings[k].get("gain_peak_biorthogonal_per_W_per_m")}
+        if driven:
+            dcfg = driven if isinstance(driven, dict) else {}
+            fd = bc.driven_grid(analysis, float(dcfg.get("start_GHz", lo)), float(dcfg.get("stop_GHz", hi)),
+                                int(dcfg.get("points", 101)))
+            dr = bc.driven_spectrum(pump, stokes, q, fd)
+            results["brillouin"]["spectrum_driven"] = {
+                "frequency_GHz": fd.tolist(), "gain_per_W_per_m": dr["gain_per_W_per_m"].tolist(),
+                "gain_modal_per_W_per_m": modal_gain_spectrum(fd, analysis).tolist(),
+                "gain_lorentzian_per_W_per_m": gain_spectrum(fd, couplings).tolist()}
+            if verbose:
+                print(f"  driven problem: {len(fd)} frequencies, max G = {dr['gain_per_W_per_m'].max():.4e} 1/(W m)")
     if outdir and msh.comm.rank == 0:
         if fem_out:
             for lab, md in (("pump", pump), ("stokes", stokes)):
@@ -901,7 +953,8 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
                 np.savez_compressed(os.path.join(outdir, fn), **fem_fields(osolver, md))
                 results["optical"][lab]["fem_file"] = fn
         keys = (["acoustic_mode", "frequency_GHz", "gain_over_Qm_per_W_per_m", "gain_peak_per_W_per_m",
-                 "effective_mass_kg_per_m"]
+                 "effective_mass_kg_per_m", "frequency_imag_GHz", "mechanical_q_total",
+                 "gain_biorthogonal_re", "gain_biorthogonal_im"]
                 + [f"{t}_{r}" for t in ("total", "photoelastic", "roto_optic", "moving_boundary") for r in ("re", "im")]
                 + [f"pe_{c}_{r}" for c in COMPONENTS for r in ("re", "im")]
                 + [f"ro_{c}_{r}" for c in COMPONENTS for r in ("re", "im")]
@@ -909,8 +962,12 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
         rows = []
         for c in couplings:
             o = c["overlap_N_per_W_per_m"]
-            row = [c["acoustic_mode"], c["frequency_GHz"], c["gain_over_Qm_per_W_per_m"], c["gain_peak_per_W_per_m"],
-                   c["effective_mass_kg_per_m"]]
+            nan = float("nan")
+            gb = c.get("gain_biorthogonal_per_W_per_m") or [nan, nan]
+            row = [c["acoustic_mode"], c["frequency_GHz"], c["gain_over_Qm_per_W_per_m"],
+                   nan if c["gain_peak_per_W_per_m"] is None else c["gain_peak_per_W_per_m"],
+                   c["effective_mass_kg_per_m"], c.get("frequency_imag_GHz", 0.0),
+                   nan if c.get("mechanical_q_total") is None else c["mechanical_q_total"], gb[0], gb[1]]
             row += [v for t in ("total", "photoelastic", "roto_optic", "moving_boundary") for v in o[t]]
             row += [v for cc in COMPONENTS for v in c["photoelastic_components_N_per_W_per_m"][cc]]
             row += [v for cc in COMPONENTS for v in c["roto_optic_components_N_per_W_per_m"][cc]]
@@ -921,8 +978,15 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
         if couplings:
             sp = results["brillouin"]["spectrum"]
             np.savetxt(os.path.join(outdir, "brillouin_spectrum.csv"),
-                       np.c_[sp["frequency_GHz"], sp["gain_per_W_per_m"]], delimiter=",",
-                       header="frequency_GHz,gain_per_W_per_m", comments="")
+                       np.c_[sp["frequency_GHz"], sp["gain_per_W_per_m"], sp["gain_modal_per_W_per_m"]], delimiter=",",
+                       header="frequency_GHz,gain_per_W_per_m,gain_modal_per_W_per_m", comments="")
+            sd = results["brillouin"].get("spectrum_driven")
+            if sd:
+                np.savetxt(os.path.join(outdir, "brillouin_spectrum_driven.csv"),
+                           np.c_[sd["frequency_GHz"], sd["gain_per_W_per_m"], sd["gain_modal_per_W_per_m"],
+                                 sd["gain_lorentzian_per_W_per_m"]], delimiter=",",
+                           header="frequency_GHz,gain_driven_per_W_per_m,gain_modal_per_W_per_m,gain_lorentzian_per_W_per_m",
+                           comments="")
     results["elapsed_s"] = time.time() - t0
     if outdir and msh.comm.rank == 0:
         with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
