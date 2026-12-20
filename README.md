@@ -43,6 +43,9 @@ GPL-3.0-or-later.
 * Python geometry API (`capivarax.builder`): build cross-sections from shapes in a script and emit the
   input YAML, with checks, a quick plot and the exact mesh (`docs/python_api.md`, `examples/python/`);
   `CLAUDE.md` is the guide for writing geometry scripts with Claude.
+* Live simulations from Python (`capivarax.api`): solve, sweep and post-process in a script or notebook,
+  with the mesh, dof maps, FEM matrices (scipy.sparse), eigenpairs, fields and Brillouin overlaps
+  in memory, plot helpers for each, and per-region / zone mesh control (`docs/python_api.md`).
 * Coordinate-transformation hook (`J = dx/dxi`) through which the helicoidal metric will enter.
 
 ## Install
@@ -119,6 +122,11 @@ Python:
 from capivarax.runner import run
 res = run("examples/si_wire.yaml")
 res["solves"][0]["modes"][0]["neff"], res["solves"][0]["modes"][0]["group_index"]
+
+from capivarax import api                 # or keep everything live in memory
+sim = api.optical("examples/si_wire.yaml")
+md = sim.solve()[0]; md.neff, md.properties["group_index"]; md.plot("|E|")
+A = sim.matrices()                        # K0, K1, K2, M as scipy.sparse
 ```
 
 ## Documentation

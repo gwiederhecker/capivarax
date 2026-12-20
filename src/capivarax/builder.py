@@ -586,6 +586,64 @@ class Model:
         self._geo["mesh"] = m
         return self
 
+    def refine(self, name: str, mesh_size: float | None = None, edge_mesh_size: float | None = None,
+               edge_distance: float | None = None, clear: bool = False) -> "Model":
+        """Change the mesh controls of an existing region (or the domain): ``mesh_size`` (max element
+        size inside, um), ``edge_mesh_size`` / ``edge_distance`` (finer along its boundary, graded to
+        the global size).  ``clear=True`` first removes the region's own controls."""
+        r = self.region(name)
+        if clear:
+            r.mesh_size = r.edge_mesh_size = r.edge_distance = None
+        for k, v in (("mesh_size", mesh_size), ("edge_mesh_size", edge_mesh_size), ("edge_distance", edge_distance)):
+            if v is not None:
+                if k != "mesh_size" and r is self._domain:
+                    raise GeometryError(f"the domain takes mesh_size only, not {k}")
+                setattr(r, k, _positive(k, v))
+        return self
+
+    def mesh_zone(self, shape: Shape, size: float, transition: float = 0.0, name: str | None = None) -> "Model":
+        """Mesh-only refinement zone (``geometry.mesh.refine``): element ``size`` (um) inside a
+        rectangle or circle whatever the materials there, graded to the global size over
+        ``transition`` (um).  Use it for the gap of a coupler, the evanescent tail of a mode or a
+        slot, where adding a region would need one material."""
+        if shape.kind not in ("rectangle", "circle"):
+            raise GeometryError("mesh_zone: use rect(...)/box(...) or circle(...)")
+        z: dict[str, Any] = {**_clean_tree(shape.spec), "size": _positive("size", size)}
+        if transition:
+            z["transition"] = _positive("transition", transition)
+        if name is not None:
+            z["name"] = str(name)
+        m = dict(self._geo.get("mesh", {}))
+        m["refine"] = list(m.get("refine", [])) + [z]
+        self._geo["mesh"] = m
+        return self
+
+    def scale_mesh(self, factor: float) -> "Model":
+        """Multiply every element size (global ``mesh.size``, each region's ``mesh_size`` and
+        ``edge_mesh_size``) by ``factor``: < 1 refines.  ``edge_distance`` is kept.  For mesh
+        convergence studies (:func:`capivarax.api.mesh_convergence`); use ``copy()`` first to keep
+        the original."""
+        f = _positive("factor", factor)
+        m = dict(self._geo.get("mesh", {}))
+        m["size"] = _clean(float(m.get("size", 0.1)) * f)
+        if m.get("refine"):
+            m["refine"] = [{**z, "size": _clean(float(z["size"]) * f)} for z in m["refine"]]
+        self._geo["mesh"] = m
+        for r in self.regions:
+            for k in ("mesh_size", "edge_mesh_size"):
+                v = getattr(r, k)
+                if v is not None:
+                    setattr(r, k, _clean(float(v) * f))
+        return self
+
+    def mesh_controls(self) -> dict[str, dict[str, Any]]:
+        """Global and per-region mesh controls as given (None = global size applies)."""
+        out: dict[str, dict[str, Any]] = {"global": dict(self._geo.get("mesh", {}))}
+        for r in self.regions:
+            out[r.name] = {"mesh_size": r.mesh_size, "edge_mesh_size": r.edge_mesh_size,
+                           "edge_distance": r.edge_distance}
+        return out
+
     def symmetry(self, x: str | None = None, y: str | None = None) -> "Model":
         """Solve half/quarter of a mirror-symmetric section: ``"pec"`` or ``"pmc"`` wall on the plane
         through the domain centre normal to x and/or y (quasi-TE fundamental: ``x="pec"``)."""
@@ -898,6 +956,9 @@ class Model:
             if "y" in sym:
                 ax.axhline(cy, color="r", lw=1, zorder=999)
                 ax.axhspan(y0, cy, color="grey", alpha=0.35, zorder=998)
+        for z in (self._geo.get("mesh") or {}).get("refine", []) or []:  # mesh-only zones: dotted
+            for o in shape_from_dict(z).outlines():
+                ax.plot(*np.vstack([o, o[:1]]).T, color="m", ls=":", lw=1.0, zorder=999)
         pad = 0.02 * max(x1 - x0, y1 - y0)
         ax.set_xlim(x0 - pad, x1 + pad)
         ax.set_ylim(y0 - pad, y1 + pad)
@@ -952,6 +1013,39 @@ class Model:
         per = {str(n): int((a["cell_tags"] == tag).sum()) for n, tag in zip(a["region_names"], a["region_tags"])}
         return {"triangles": int(len(t)), "vertices": int(len(p)), "per_region": per,
                 "h_min": float(e.min()), "h_max": float(e.max())}
+
+    def plot_mesh(self, path: str | None = None, ax: Any = None, color_by: str | None = "region", **kw):
+        """Build the mesh (as ``capivarax run`` would) and draw it: triangles coloured by region,
+        element size (``"size"``) or quality (``"quality"``).  Returns the matplotlib axes."""
+        from .api import MeshData
+
+        return MeshData.from_bundle(self.build_mesh()).plot(ax=ax, color_by=color_by, path=path, **kw)
+
+    def optical(self, base_dir: str | None = None):
+        """Live optical simulation of this model (:class:`capivarax.api.OpticalSimulation`): solve,
+        modes, fields, FEM matrices and dofs from Python, without writing files."""
+        from .api import OpticalSimulation
+
+        return OpticalSimulation(self, base_dir)
+
+    def acoustic(self, base_dir: str | None = None, settings: dict[str, Any] | None = None):
+        """Live elastic simulation (:class:`capivarax.api.AcousticSimulation`); settings from
+        ``solver`` when ``physics`` is ``acoustic``, else from ``acoustic_solver``."""
+        from .api import AcousticSimulation
+
+        return AcousticSimulation(self, base_dir, settings=settings)
+
+    def brillouin(self, base_dir: str | None = None, acoustic_settings: dict[str, Any] | None = None):
+        """Optics and acoustics on one mesh with the Brillouin coupling (:class:`capivarax.api.BrillouinSimulation`)."""
+        from .api import BrillouinSimulation
+
+        return BrillouinSimulation(self, base_dir, acoustic_settings)
+
+    def simulation(self, base_dir: str | None = None):
+        """The live simulation matching ``physics`` (optical, acoustic or brillouin)."""
+        from .api import load
+
+        return load(self, base_dir)
 
     def run(self, path: str | None = None, write: bool = True, verbose: bool = True) -> dict[str, Any]:
         """Save the YAML (to ``path``, the last saved path, or ``<name>.yaml``) and solve it with

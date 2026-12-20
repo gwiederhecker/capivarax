@@ -71,6 +71,9 @@ class Geometry:
     #: ``geometry.coordinates``: None (Cartesian, straight guide) or the normalised cylindrical spec
     #: ``{"system": "cylindrical", "axis": x_a, "reference_radius": R, "tensor_frame": "lab"|"local"}``
     coordinates: dict[str, Any] | None = None
+    #: ``geometry.mesh.refine``: mesh-only zones ``{shape: rectangle|circle, center, width/height|radius,
+    #: size, transition}`` (element size inside, graded to the global size over ``transition``)
+    refine: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def cylindrical(self) -> bool:
@@ -123,6 +126,15 @@ class Geometry:
         g = cls(domain, regions, float(m.get("size", 0.1)), int(m.get("order", 1)), int(m.get("algorithm", 6)),
                 pml or None, tuple(map(float, clip)) if clip else None)
         g.coordinates = coordinates_spec(d.get("coordinates"), g)
+        for z in m.get("refine", []) or []:
+            z = dict(z)
+            if z.get("shape") == "rectangle" and not (z.get("width") and z.get("height")):
+                raise ValueError("geometry.mesh.refine: a rectangle zone needs width and height")
+            if z.get("shape") == "circle" and not z.get("radius"):
+                raise ValueError("geometry.mesh.refine: a circle zone needs radius")
+            if z.get("shape") not in ("rectangle", "circle"):
+                raise ValueError("geometry.mesh.refine: shape must be rectangle or circle")
+            g.refine.append(z)
         return g
 
     def pml_transform(self):
@@ -422,6 +434,23 @@ def build_mesh(geom: Geometry, comm=None, verbose: bool = False, msh_file: str |
                     gmsh.model.mesh.field.setNumber(ft, "DistMin", 0.0)
                     gmsh.model.mesh.field.setNumber(ft, "DistMax", float(reg.edge_distance or 5 * reg.edge_mesh_size))
                     fields.append(ft)
+            for z in geom.refine:  # mesh-only zones (gmsh Box / Ball fields), material independent
+                cx, cy = (float(v) for v in z.get("center", (0.0, 0.0)))
+                size, tr = float(z["size"]), float(z.get("transition", 0.0))
+                if z["shape"] == "rectangle":
+                    fz = gmsh.model.mesh.field.add("Box")
+                    w, h = float(z["width"]), float(z["height"])
+                    for key, val in (("XMin", cx - w / 2), ("XMax", cx + w / 2), ("YMin", cy - h / 2),
+                                     ("YMax", cy + h / 2), ("ZMin", -1.0), ("ZMax", 1.0)):
+                        gmsh.model.mesh.field.setNumber(fz, key, val)
+                else:
+                    fz = gmsh.model.mesh.field.add("Ball")
+                    for key, val in (("XCenter", cx), ("YCenter", cy), ("ZCenter", 0.0), ("Radius", float(z["radius"]))):
+                        gmsh.model.mesh.field.setNumber(fz, key, val)
+                gmsh.model.mesh.field.setNumber(fz, "VIn", size)
+                gmsh.model.mesh.field.setNumber(fz, "VOut", geom.mesh_size)
+                gmsh.model.mesh.field.setNumber(fz, "Thickness", tr)
+                fields.append(fz)
             if fields:
                 fmin = gmsh.model.mesh.field.add("Min")
                 gmsh.model.mesh.field.setNumbers(fmin, "FieldsList", fields)
