@@ -1,0 +1,167 @@
+{
+ "uniform_q": {
+  "label": "silica rod, uniform Q_m = 1000 (Hermitian)",
+  "q_per_um": 9.538088010141786,
+  "num_acoustic_modes": 150,
+  "left_vectors": "conjugate (Hermitian problem)",
+  "gram_offdiagonal_max": 3.6498628039542743e-13,
+  "unpaired_modes": [],
+  "driven_points": 266,
+  "driven_seconds": 9.176353693008423,
+  "strongest_mode": {
+   "acoustic_mode": 28,
+   "frequency_GHz": 9.215997149189969,
+   "linewidth_MHz": 9.215994845191835,
+   "quality_factor": 1000.0002499999374,
+   "gain_peak_lorentzian_per_W_per_m": 29.306137606922004,
+   "gain_biorthogonal_per_W_per_m": [
+    29.30613028039302,
+    0.014653061476935413
+   ],
+   "residue_ratio": [
+    0.9999999999999998,
+    1.1451140557537654e-16
+   ],
+   "fano_asymmetry": 0.000499999875000177
+  },
+  "driven_peak": {
+   "frequency_GHz": 9.215997149189969,
+   "gain_per_W_per_m": 29.306376120704662
+  },
+  "modal_at_driven_peak_per_W_per_m": 29.306375344015372,
+  "lorentzian_at_driven_peak_per_W_per_m": 29.30636085761077,
+  "max_abs_difference_over_driven_peak": {
+   "modal": 6.145510725048994e-08,
+   "lorentzian": 0.0001576886132601127
+  }
+ },
+ "viscosity": {
+  "label": "silica rod, material viscosity (complex modes)",
+  "q_per_um": 9.5380880101418,
+  "num_acoustic_modes": 150,
+  "left_vectors": "z-mirror image (u_x, u_y, -u_z)",
+  "gram_offdiagonal_max": 1.7956879819622578e-08,
+  "unpaired_modes": [],
+  "driven_points": 311,
+  "driven_seconds": 12.325971841812134,
+  "strongest_mode": {
+   "acoustic_mode": 28,
+   "frequency_GHz": 9.215994926148515,
+   "linewidth_MHz": 10.6378956779745,
+   "quality_factor": 866.3362760014658,
+   "gain_peak_lorentzian_per_W_per_m": 25.389047237971273,
+   "gain_biorthogonal_per_W_per_m": [
+    25.389171302284623,
+    -0.00046246340064471487
+   ],
+   "residue_ratio": [
+    1.000004121341551,
+    -1.8213377896012168e-05
+   ],
+   "fano_asymmetry": -1.8214986032375957e-05
+  },
+  "driven_peak": {
+   "frequency_GHz": 9.215994926148515,
+   "gain_per_W_per_m": 25.389136112391693
+  },
+  "modal_at_driven_peak_per_W_per_m": 25.38913583914151,
+  "lorentzian_at_driven_peak_per_W_per_m": 25.38916414445521,
+  "max_abs_difference_over_driven_peak": {
+   "modal": 0.00011400074344510664,
+   "lorentzian": 0.00143599972257122
+  },
+  "lines": [
+   {
+    "acoustic_mode": 2,
+    "frequency_GHz": 5.380331033981264,
+    "linewidth_MHz": 1.9324949094520418,
+    "quality_factor": 2784.136391121108,
+    "gain_peak_biorthogonal_per_W_per_m": 0.06144095349231234
+   },
+   {
+    "acoustic_mode": 3,
+    "frequency_GHz": 5.472621203326307,
+    "linewidth_MHz": 1.6056789626580508,
+    "quality_factor": 3408.2903721552393,
+    "gain_peak_biorthogonal_per_W_per_m": 0.7376788304426731
+   },
+   {
+    "acoustic_mode": 4,
+    "frequency_GHz": 5.472624708878257,
+    "linewidth_MHz": 1.6056813128185834,
+    "quality_factor": 3408.287566819649,
+    "gain_peak_biorthogonal_per_W_per_m": 0.1915678991175052
+   },
+   {
+    "acoustic_mode": 21,
+    "frequency_GHz": 8.51074538992323,
+    "linewidth_MHz": 2.5853497972844384,
+    "quality_factor": 3291.9123860380637,
+    "gain_peak_biorthogonal_per_W_per_m": 9.472058950792515
+   },
+   {
+    "acoustic_mode": 28,
+    "frequency_GHz": 9.215997989018986,
+    "linewidth_MHz": 10.6378956779745,
+    "quality_factor": 866.3362760014658,
+    "gain_peak_biorthogonal_per_W_per_m": 25.389171302284623
+   },
+   {
+    "acoustic_mode": 39,
+    "frequency_GHz": 10.39219741887388,
+    "linewidth_MHz": 7.598109773503661,
+    "quality_factor": 1367.734605159779,
+    "gain_peak_biorthogonal_per_W_per_m": 0.33592943049750285
+   },
+   {
+    "acoustic_mode": 40,
+    "frequency_GHz": 10.392203941093861,
+    "linewidth_MHz": 7.598172257008493,
+    "quality_factor": 1367.7242160004748,
+    "gain_peak_biorthogonal_per_W_per_m": 0.22614786983328894
+   },
+   {
+    "acoustic_mode": 45,
+    "frequency_GHz": 10.9559975670755,
+    "linewidth_MHz": 8.285990208642419,
+    "quality_factor": 1322.231456499148,
+    "gain_peak_biorthogonal_per_W_per_m": 13.38256412131434
+   },
+   {
+    "acoustic_mode": 46,
+    "frequency_GHz": 11.114326971518958,
+    "linewidth_MHz": 6.414689184881815,
+    "quality_factor": 1732.6367401651878,
+    "gain_peak_biorthogonal_per_W_per_m": 0.07880558721170967
+   },
+   {
+    "acoustic_mode": 59,
+    "frequency_GHz": 12.243629948800693,
+    "linewidth_MHz": 10.479286093912725,
+    "quality_factor": 1168.364605481883,
+    "gain_peak_biorthogonal_per_W_per_m": 0.2248452948283263
+   },
+   {
+    "acoustic_mode": 60,
+    "frequency_GHz": 12.243659580584248,
+    "linewidth_MHz": 10.479717964126754,
+    "quality_factor": 1168.319284580969,
+    "gain_peak_biorthogonal_per_W_per_m": 0.15780344489110346
+   },
+   {
+    "acoustic_mode": 65,
+    "frequency_GHz": 12.623428372908487,
+    "linewidth_MHz": 13.844518784280833,
+    "quality_factor": 911.7995947070383,
+    "gain_peak_biorthogonal_per_W_per_m": 2.3523710037063132
+   },
+   {
+    "acoustic_mode": 122,
+    "frequency_GHz": 16.783724604047517,
+    "linewidth_MHz": 16.150215641629618,
+    "quality_factor": 1039.2263150635201,
+    "gain_peak_biorthogonal_per_W_per_m": 0.186082219816222
+   }
+  ]
+ }
+}

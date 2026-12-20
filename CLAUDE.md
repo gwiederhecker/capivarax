@@ -94,9 +94,13 @@ A = sim.matrices(1.55)                     # scipy CSR K0, K1, K2, M; T = K0 + b
 A.reduced(); A.residual(modes[0])          # free dofs only; check against the solver
 ac = sim.acoustic(); ac.solve(q)           # elastic modes on the same mesh (AcousticMode)
 b = m.brillouin(); r = b.run(num_acoustic=40)   # couplings, b.spectrum(f, r["couplings"]), b.maps(...)
+b.modal_spectrum(f, r); b.driven(f, r)          # lossy/leaky acoustics: left/right modal sum, driven problem
 res = api.sweep(fn, width=[...], wl=[...])      # fn(**point) -> dict of numbers; res.grid/plot/save
 api.mesh_convergence(m, [2, 1, 0.5], lambda s: {"neff": s.solve(1.55, 1)[0].neff.real})
 ```
+* Brillouin loss: `brillouin.mechanical_q` (uniform), `viscosity: true` (material eta), `m.pml(...)` (acoustic
+  problem only: leaky elastic modes). Compare `b.spectrum` / `b.modal_spectrum` / `b.driven` (`docs/brillouin.md`,
+  `validation/brillouin_left_right/`).
 * Sweeps: put geometry parameters first and cache the simulation per geometry with
   `functools.lru_cache(maxsize=1)`, so wavelength/material points reuse the mesh. `sim.set_material`
   and `sim.set_orientation` change a live problem without remeshing; geometry needs a new `m.optical()`.

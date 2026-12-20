@@ -1,0 +1,22 @@
+name: x-cut LiNbO3 ridge on silica, 30 deg from crystal Y
+physics: brillouin
+materials:
+  define: {LN: {crystal_class: trigonal_3m, optical: {type: uniaxial, ordinary: {model: formula, formula: 2, coefficients: [0.0, 2.6734, 0.01764, 1.229, 0.05914, 12.614, 474.6], wavelength_range: [0.4, 5.0]}, extraordinary: {model: formula, formula: 2, coefficients: [0.0, 2.9804, 0.02047, 0.5981, 0.0666, 8.9543, 416.08], wavelength_range: [0.4, 5.0]}}, acoustic: {density: 4650.0, stiffness_voigt: [[199200000000.0, 54700000000.0, 70000000000.0, 7900000000.0, 0.0, 0.0], [54700000000.0, 199200000000.0, 70000000000.0, -7900000000.0, 0.0, 0.0], [70000000000.0, 70000000000.0, 240000000000.0, 0.0, 0.0, 0.0], [7900000000.0, -7900000000.0, 0.0, 59900000000.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 59900000000.0, 7900000000.0], [0.0, 0.0, 0.0, 0.0, 7900000000.0, 72250000000.0]], photoelastic_voigt: [[-0.021, 0.06, 0.172, -0.052, 0.0, 0.0], [0.06, -0.021, 0.172, 0.052, 0.0, 0.0], [0.141, 0.141, 0.118, 0.0, 0.0, 0.0], [-0.109, 0.109, 0.0, 0.121, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.121, -0.109], [0.0, 0.0, 0.0, 0.0, -0.052, -0.0405]], viscosity_voigt: [[0.0006547, 0.0002275, 0.0003377, 0.0001765, 0.0, 0.0], [0.0002275, 0.0006547, 0.0003377, -0.0001765, 0.0, 0.0], [0.0003377, 0.0003377, 0.0003377, 0.0, 0.0, 0.0], [0.0001765, -0.0001765, 0.0, 0.0001765, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0001765, 0.0001765], [0.0, 0.0, 0.0, 0.0, 0.0001765, 0.0002136]]}}, Silica: {crystal_class: isotropic, optical: {type: isotropic, n: {model: formula, formula: 1, coefficients: [0.0, 0.6961663, 0.0684043, 0.4079426, 0.1162414, 0.8974794, 9.896161], wavelength_range: [0.21, 6.7]}}, acoustic: {density: 2203.0, stiffness_voigt: [[78000000000.0, 16000000000.0, 16000000000.0, 0.0, 0.0, 0.0], [16000000000.0, 78000000000.0, 16000000000.0, 0.0, 0.0, 0.0], [16000000000.0, 16000000000.0, 78000000000.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 31000000000.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 31000000000.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 31000000000.0]], photoelastic_voigt: [[0.12, 0.27, 0.27, 0.0, 0.0, 0.0], [0.27, 0.12, 0.27, 0.0, 0.0, 0.0], [0.27, 0.27, 0.12, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, -0.073, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, -0.073, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, -0.073]], viscosity_voigt: [[0.0016, 0.00129, 0.00129, 0.0, 0.0, 0.0], [0.00129, 0.0016, 0.00129, 0.0, 0.0, 0.0], [0.00129, 0.00129, 0.0016, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.00016, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.00016, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.00016]]}}}
+geometry:
+  domain: {shape: rectangle, center: [0.0, -0.6], width: 7.0, height: 3.8, material: Air}
+  regions:
+    - {name: substrate, shape: rectangle, center: [0.0, -1.25], width: 7.0, height: 2.5, material: Silica, mesh_size: 0.07}
+    - {name: slab, shape: rectangle, center: [0.0, 0.1], width: 7.0, height: 0.2, material: LN, orientation: [{lab_axes: {y: X, z: Y}}, {axis_angle: {axis: y, angle_deg: -30}}], mesh_size: 0.05}
+    - {name: ridge, shape: trapezoid, center: [0.0, 0.4], bottom_width: 1.29117618741, top_width: 1.0, height: 0.4, material: LN, orientation: [{lab_axes: {y: X, z: Y}}, {axis_angle: {axis: y, angle_deg: -30}}], mesh_size: 0.05}
+  pml: {thickness: 1.0, sides: [left, right, bottom], order: 2, reflection: 1.0e-08}
+  mesh: {size: 0.25}
+wavelength: 1.55
+solver: {num_modes: 2, element: {family: N1curl, degree: 2}}
+acoustic_solver: {num_modes: 60, element: {degree: 2}, frequency_target_GHz: 9.0}
+brillouin:
+  scattering: backward
+  pump_mode: 0
+  stokes_mode: 0
+  mechanical_q: null
+  viscosity: true
+  driven: true

@@ -195,6 +195,12 @@ class ElasticModeSolver:
         self.V = fem.functionspace(msh, el)
         self.C_fn = fem.Function(fem.functionspace(msh, ("DG", 0, (6, 6))), name="C")
         self.rho_fn = fem.Function(fem.functionspace(msh, ("DG", 0)), name="rho")
+        #: viscosity tensor eta (6x6 Voigt, lab frame), scaled: eta * omega_scale / c_ref (dimensionless)
+        self.eta_fn = fem.Function(fem.functionspace(msh, ("DG", 0, (6, 6))), name="eta")
+        #: complex coefficient ``a`` of the viscous blocks in the eigenproblem, ``[K(q) + a V(q)] u =
+        #: lambda M u``; ``a = -i Omega_v / omega_scale`` is the Kelvin-Voigt stiffness ``C - i Omega_v
+        #: eta`` at the fixed frequency ``Omega_v`` (0: lossless material; set by set_viscous_frequency)
+        self.viscous_coefficient: complex = 0.0
         self._x = ufl.SpatialCoordinate(msh)
         self.pml = bundle.geometry.pml_transform()
         md = None
@@ -210,6 +216,7 @@ class ElasticModeSolver:
 
         u, v = ufl.TrialFunction(self.V), ufl.TestFunction(self.V)
         C, rho, dx = self.C_fn, self.rho_fn, self.dx
+        eta = self.eta_fn
         # cylindrical: real radius (post-processing weight) and radius in the operator (stretched by a PML)
         self.r_weight = 1.0 if self.cyl is None else self.cyl.radius(self._x)
         if self.pml is None:
@@ -237,8 +244,17 @@ class ElasticModeSolver:
             "M": w * rho * ufl.inner(u, v) * dx,
         }
         self._forms = {k: fem.form(f) for k, f in forms.items()}
+        # viscous blocks: the same forms with eta in the place of C (assembled on demand)
+        vforms = {
+            "V0": w * ufl.inner(eta * Stu, Stv) * dx,
+            "V1": w * (1j * ufl.inner(eta * Szu, Stv) - 1j * ufl.inner(eta * Stu, Szv)) * dx,
+            "V2": w * ufl.inner(eta * Szu, Szv) * dx,
+        }
+        self._vforms = {k: fem.form(f) for k, f in vforms.items()}
         self.bcs = self._make_bcs()
         self.mats: dict[str, PETSc.Mat] = {}
+        self.vmats: dict[str, PETSc.Mat] = {}
+        self._last_target_GHz: float | None = None
 
     # ------------------------------------------------------------------ setup
     def region_rotation(self, region) -> np.ndarray:
@@ -253,6 +269,16 @@ class ElasticModeSolver:
 
     def region_density(self, region) -> float:
         return float(self.lib[region.material].density)
+
+    def region_viscosity(self, region) -> np.ndarray | None:
+        """Lab-frame 6x6 Voigt viscosity ``eta`` (Pa s; ``sigma = C : S + eta : dS/dt``), or ``None``
+        when the material has none (``materials.acoustic.viscosity_voigt``)."""
+        m = self.lib[region.material]
+        if m.viscosity is None:
+            return None
+        from .rotations import rotate_voigt_stiffness
+
+        return np.asarray(rotate_voigt_stiffness(np.asarray(m.viscosity, float), self.region_rotation(region)), float)
 
     @property
     def q_scale(self) -> float:
@@ -290,6 +316,56 @@ class ElasticModeSolver:
             raise RuntimeError("some solid cells have no stiffness")
         self.C_fn.x.scatter_forward()
         self.rho_fn.x.scatter_forward()
+        e_arr = self.eta_fn.x.array.reshape(-1, 36)
+        e_arr[:] = 0.0
+        ed = self.eta_fn.function_space.dofmap
+        ws = float(np.sqrt(self.c_ref / self.rho_ref) / UM)
+        #: solid regions with / without a viscosity tensor
+        self.viscous_regions, self.inviscid_regions = [], []
+        for r in self.solid_regions:
+            eta = self.region_viscosity(r)
+            if eta is None or not np.abs(eta).max() > 0:
+                self.inviscid_regions.append(r.name)
+                continue
+            if np.abs(eta - eta.T).max() > 1e-9 * np.abs(eta).max():
+                raise ValueError(f"region {r.name!r}: viscosity is not symmetric")
+            self.viscous_regions.append(r.name)
+            cells = ct.find(r.tag)
+            if cells.size:
+                e_arr[ed.list[cells, 0]] = (eta * ws / self.c_ref).reshape(36)
+        self.eta_fn.x.scatter_forward()
+
+    # -------------------------------------------------------------- material loss
+    def set_viscous_frequency(self, frequency_GHz: float | None, loss_tangent: float = 0.0) -> complex:
+        """Put the material viscosity into the eigenproblem at the fixed frequency ``frequency_GHz``:
+        ``C -> C - i Omega_v eta`` (``None`` or 0: lossless materials).  With a uniform loss tangent
+        ``d`` (``C -> (1 - i d) C``, applied by the caller as ``lambda -> (1 - i d) lambda``) the
+        coefficient is divided by ``1 - i d`` so that the modes are those of
+        ``(1 - i d) K - i Omega_v V``.  Returns the coefficient of the viscous blocks."""
+        if not frequency_GHz:
+            self.viscous_coefficient = 0.0
+        else:
+            self.viscous_coefficient = -1j * (2 * np.pi * float(frequency_GHz) * 1e9 / self.omega_scale) / (1 - 1j * loss_tangent)
+        return self.viscous_coefficient
+
+    @property
+    def nonhermitian(self) -> bool:
+        """The fixed-q eigenproblem is not Hermitian (PML or viscous materials): left and right
+        eigenvectors differ and the eigenfrequencies are complex."""
+        return self.pml is not None or self.viscous_coefficient != 0
+
+    def assemble_viscous(self) -> dict[str, PETSc.Mat]:
+        """Viscous blocks ``V0, V1, V2`` (as ``K0, K1, K2`` with ``eta omega_scale / c_ref`` for ``C``;
+        constrained rows and columns zero)."""
+        for A in self.vmats.values():
+            A.destroy()
+        mats = {}
+        for k, f in self._vforms.items():
+            A = assemble_matrix(f, bcs=self.bcs, diag=0.0)
+            A.assemble()
+            mats[k] = A
+        self.vmats = mats
+        return mats
 
     # -------------------------------------------------------------- PML
     def _cells_in_pml(self) -> np.ndarray:
@@ -506,6 +582,7 @@ class ElasticModeSolver:
             sigma = -((1e-2 * om_ref / ws) ** 2)
         else:
             sigma = (2 * np.pi * ft * 1e9 / ws) ** 2
+        self._last_target_GHz = ft
         if self.pml is not None:
             self.set_pml(qp, self._target_omega(qp, ft))
         lam_ref = (self.shear_velocity_min() / UM * max(abs(qp), 1.0) / ws) ** 2
@@ -513,7 +590,8 @@ class ElasticModeSolver:
         A, m = self._operator(q, big)
         eps = SLEPc.EPS().create(self.mesh.comm)
         eps.setOperators(A, m["M"])
-        eps.setProblemType(SLEPc.EPS.ProblemType.GHEP if self.pml is None else SLEPc.EPS.ProblemType.GNHEP)
+        herm = not self.nonhermitian
+        eps.setProblemType(SLEPc.EPS.ProblemType.GHEP if herm else SLEPc.EPS.ProblemType.GNHEP)
         eps.setType(SLEPc.EPS.Type.KRYLOVSCHUR)
         eps.setDimensions(nev=num_modes, ncv=self.settings.ncv or max(2 * num_modes + 10, 24))
         eps.setTolerances(tol=self.settings.tol, max_it=self.settings.max_it)
@@ -535,7 +613,7 @@ class ElasticModeSolver:
             u.x.scatter_forward()
             if abs(lam) > 0.5 * big:
                 continue  # constrained-row eigenvalue
-            if self.pml is None:
+            if herm:
                 lam = lam.real
                 om = complex(np.sqrt(max(lam, 0.0)) * ws)
             else:
@@ -560,6 +638,11 @@ class ElasticModeSolver:
         A = m["K0"].copy()
         A.axpy(q, m["K1"])
         A.axpy(q * q, m["K2"])
+        a = self.viscous_coefficient
+        if a != 0:
+            v = self.assemble_viscous()
+            for c, k in ((1.0, "V0"), (q, "V1"), (q * q, "V2")):
+                A.axpy(a * c, v[k])
         return A, m
 
     def track(self, q_values, num_modes: int = 8) -> list[list[ElasticMode]]:
@@ -598,7 +681,64 @@ class ElasticModeSolver:
             C = self.region_stiffness(r)
             if np.abs(C[np.ix_(odd, even)]).max() > 1e-9 * np.abs(C).max():
                 return False
+            eta = self.region_viscosity(r) if self.viscous_coefficient != 0 else None
+            if eta is not None and np.abs(eta[np.ix_(odd, even)]).max() > 1e-9 * np.abs(eta).max():
+                return False
         return True
+
+    def left_vectors(self, modes: list[ElasticMode]) -> tuple[list[np.ndarray | None], str]:
+        """Left eigenvectors ``y_m`` (``y^T [K(q) + a V(q)] = lambda y^T M``) of a set of modes of one
+        ``q``, as dof arrays, and how they were obtained.
+
+        ``K(q)^T = K(-q)`` for a symmetric (possibly complex: PML, viscosity) stiffness, so the left
+        eigenvector is the mode of the same eigenvalue travelling the other way (Treyssede and
+        Laguerre, J. Acoust. Soc. Am. 133, 3827 (2013), Eq. 26, here at fixed wavenumber):
+
+        * Hermitian problem: ``y = conj(u)``;
+        * every medium z-mirror symmetric: ``y = (u_x, u_y, -u_z)``;
+        * otherwise: the modes at ``-q`` are solved (one more eigenproblem) and paired by eigenvalue;
+          a mode without a partner gets ``None``.
+
+        Inside a degenerate cluster the returned vectors span the left subspace but are not
+        bi-orthogonal one to one: use the inverse of the Gram matrix ``y_n^T M u_m`` (as
+        :meth:`capivarax.brillouin.BrillouinCoupling.modal_analysis` does)."""
+        if not modes:
+            return [], "none"
+        if all("_left" in md.data for md in modes):  # cached by an earlier call
+            return [md.data["_left"] for md in modes], modes[0].data.get("_left_how", "cached")
+        out, how = self._left_vectors(modes)
+        for md, y in zip(modes, out):
+            md.data["_left"] = y
+            md.data["_left_how"] = how
+        return out, how
+
+    def _left_vectors(self, modes: list[ElasticMode]) -> tuple[list[np.ndarray | None], str]:
+        if not self.nonhermitian:
+            return [np.conj(md.u.x.array) for md in modes], "conjugate (Hermitian problem)"
+        if self._z_mirror_symmetric():
+            out = []
+            for md in modes:
+                y = md.u.x.array.copy()
+                y[2::3] *= -1
+                out.append(y)
+            return out, "z-mirror image (u_x, u_y, -u_z)"
+        q = modes[0].q
+        lams = np.array([complex(md.data["eigenvalue_scaled"]) for md in modes])
+        other = self.solve_wavenumber(-q, len(modes) + 6, self._last_target_GHz)
+        lo = np.array([complex(md.data["eigenvalue_scaled"]) for md in other])
+        out: list[np.ndarray | None] = [None] * len(modes)
+        free = np.ones(len(other), bool)
+        scale = max(float(np.abs(lams).max()), 1e-300)
+        # greedy one-to-one pairing, closest eigenvalues first
+        d = np.abs(lams[:, None] - lo[None, :]) if len(other) else np.zeros((len(modes), 0))
+        for flat in np.argsort(d, axis=None):
+            i, j = divmod(int(flat), d.shape[1])
+            if out[i] is not None or not free[j] or d[i, j] > 1e-6 * scale:
+                continue
+            out[i] = other[j].u.x.array.copy()
+            free[j] = False
+        # the -q solve reassembled the blocks for -q's axis order / PML: restore this q
+        return out, "modes at -q paired by eigenvalue"
 
     def _left_vector(self, md: ElasticMode):
         """Left eigenvector ``y`` (``y^T A = lambda y^T M``) of a PML mode.
@@ -606,6 +746,10 @@ class ElasticModeSolver:
         ``K(q)^T = K(-q)``; with z-mirror symmetry ``K(-q) = P K(q) P`` (``P u = (u_x, u_y, -u_z)``),
         so ``y = P u``.  Otherwise ``y`` is the right eigenvector at ``-q`` with the same eigenvalue
         (one extra shift-and-invert solve)."""
+        if md.data.get("_left") is not None:  # from left_vectors()
+            y = md.u.x.petsc_vec.copy()
+            y.array[:] = md.data["_left"]
+            return y
         if self._z_mirror_symmetric():
             y = md.u.x.petsc_vec.copy()
             y.array[2::3] *= -1
@@ -650,7 +794,7 @@ class ElasticModeSolver:
     def dlambda_dq(self, md: ElasticMode) -> complex:
         """d lambda / d q (scaled units) by Hellmann-Feynman (left vector when non-Hermitian)."""
         m = self.mats or self.assemble()
-        if self.pml is None:
+        if not self.nonhermitian:
             num = self._quad(m["K1"], md.u) + 2 * md.q * self._quad(m["K2"], md.u)
             return complex((num / self._quad(m["M"], md.u)).real)
         y = self._left_vector(md)
@@ -658,6 +802,10 @@ class ElasticModeSolver:
             return complex("nan")
         x = md.u.x.petsc_vec
         num = self._bilinear(m["K1"], y, x) + 2 * md.q * self._bilinear(m["K2"], y, x)
+        a = self.viscous_coefficient
+        if a != 0:
+            v = self.vmats or self.assemble_viscous()
+            num += a * (self._bilinear(v["V1"], y, x) + 2 * md.q * self._bilinear(v["V2"], y, x))
         return num / self._bilinear(m["M"], y, x)
 
     def group_velocity(self, md: ElasticMode) -> float:
@@ -713,9 +861,10 @@ class ElasticModeSolver:
             "energy_fraction": frac,
             "residual": md.residual,
         }
-        if self.pml is not None:
+        if self.nonhermitian:
             alltot = self._scalar(self.rho_fn * ufl.inner(u, u) * dx).real
-            out["pml_energy_fraction"] = 1 - tot / alltot if alltot else float("nan")
+            if self.pml is not None:
+                out["pml_energy_fraction"] = 1 - tot / alltot if alltot else float("nan")
             wi = md.omega_imag
             out["frequency_imag_GHz"] = wi / (2 * np.pi) / 1e9
             out["quality_factor"] = md.omega / (-2 * wi) if wi < 0 else float("inf")

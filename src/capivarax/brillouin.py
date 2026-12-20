@@ -50,6 +50,18 @@ field normalisation; the gain is independent of it), the effective linear mass d
 In the bulk plane-wave limit this gives ``g_B / A`` with the textbook backward gain ``g_B =
 omega^2 n^7 p12^2 / (c^3 rho V Gamma)`` (checked in ``tests/test_brillouin.py``).
 
+Acoustic loss (:meth:`BrillouinCoupling.set_loss`): a uniform loss tangent ``1/Q_m``, the materials'
+viscosity tensors (``C - i Omega eta``) and, with ``geometry.pml``, radiation (the PML acts on the
+acoustic problem only).  With viscosity or a PML the elastic operator is not Hermitian and the
+energy-normalised formula above is only an estimate.  Two exact routes are provided (``docs/brillouin.md``):
+
+* :meth:`BrillouinCoupling.modal_analysis`: left/right (bi-orthogonal) expansion, ``G(Omega) = (2 omega /
+  (P_p P_s)) Im sum_m R_m / (Omega_m^2 - Omega^2)`` with the complex residue ``R_m = conj(a_m) a~_m / (y_m^T
+  M u_m)``, ``y_m`` the left eigenvector (the mode at ``-q``; Treyssede and Laguerre, J. Acoust. Soc.
+  Am. 133, 3827 (2013), Eqs. 26-29 at fixed wavenumber) and no conjugate in the norm;
+* :meth:`BrillouinCoupling.driven_spectrum`: the driven problem ``[K(q) - Omega^2 M] u = f_opt`` solved at
+  every frequency, ``G = 2 omega Im<f_opt, u> / (P_p P_s)`` (no modes at all: the reference).
+
 Every per-component number is reported: the photoelastic and roto-optic integrals split by
 ``(i, j)`` (``E_s,i^* dEps_ij E_p,j``), the moving-boundary integral split by ``(a, b)`` in the
 local interface frame ``(n, t, z)``.  They are normalised as ``int f dA`` above (N/(W m)), so
@@ -69,7 +81,7 @@ from dolfinx.mesh import meshtags
 from .elastic import ElasticMode, ElasticModeSolver
 from .solver import Mode, OpticalModeSolver
 
-__all__ = ["BrillouinCoupling", "phase_matching_wavenumber", "lorentzian", "gain_spectrum",
+__all__ = ["BrillouinCoupling", "phase_matching_wavenumber", "lorentzian", "gain_spectrum", "modal_gain_spectrum",
            "photoelastic_lab", "COMPONENTS", "MB_COMPONENTS"]
 
 EPS0 = 8.8541878128e-12
@@ -117,14 +129,31 @@ def lorentzian(f_GHz, f0_GHz: float, Q_m: float) -> np.ndarray:
 
 
 def gain_spectrum(f_GHz, couplings: list[dict[str, Any]], Q_m: float | dict | None = None) -> np.ndarray:
-    """Total gain ``G(f)`` (1/(W m)): sum over acoustic modes of ``G_m L_m(f)``.  ``Q_m`` overrides
-    each record's ``mechanical_q``."""
+    """Total gain ``G(f)`` (1/(W m)): sum over acoustic modes of ``G_m L_m(f)`` (energy-normalised
+    overlaps and Lorentzian lines; :func:`modal_gain_spectrum` is the left/right form for lossy and
+    leaky modes).  ``Q_m`` overrides each record's ``mechanical_q``."""
     f = np.asarray(f_GHz, float)
     G = np.zeros_like(f)
     for c in couplings:
         q = c["mechanical_q"] if Q_m is None else float(Q_m)
+        if q is None or not np.isfinite(q):
+            continue  # lossless mode: no line
         G += c["gain_over_Qm_per_W_per_m"] * q * lorentzian(f, c["frequency_GHz"], q)
     return G
+
+
+def modal_gain_spectrum(f_GHz, analysis: dict[str, Any], modes=None) -> np.ndarray:
+    """Gain ``G(f)`` (1/(W m)) from a left/right modal analysis
+    (:meth:`BrillouinCoupling.modal_analysis`): ``prefactor * Im sum_m R_m / (lambda_m(nu) - nu^2)``
+    with complex residues, so overlapping and leaky lines interfere as in the driven problem.
+    ``modes``: positions (in the analysis arrays) of the modes to keep (default all)."""
+    f = np.atleast_1d(np.asarray(f_GHz, float))
+    nu = 2 * np.pi * f * 1e9 / analysis["omega_scale"]
+    lam, g, R = (np.asarray(analysis[k]) for k in ("lambda", "g", "residue"))
+    if modes is not None:
+        lam, g, R = lam[list(modes)], g[list(modes)], R[list(modes)]
+    den = lam[None, :] - 1j * (nu[:, None] - analysis["nu_v"]) * g[None, :] - (nu * nu)[:, None]
+    return analysis["prefactor"] * np.imag((R[None, :] / den).sum(axis=1))
 
 
 @dataclass
@@ -146,8 +175,8 @@ class BrillouinCoupling:
         if not optical.transform.is_identity() or optical.cyl is not None:
             raise ValueError("Brillouin coupling supports straight Cartesian waveguides without PML, twist or "
                              "coordinate transform for now")
-        if elastic.pml is not None or elastic.cyl is not None:
-            raise ValueError("Brillouin coupling: the acoustic problem must have no PML and Cartesian coordinates")
+        if elastic.cyl is not None:
+            raise ValueError("Brillouin coupling: the acoustic problem must be in Cartesian coordinates")
         self.opt, self.ela = optical, elastic
         msh = optical.mesh
         self.mesh = msh
@@ -169,6 +198,13 @@ class BrillouinCoupling:
         self._wl = None
         self._mats: _Mats | None = None
         self._forms = None
+        self._force_form = None
+        self._dg2cg = None
+        self.force_fraction_in_pml = 0.0
+        #: uniform loss tangent 1/Q_m (``C -> (1 - i/Q_m) C``) and material viscosity (see set_loss)
+        self.loss_tangent = 0.0
+        self.viscosity = False
+        self.viscosity_frequency_GHz: float | None = None
 
     # ------------------------------------------------------------------ materials
     def _fill(self, wl: float) -> _Mats:
@@ -229,11 +265,27 @@ class BrillouinCoupling:
         dx = ufl.Measure("dx", domain=msh, metadata=md)
         dS = ufl.Measure("dS", domain=msh, subdomain_data=ftags, metadata=md)
         eps, P, sol = mats.eps, mats.p, mats.solid
+        self._dx, self._dS = dx, dS
+        vol, mb = self._integrands(ufl.conj(self.u))  # u^*, with d/dz -> -i q
+        f = {k: e * dx for k, e in vol.items()}
+        self._mb_integrands = mb
+        for k, e in mb.items():
+            f[k] = e * dS(1)
+        self._forms = {k: fem.form(v) for k, v in f.items()}
+        self._mb_cell_forms = None
+        self._force_form = None
+        return self._forms
+
+    def _integrands(self, w):
+        """Integrands of the coupling ``Q[w]`` (linear in ``w``, the conjugate displacement, with
+        ``d/dz -> -i q``): volume terms ``pe_<ij>``, ``ro_<ij>`` and interface terms ``mb_<ab>``."""
+        mats = self._mats
+        msh = self.mesh
+        eps, P, sol = mats.eps, mats.p, mats.solid
         etp, ezp = ufl.split(self.up)
         ets, ezs = ufl.split(self.us)
         Ep = ufl.as_vector((etp[0], etp[1], ezp))
         Es = ufl.as_vector((ets[0], ets[1], ezs))
-        w = ufl.conj(self.u)  # u^*, with d/dz -> -i q
         q = self.q
         G = ufl.as_matrix([[w[i].dx(0), w[i].dx(1), -1j * q * w[i]] for i in range(3)])  # G_ij = d_j w_i
         Sm = 0.5 * (G + G.T)
@@ -246,8 +298,8 @@ class BrillouinCoupling:
         f = {}
         for i in range(3):
             for j in range(3):
-                f[f"pe_{AXES[i]}{AXES[j]}"] = ufl.conj(Es[i]) * d_pe[i, j] * Ep[j] * dx
-                f[f"ro_{AXES[i]}{AXES[j]}"] = ufl.conj(Es[i]) * d_ro[i, j] * Ep[j] * dx
+                f[f"pe_{AXES[i]}{AXES[j]}"] = ufl.conj(Es[i]) * d_pe[i, j] * Ep[j]
+                f[f"ro_{AXES[i]}{AXES[j]}"] = ufl.conj(Es[i]) * d_ro[i, j] * Ep[j]
         # moving boundary on interior interface facets
         nn = ufl.FacetNormal(msh)("+")
         n3 = ufl.as_vector((nn[0], nn[1], 0))
@@ -286,16 +338,11 @@ class BrillouinCoupling:
         s_p, s_m = sol("+"), sol("-")
         uf = (s_p * w("+") + s_m * w("-")) / (s_p + s_m)
         un = ufl.dot(uf, n3)
-        self._mb_integrands = {}
+        mb = {}
         for a in range(3):
             for b in range(3):
-                key = f"mb_{MB_AXES[a]}{MB_AXES[b]}"
-                self._mb_integrands[key] = un * ufl.conj(Fs[a]) * dtau[a, b] * Fp[b]
-                f[key] = self._mb_integrands[key] * dS(1)
-        self._forms = {k: fem.form(v) for k, v in f.items()}
-        self._dS = dS
-        self._mb_cell_forms = None
-        return self._forms
+                mb[f"mb_{MB_AXES[a]}{MB_AXES[b]}"] = un * ufl.conj(Fs[a]) * dtau[a, b] * Fp[b]
+        return f, mb
 
     # ------------------------------------------------------------------ helpers
     def _scalar(self, form) -> complex:
@@ -323,7 +370,7 @@ class BrillouinCoupling:
     def _rho_u2(self, md: ElasticMode) -> float:
         """``int rho |u|^2 dA`` in kg/m * (u units)^2 (u numbers in m, lengths um)."""
         e = self.ela
-        v = e._scalar(e.rho_fn * ufl.inner(md.u, md.u) * e.dx).real
+        v = e._scalar(e.w_phys * e.rho_fn * ufl.inner(md.u, md.u) * e.dx).real  # physical region (PML excluded)
         return v * e.rho_ref * 1e-12
 
     # ------------------------------------------------------------------ main entry
@@ -334,17 +381,8 @@ class BrillouinCoupling:
         ``stokes`` must already be the field travelling in the Stokes direction (for backward SBS,
         a backward mode: ``Re beta_s < 0``)."""
         wl = pump.wavelength
-        if self._forms is None or self._wl != wl:
-            self._build_forms(wl)
         q = float(md.q)
-        q_pm = float(np.real(pump.beta) - np.real(stokes.beta))
-        if abs(q - q_pm) > 1e-6 * max(abs(q_pm), 1.0):
-            raise ValueError(f"acoustic wavenumber {q} 1/um does not phase-match beta_p - beta_s = {q_pm} 1/um")
-        self.up.x.array[:] = pump.u.x.array
-        self.us.x.array[:] = stokes.u.x.array
-        self.up.x.scatter_forward()
-        self.us.x.scatter_forward()
-        self.q.value = np.complex128(q)
+        self._set_optical(pump, stokes, q)
         self.set_displacement(md)
         I = {k: self._scalar(f) for k, f in self._forms.items()}  # um^2 * (V/m)^2 (field units)
         self.last_integrals = I
@@ -385,7 +423,7 @@ class BrillouinCoupling:
             "family": md.data.get("family"),
             "effective_mass_kg_per_m": m_eff,
             "max_displacement_note": "max |u| over the displacement nodes (Lagrange dofs)",
-            "mechanical_q": float(mechanical_q),
+            "mechanical_q": float(mechanical_q) if np.isfinite(mechanical_q) else None,
             "linewidth_MHz": md.frequency_GHz * 1e3 / float(mechanical_q),
             "overlap_N_per_W_per_m": {
                 "photoelastic": c2(pe * ph), "roto_optic": c2(ro * ph), "moving_boundary": c2(mb * ph),
@@ -396,7 +434,7 @@ class BrillouinCoupling:
             "moving_boundary_components_N_per_W_per_m": {c: c2(Fr[f"mb_{c}"]) for c in MB_COMPONENTS},
             "Q_SBS_J_per_m": c2(Qtot * ph),
             "gain_over_Qm_per_W_per_m": float(G_over_Q),
-            "gain_peak_per_W_per_m": float(G_over_Q * mechanical_q),
+            "gain_peak_per_W_per_m": float(G_over_Q * mechanical_q) if np.isfinite(mechanical_q) else None,
             "gain_check_wolff_over_Qm": float(G_wolff),
             "phase": c2(ph),
             "power_pump_W": Pp, "power_stokes_W": Ps,
@@ -405,6 +443,351 @@ class BrillouinCoupling:
             out["regions_without_photoelastic_data"] = list(self._mats.regions_without_p)
         self._last = {"norm": norm * ph, "phase": ph, "umax_um": umax / UM}
         return out
+
+
+    # ------------------------------------------------------------------ loss, force, driven response
+    def _set_optical(self, pump: Mode, stokes: Mode, q: float) -> None:
+        wl = pump.wavelength
+        if self._forms is None or self._wl != wl:
+            self._build_forms(wl)
+        q_pm = float(np.real(pump.beta) - np.real(stokes.beta))
+        if abs(q - q_pm) > 1e-6 * max(abs(q_pm), 1.0):
+            raise ValueError(f"acoustic wavenumber {q} 1/um does not phase-match beta_p - beta_s = {q_pm} 1/um")
+        self.up.x.array[:] = pump.u.x.array
+        self.us.x.array[:] = stokes.u.x.array
+        self.up.x.scatter_forward()
+        self.us.x.scatter_forward()
+        self.q.value = np.complex128(q)
+
+    def set_loss(self, mechanical_q: float | None = None, viscosity: bool = False,
+                 viscosity_frequency_GHz: float | None = None) -> None:
+        """Material loss of the acoustic problem; call it **before** solving the acoustic modes.
+
+        * ``mechanical_q``: uniform loss tangent, ``C -> (1 - i/Q_m) C`` in every solid.  The modes do
+          not change and every eigenvalue becomes ``(1 - i/Q_m) Omega_m^2`` (linewidth ``Omega_m/Q_m``),
+          so it is applied analytically.  ``None``: no uniform loss.
+        * ``viscosity``: the materials' viscosity tensors, ``C -> C - i Omega eta`` (Kelvin-Voigt).  The
+          driven problem uses the drive frequency; the modal eigenproblem uses the fixed
+          ``viscosity_frequency_GHz`` (default ``acoustic_solver.frequency_target_GHz``) and the
+          modal spectrum corrects each eigenvalue to first order in ``Omega - Omega_v``.
+
+        A PML adds the radiation loss by itself."""
+        self.loss_tangent = 0.0 if not mechanical_q or not np.isfinite(mechanical_q) else 1.0 / float(mechanical_q)
+        self.viscosity = bool(viscosity)
+        fv = None
+        if self.viscosity:
+            if not self.ela.viscous_regions:
+                raise ValueError("brillouin.viscosity: no solid material has a viscosity tensor "
+                                 "(materials.acoustic.viscosity_voigt)")
+            fv = viscosity_frequency_GHz or self.ela.settings.frequency_target_GHz
+            if not fv:
+                raise ValueError("brillouin.viscosity needs brillouin.viscosity_frequency_GHz or "
+                                 "acoustic_solver.frequency_target_GHz (where the modes evaluate Omega eta)")
+        self.viscosity_frequency_GHz = None if fv is None else float(fv)
+        self.ela.set_viscous_frequency(self.viscosity_frequency_GHz, self.loss_tangent)
+
+    def _cell_dof_map(self):
+        """Per shared triangle: nodes of the DG displacement space on the optical mesh and the matching
+        nodes of the elastic (continuous) space, paired by position."""
+        if self._dg2cg is None:
+            e = self.ela
+            dg = self.U.dofmap.list[self._par_cells]
+            cg = e.V.dofmap.list[self._sub_cells]
+            xu = self.U.tabulate_dof_coordinates()[:, :2]
+            xv = e.V.tabulate_dof_coordinates()[:, :2]
+            d = np.linalg.norm(xu[dg][:, :, None, :] - xv[cg][:, None, :, :], axis=3)  # (cells, dg node, cg node)
+            perm = d.argmin(axis=2)
+            h = float(np.ptp(xv[:, 0]) + np.ptp(xv[:, 1]))
+            if dg.size and np.take_along_axis(d, perm[:, :, None], axis=2).max() > 1e-9 * max(h, 1.0):
+                raise RuntimeError("Brillouin: optical and elastic nodes of a shared triangle do not coincide")
+            self._dg2cg = (dg.ravel(), np.take_along_axis(cg, perm, axis=1).ravel())
+        return self._dg2cg
+
+    def _constrained(self) -> np.ndarray:
+        one = np.ones(self.ela.V.dofmap.index_map.size_local * 3, dtype=np.complex128)
+        for bc in self.ela.bcs:
+            bc.set(one, None, 0.0)
+        return one == 0
+
+    def force_vector(self, pump: Mode, stokes: Mode, q: float) -> np.ndarray:
+        """Optical force on the elastic degrees of freedom: ``b_i = Q[phi_i]``, the coupling integral
+        (photoelastic + roto-optic + moving boundary) with the basis function ``phi_i`` in the place of
+        ``u^*``, in the units of the raw overlap integrals (``Q = eps0 1e-12 conj(u) . b`` J/m for a
+        displacement in um).  The coupling of a mode is ``conj(u_m) . b`` and the driven displacement
+        solves ``[K(q) - Omega^2 M] u = (eps0 / c_ref) b`` in the solver's scaled units (serial)."""
+        from dolfinx.fem.petsc import assemble_vector
+        from petsc4py import PETSc
+
+        self._set_optical(pump, stokes, float(q))
+        if self._force_form is None:
+            v = ufl.TestFunction(self.U)
+            vol, mb = self._integrands(ufl.conj(v))
+            L = sum(vol.values()) * self._dx + sum(mb.values()) * self._dS(1)
+            self._force_form = fem.form(L)
+        bv = assemble_vector(self._force_form)
+        bv.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+        bdg = bv.array.copy().reshape(-1, 3)
+        bv.destroy()
+        dg, cg = self._cell_dof_map()
+        b = np.zeros((self.ela.V.dofmap.index_map.size_local, 3), dtype=np.complex128)
+        np.add.at(b, cg, bdg[dg])
+        b = b.ravel()
+        b[self._constrained()] = 0.0
+        self.force_fraction_in_pml = self._force_in_pml(b)
+        return b
+
+    def _force_in_pml(self, b: np.ndarray) -> float:
+        """Share of ``|b|^2`` on nodes inside the acoustic PML (0 without one).  The optical force is
+        not transformed in the layer, so the optical modes must have decayed before reaching it."""
+        p = self.ela.pml
+        tot = float(np.sum(np.abs(b) ** 2))
+        if p is None or tot == 0:
+            return 0.0
+        x = self.ela.V.tabulate_dof_coordinates()[:, :2]
+        if hasattr(p, "r0"):
+            inside = np.hypot(x[:, 0] - p.center[0], x[:, 1] - p.center[1]) > p.r0
+        else:
+            x0, y0, x1, y1 = p.inner
+            inside = (x[:, 0] < x0) | (x[:, 0] > x1) | (x[:, 1] < y0) | (x[:, 1] > y1)
+        frac = float(np.sum(np.abs(b.reshape(-1, 3)[inside]) ** 2) / tot)
+        if frac > 1e-4:
+            import warnings
+
+            warnings.warn(f"Brillouin: {100 * frac:.2g}% of the optical force (|b|^2) lies inside the acoustic PML; "
+                          "enlarge the domain so that the optical modes decay before the layer", stacklevel=3)
+        return frac
+
+    def _operators(self, q: float):
+        """scipy CSR ``K(q) = K0 + q K1 + q^2 K2``, ``M`` and the viscous ``V(q)`` (or ``None``) of the
+        elastic problem in scaled units (constrained rows: 1 on the diagonal of K, 0 elsewhere)."""
+        import scipy.sparse as sp
+
+        def csr(A):
+            ia, ja, a = A.getValuesCSR()
+            return sp.csr_matrix((np.array(a, dtype=np.complex128), np.array(ja), np.array(ia)), shape=A.getSize())
+
+        e = self.ela
+        m = e.assemble()
+        K = csr(m["K0"]) + q * csr(m["K1"]) + q * q * csr(m["K2"])
+        M = csr(m["M"])
+        V = None
+        if self.viscosity:
+            v = e.assemble_viscous()
+            V = csr(v["V0"]) + q * csr(v["V1"]) + q * q * csr(v["V2"])
+        return K, M, V
+
+    def _prefactor(self, pump: Mode, stokes: Mode) -> float:
+        """``G = prefactor * Im(conj(b) . d)`` with ``d`` the scaled driven displacement for the force
+        ``b`` (``[K - nu^2 M] d = b``): ``2 omega eps0^2 1e-12 / (c_ref P_p P_s)``."""
+        omega = 2 * np.pi * C0 / (pump.wavelength * UM)
+        Pp = abs(self._power_wolff(pump))
+        Ps = abs(self._power_wolff(stokes))
+        return float(2 * omega * EPS0**2 * 1e-12 / (self.ela.c_ref * Pp * Ps))
+
+    def modal_analysis(self, pump: Mode, stokes: Mode, modes: list[ElasticMode]) -> dict[str, Any]:
+        """Left/right (bi-orthogonal) modal expansion of the driven acoustic response and of the gain.
+
+        With loss (PML, viscosity) the fixed-q operator ``A(q) = K(q) + a V(q)`` is complex symmetric
+        up to ``A(q)^T = A(-q)``: the left eigenvector ``y_m`` of a mode is the mode travelling the
+        other way, not ``conj(u_m)`` (:meth:`capivarax.elastic.ElasticModeSolver.left_vectors`).  The
+        displacement driven by the optical force ``b`` at frequency ``nu`` (scaled) is
+
+            d = sum_m u_m (y_m^T b) / [N_m (lambda_m - nu^2)],     N_m = y_m^T M u_m   (no conjugate),
+
+        and the gain ``G(Omega) = prefactor * Im sum_m R_m / (lambda_m(nu) - nu^2)`` with the complex
+        residue ``R_m = conj(a_m) a~_m / N_m``, ``a_m = conj(u_m) . b`` (the usual overlap) and ``a~_m =
+        y_m . b``.  Degenerate modes are handled with the inverse of the Gram matrix ``y_n^T M u_m``.
+        For a Hermitian problem ``y = conj(u)``, ``R_m = |a_m|^2 / int rho |u|^2`` and the result is the
+        usual energy-normalised gain.
+
+        Loss: ``lambda_m = (1 - i/Q_m) mu_m`` (uniform loss tangent), and with viscosity ``lambda_m(nu) =
+        lambda_m - i (nu - nu_v) g_m``, ``g_m = y_m^T V u_m / N_m`` (first order around the
+        frequency ``nu_v`` of the eigenproblem).
+
+        Returns arrays over the modes kept (positive frequency, with a left partner): ``index``,
+        ``lambda`` (scaled, complex), ``g``, ``residue``, ``overlap`` (a), ``overlap_left`` (a~),
+        ``frequency_GHz`` / ``frequency_imag_GHz`` (complex resonance), ``linewidth_MHz``,
+        ``quality_factor``, ``gain_complex_per_W_per_m`` (``G^``: near resonance ``G_m(Omega) =
+        Im[G^ (gamma/2) / (Omega_m - Omega - i gamma/2)]``, so ``Re G^`` is the peak gain of the mode
+        and ``Im G^`` its dispersive (Fano) part), and scalars ``prefactor``, ``omega_scale``, ``nu_v``,
+        ``left_vectors``, ``gram_offdiagonal_max``, ``unpaired`` (modes left out)."""
+        e = self.ela
+        modes = [md for md in modes if md.omega > 0 and np.isfinite(md.omega)]
+        if not modes:
+            raise ValueError("modal_analysis: no acoustic mode of positive frequency")
+        q = float(modes[0].q)
+        b = self.force_vector(pump, stokes, q)
+        pref = self._prefactor(pump, stokes)
+        ys, how = e.left_vectors(modes)
+        K, M, V = self._operators(q)
+        unpaired = [md.index for md, y in zip(modes, ys) if y is None]
+        pairs = [(md, y) for md, y in zip(modes, ys) if y is not None]
+        if not pairs:
+            raise RuntimeError("modal_analysis: no left eigenvector found")
+        X = np.array([md.u.x.array for md, _ in pairs])            # (n, N) right vectors
+        Y = np.array([y for _, y in pairs])                         # (n, N) left vectors
+        gram = Y @ (M @ X.T)                                        # [n, m] = y_n^T M u_m
+        dg = np.sqrt(np.abs(np.diag(gram)))
+        dg[dg == 0] = 1.0
+        off = np.abs(gram) / np.outer(dg, dg)
+        np.fill_diagonal(off, 0.0)
+        ginv = np.linalg.inv(gram)
+        a = X.conj() @ b
+        at = Y @ b
+        R = np.conj(a) * (ginv @ at)
+        mu = np.array([complex(md.data["eigenvalue_scaled"]) for md, _ in pairs])
+        lam = (1 - 1j * self.loss_tangent) * mu
+        ws = e.omega_scale
+        nu_v = 0.0
+        g = np.zeros(len(pairs), complex)
+        if self.viscosity and V is not None:
+            nu_v = 2 * np.pi * self.viscosity_frequency_GHz * 1e9 / ws
+            g = np.einsum("mn,nm->m", ginv, Y @ (V @ X.T))
+        # complex resonance: nu^2 = lambda - i (nu - nu_v) g
+        nu = np.sqrt(lam)
+        for _ in range(4):
+            nu = np.sqrt(lam - 1j * (nu - nu_v) * g)
+        gam = -2 * nu.imag
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ghat = np.where(gam > 0, pref * R / ((nu + 0.5j * g) * gam), np.nan + 0j)
+            qf = np.where(gam > 0, nu.real / gam, np.inf)
+        return {
+            "index": [md.index for md, _ in pairs], "wavenumber_per_um": q,
+            "lambda": lam, "g": g, "nu_v": float(nu_v), "residue": R, "overlap": a, "overlap_left": at,
+            "prefactor": pref, "omega_scale": ws,
+            "frequency_GHz": nu.real * ws / (2e9 * np.pi), "frequency_imag_GHz": nu.imag * ws / (2e9 * np.pi),
+            "linewidth_MHz": gam * ws / (2e6 * np.pi), "quality_factor": qf,
+            "gain_complex_per_W_per_m": ghat,
+            "left_vectors": how, "gram_offdiagonal_max": float(off.max()) if off.size else 0.0,
+            "unpaired": unpaired, "force_fraction_in_pml": self.force_fraction_in_pml,
+        }
+
+    def couplings(self, pump: Mode, stokes: Mode, modes: list[ElasticMode], mechanical_q: float | None = None,
+                  ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Records of every acoustic mode of positive frequency (:meth:`coupling`) with the left/right
+        analysis added, and the analysis itself (:meth:`modal_analysis`).
+
+        Each record keeps the energy-normalised numbers (``gain_over_Qm_per_W_per_m``,
+        ``gain_peak_per_W_per_m``; the Lorentzian uses the mode's total Q: the given uniform
+        ``mechanical_q`` for a Hermitian problem, ``Re Omega_m / (-2 Im Omega_m)`` of the complex
+        resonance otherwise) and gains ``mechanical_q_total``, ``frequency_imag_GHz``,
+        ``gain_biorthogonal_per_W_per_m`` (complex ``G^``), ``gain_peak_biorthogonal_per_W_per_m``
+        (``Re G^``), ``fano_asymmetry`` (``Im G^ / Re G^``) and ``residue_ratio`` (complex residue over
+        the energy-normalised ``|a|^2 / int rho |u|^2``; 1 for a Hermitian problem)."""
+        if mechanical_q is None and self.loss_tangent > 0:
+            mechanical_q = 1.0 / self.loss_tangent
+        modes = [md for md in modes if md.omega > 0 and np.isfinite(md.omega)]
+        an = self.modal_analysis(pump, stokes, modes)
+        pos = {i: k for k, i in enumerate(an["index"])}
+        herm = not self.ela.nonhermitian
+        out = []
+        for md in modes:
+            k = pos.get(md.index)
+            if herm:
+                qm = float(mechanical_q) if mechanical_q else float("inf")
+            else:
+                qm = float(an["quality_factor"][k]) if k is not None else float("nan")
+            c = self.coupling(pump, stokes, md, mechanical_q=qm)
+            if k is not None:
+                gh = complex(an["gain_complex_per_W_per_m"][k])
+                n_e = self._rho_u2(md) / (self.ela.rho_ref * 1e-12)  # int rho~ |u|^2 over the physical region (um^2)
+                a2 = abs(an["overlap"][k]) ** 2
+                c.update({
+                    "mechanical_q_total": float(an["quality_factor"][k]) if np.isfinite(an["quality_factor"][k]) else None,
+                    "frequency_imag_GHz": float(an["frequency_imag_GHz"][k]),
+                    "linewidth_MHz": float(an["linewidth_MHz"][k]),
+                    "gain_biorthogonal_per_W_per_m": [gh.real, gh.imag] if np.isfinite(gh.real) else None,
+                    "gain_peak_biorthogonal_per_W_per_m": gh.real if np.isfinite(gh.real) else None,
+                    "fano_asymmetry": gh.imag / gh.real if np.isfinite(gh.real) and gh.real != 0 else None,
+                    "residue_ratio": ([(an["residue"][k] * n_e / a2).real, (an["residue"][k] * n_e / a2).imag]
+                                      if a2 > 0 else None),
+                })
+            out.append(c)
+        return out, an
+
+    def driven_grid(self, analysis: dict[str, Any], start_GHz: float, stop_GHz: float, points: int = 101,
+                    per_line: int = 15, widths: float = 4.0, min_relative_gain: float = 1e-3) -> np.ndarray:
+        """Frequencies (GHz) for the driven problem: ``points`` uniform samples plus ``per_line``
+        samples within ``+- widths`` linewidths of every resonance whose peak gain is at least
+        ``min_relative_gain`` of the strongest (each sample costs one sparse LU)."""
+        f = [np.linspace(start_GHz, stop_GHz, max(int(points), 2))]
+        gh = np.abs(np.nan_to_num(np.asarray(analysis["gain_complex_per_W_per_m"])))
+        if gh.size and gh.max() > 0:
+            for k in np.flatnonzero(gh >= min_relative_gain * gh.max()):
+                f0, hw = analysis["frequency_GHz"][k], 0.5e-3 * analysis["linewidth_MHz"][k]
+                t = np.tan(np.linspace(-1, 1, per_line) * np.arctan(widths))  # denser at the centre
+                f.append(f0 + hw * t)
+        f = np.unique(np.concatenate(f))
+        return f[(f >= start_GHz) & (f <= stop_GHz)]
+
+    def driven_spectrum(self, pump: Mode, stokes: Mode, q: float, f_GHz, fields_at=None) -> dict[str, Any]:
+        """Gain from the **driven** acoustic problem, without modes: at every frequency solve
+
+            [(1 - i/Q_m) K(q) - i Omega V(q) - Omega^2 M] u = f_opt
+
+        (PML included in ``K`` and ``M``; ``f_opt`` = :meth:`force_vector`) and take ``G(Omega) = 2
+        omega Im<f_opt, u> / (P_p P_s)``, the acoustic power absorbed per unit pump and Stokes power.
+        No normalisation of modes, no truncation of the modal sum; one sparse LU per frequency
+        (serial).  The PML profile is the one of the last acoustic solve (``solve_wavenumber``).
+
+        Returns ``{"frequency_GHz", "gain_per_W_per_m", "fields": {f: Function}}``; ``fields_at``
+        (frequencies in GHz, nearest grid points) keeps the driven displacement (um per sqrt(W W) of
+        pump x Stokes power in the Wolff normalisation, i.e. for unit ``P_p P_s`` product)."""
+        from petsc4py import PETSc
+
+        e = self.ela
+        q = float(q)
+        f = np.atleast_1d(np.asarray(f_GHz, float))
+        b = self.force_vector(pump, stokes, q)
+        pref = self._prefactor(pump, stokes)
+        m = e.assemble()
+        A0 = m["K0"].copy()
+        A0.axpy(q, m["K1"])
+        A0.axpy(q * q, m["K2"])
+        A0.scale(1 - 1j * self.loss_tangent)
+        Vq = None
+        if self.viscosity:
+            v = e.assemble_viscous()
+            Vq = v["V0"].copy()
+            Vq.axpy(q, v["V1"])
+            Vq.axpy(q * q, v["V2"])
+        ws = e.omega_scale
+        rhs = A0.createVecRight()
+        sol = A0.createVecRight()
+        rhs.array[:] = b
+        keep = set()
+        if fields_at is not None:
+            keep = {int(np.argmin(np.abs(f - x))) for x in np.atleast_1d(fields_at)}
+        G = np.zeros(len(f))
+        fields = {}
+        Pp, Ps = abs(self._power_wolff(pump)), abs(self._power_wolff(stokes))
+        for i, fi in enumerate(f):
+            nu = 2 * np.pi * fi * 1e9 / ws
+            A = A0.copy()
+            A.axpy(-nu * nu, m["M"])
+            if Vq is not None:
+                A.axpy(-1j * nu, Vq)
+            ksp = PETSc.KSP().create(self.mesh.comm)
+            ksp.setOperators(A)
+            ksp.setType("preonly")
+            ksp.getPC().setType("lu")
+            ksp.getPC().setFactorSolverType("mumps")
+            ksp.solve(rhs, sol)
+            G[i] = pref * float(np.imag(np.vdot(b, sol.array)))
+            if i in keep:
+                u = fem.Function(e.V, name="u_driven")
+                # displacement (um) for P_p P_s = 1 W^2 (Wolff normalisation): d = (eps0 / c_ref) x / sqrt(P_p P_s)
+                u.x.array[:] = sol.array * EPS0 / e.c_ref / np.sqrt(Pp * Ps)
+                u.x.scatter_forward()
+                fields[float(fi)] = u
+            ksp.destroy()
+            A.destroy()
+        A0.destroy()
+        if Vq is not None:
+            Vq.destroy()
+        rhs.destroy()
+        sol.destroy()
+        return {"frequency_GHz": f, "gain_per_W_per_m": G, "fields": fields}
 
     # ------------------------------------------------------------------ integrand maps
     def integrand_expressions(self) -> dict[str, Any]:

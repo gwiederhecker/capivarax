@@ -64,6 +64,78 @@ paper's numbers (COMSOL, `exp(-i beta z)`) are consistent with it. `max|u|` is t
 nodes; it can jump from one place in the cross-section to another as the geometry changes, which puts kinks
 in the normalised overlaps (not in the gain, where `m_eff` compensates).
 
+## Acoustic loss, leaky modes and the driven problem
+
+The gain above is the *energy-normalised* form: `|overlap|^2 / int rho |u|^2` times a Lorentzian. It is
+exact when the elastic problem at fixed q is Hermitian and every mode has the same loss tangent. With
+material viscosity or a PML the operator is no longer Hermitian and three things change
+(Treyssede and Laguerre, J. Acoust. Soc. Am. 133, 3827 (2013), here at fixed wavenumber instead of fixed
+frequency).
+
+**Loss model** (`brillouin` keys; a PML adds the radiation loss by itself):
+
+| key | stiffness | effect |
+|---|---|---|
+| `mechanical_q: Q_m` (default 1000; `null`: none) | `C -> (1 - i/Q_m) C` in every solid | modes unchanged, eigenvalues `(1 - i/Q_m) Omega_m^2`: linewidth `Omega_m/Q_m` for every mode |
+| `viscosity: true` | `C -> C - i Omega eta` (`acoustic.viscosity_voigt`, rotated like `C`) | complex modes, one linewidth per mode (`Q ~ c/(Omega eta)`: longitudinal and shear differ, `Q ~ 1/Omega`) |
+| `geometry.pml` | complex-stretched coordinates, **acoustic problem only** | leaky modes: complex `Omega_m` at real q |
+
+The modal eigenproblem evaluates `Omega eta` at `viscosity_frequency_GHz` (default
+`acoustic_solver.frequency_target_GHz`); the modal spectrum corrects every eigenvalue to first order in
+`Omega - Omega_v`, and the driven problem uses the drive frequency itself.
+
+**Left/right modal expansion.** The fixed-q operator `A(q) = K(q) - i Omega_v V(q)` (`V`: the stiffness blocks
+with `eta`) satisfies `A(q)^T = A(-q)` for any symmetric, possibly complex stiffness. The left eigenvector
+`y_m` of a mode is therefore the mode of the same eigenvalue at `-q`, not `conj(u_m)`:
+
+* Hermitian problem: `y = conj(u)`;
+* every stiffness (and viscosity) z-mirror symmetric: `y = (u_x, u_y, -u_z)`, no extra solve;
+* otherwise the modes at `-q` are solved once more and paired by eigenvalue.
+
+The displacement driven by the optical force `b` (`b_i = Q[phi_i]`: the coupling integral with a basis
+function in the place of `u*`, so that `a_m = conj(u_m) . b` is the usual overlap) is
+
+    u(Omega) = sum_m u_m (y_m . b) / [N_m (Omega_m^2 - Omega^2)],     N_m = y_m^T M u_m = int rho s y_m . u_m dA
+
+with **no conjugate** in `N_m` and the PML included (`s` = stretch Jacobian). `N_m` is complex and
+independent of where the domain is cut, unlike `int rho |u_m|^2`, which grows with the size of the domain
+for a leaky mode (the radiated tail is counted). The gain is the acoustic power absorbed per unit pump and
+Stokes power:
+
+    G(Omega) = 2 omega Im<b, u> / (P_p P_s) = (2 omega / (P_p P_s)) Im sum_m R_m / (Omega_m^2 - Omega^2),
+    R_m = conj(a_m) a~_m / N_m,   a~_m = y_m . b
+
+Near a resonance `G_m(Omega) = Im[G^_m (gamma_m/2) / (Omega_m' - Omega - i gamma_m/2)]`: `Re G^_m` is the peak
+gain of the mode and `Im G^_m` a dispersive (Fano) part; the lines of a lossy problem interfere. For a
+Hermitian problem `R_m = |a_m|^2 / int rho |u_m|^2`, `G^` is real and equals the energy-normalised peak.
+Degenerate modes are handled with the inverse of the Gram matrix `y_n^T M u_m`.
+
+**Driven problem** (`brillouin.driven: true` or `{points: N}`): for every frequency one sparse solve of
+
+    [(1 - i/Q_m) K(q) - i Omega V(q) - Omega^2 M] u = b,     G(Omega) = 2 omega Im<b, u> / (P_p P_s)
+
+No modes, no normalisation, no truncated sum: the reference for the two modal forms, and the right tool
+when the response is a band of strongly leaky, overlapping lines (the modal sum then converges slowly, as
+PML continuum modes carry part of the response). The default grid is `points` (101) uniform samples over
+the `spectrum` range plus a cluster on every significant line.
+
+Outputs: per mode `mechanical_q_total`, `frequency_imag_GHz`, `linewidth_MHz` (from the complex resonance),
+`gain_peak_per_W_per_m` (energy norm, Lorentzian with the mode's total Q), `gain_biorthogonal_per_W_per_m`
+(`G^`, [re, im]), `gain_peak_biorthogonal_per_W_per_m`, `fano_asymmetry`, `residue_ratio` (`R_m` over the
+energy-normalised value; 1 for a Hermitian problem). `spectrum.gain_per_W_per_m` is the sum of Lorentzians,
+`spectrum.gain_modal_per_W_per_m` the left/right sum; `spectrum_driven` (and `brillouin_spectrum_driven.csv`)
+has the driven gain with both modal forms on the same frequencies. `modal_analysis.force_fraction_in_pml`
+is the share of the optical force inside the layer: the optical modes must have decayed before the PML
+(a warning is issued above 1e-4), because the optical problem has no PML here.
+
+Python: `res = b.run(...)` returns the records and `res["analysis"]`; `b.spectrum(f, res["couplings"])`
+(Lorentzians), `b.modal_spectrum(f, res)` (left/right), `b.driven(f, res, fields_at=[f0])` (driven gain
+and, on request, the driven displacement as a `FEMField`), `b.driven_grid(res, f0, f1, points)`.
+
+Validation (`validation/brillouin_left_right/`, results in `brillouin_left_right_results.md`): silica rod
+(Hermitian and viscous), z-cut LiNbO3 ridge with a 200 nm slab on silica (leaky, z-mirror left vectors) and
+the same ridge in x-cut turned 30 degrees (no mirror plane, left vectors from `-q`).
+
 ## Output
 
 * `results.json` (`physics: brillouin`): optical modes (and backward ones when solved), pump/Stokes, `q`,
@@ -94,5 +166,10 @@ boundary): 0.1-0.3 % (converging with the mesh).
 
 ## Limits (for now)
 
-Straight Cartesian guides only: no PML, twist, symmetry reduction or cylindrical coordinates in this mode.
-Both optical modes at the pump wavelength. No acoustic loss model beyond the given `Q_m`.
+Straight Cartesian guides only: no twist, symmetry reduction or cylindrical coordinates in this mode.
+`geometry.pml` acts on the acoustic problem only: the optical modes must be guided and decay before the
+layer. Both optical modes at the pump wavelength. Loss: uniform `Q_m`, material viscosity (Kelvin-Voigt)
+and radiation; no surface or thermoelastic loss. The left/right analysis, the force vector and the driven
+problem are serial. Just below a bulk-wave threshold of the layer's material (`Omega = v q`) the evanescent
+field decays slowly and a PML of fixed thickness truncates it: check the driven gain against a thicker
+layer / larger domain there (`validation/brillouin_left_right/ln_ridge.py` does).
