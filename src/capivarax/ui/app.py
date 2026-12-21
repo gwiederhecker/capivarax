@@ -2415,6 +2415,8 @@ class App(BrillouinTab):
                   _hz(res["D2_over_2pi_Hz"])),
                  ("D₃/2π", _hz(res["D3_over_2pi_Hz"])),
                  ("µ inside the swept band", f"{mu.min()} … {mu.max()}" if len(mu) else "none")]
+        if res.get("g0_over_2pi_Hz") is not None:
+            tiles.append(("Kerr g₀/2π (LLE, per photon)", _hz(res["g0_over_2pi_Hz"])))
         self.d_dint_info.object = tiles_html(tiles)
         if self.d_x.value and self.d_y1.value:
             self._plot_dispersion()
@@ -2428,9 +2430,10 @@ class App(BrillouinTab):
             return io.StringIO("")
         head = (f"# pump_wavelength_um={res['pump_wavelength_um']:.9g}, round_trip_length_um={res['round_trip_length_um']:.9g}, "
                 f"FSR_GHz={res['FSR_GHz']:.9g}, D2_over_2pi_Hz={res['D2_over_2pi_Hz']:.9g}, "
-                f"D3_over_2pi_Hz={res['D3_over_2pi_Hz']:.9g}\n")
-        df = pd.DataFrame({"mu": res["mu"], "Dint_over_2pi_GHz_exact": res["Dint_over_2pi_GHz_exact"],
-                           "Dint_over_2pi_GHz_taylor": res["Dint_over_2pi_GHz_taylor"]})
+                f"D3_over_2pi_Hz={res['D3_over_2pi_Hz']:.9g}"
+                + (f", g0_over_2pi_Hz={res['g0_over_2pi_Hz']:.9g}" if res.get("g0_over_2pi_Hz") is not None else "") + "\n")
+        cols = ["mu", "frequency_THz", "Dint_over_2pi_GHz_exact", "Dint_over_2pi_GHz_taylor", "g_over_2pi_Hz", "kerr_weight"]
+        df = pd.DataFrame({k: res[k] for k in cols if k in res})
         return io.StringIO(head + df.to_csv(index=False))
 
     def _plot_dispersion(self) -> None:
