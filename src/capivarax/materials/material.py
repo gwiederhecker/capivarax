@@ -11,7 +11,7 @@ import numpy as np
 from .. import rotations
 from .dispersion import DispersionModel, make_model
 
-__all__ = ["Material", "OpticalModel"]
+__all__ = ["Material", "OpticalModel", "d_from_components"]
 
 
 @dataclass
@@ -89,6 +89,9 @@ class Material:
     source: str | None = None
     n2: Any = None  # Kerr coefficient, m^2/W: a number or [[wl_um, n2], ...] (isotropic chi3 approximation)
     n2_info: dict[str, Any] = field(default_factory=dict)  # reference, method, ...
+    #: second-order tensor d = chi2/2 (pm/V), contracted 3x6 (Voigt), crystal axes; None: no chi2
+    d_voigt: np.ndarray | None = None
+    d_info: dict[str, Any] = field(default_factory=dict)  # point_group, d_reference, d_wavelength_um, ...
     extra: dict[str, Any] = field(default_factory=dict)
 
     # --- optics -----------------------------------------------------------
@@ -153,6 +156,8 @@ class Material:
             d["acoustic"] = mech
         if self.n2 is not None:
             d["nonlinear"] = {"n2": self.n2, **self.n2_info}
+        if self.d_voigt is not None:
+            d.setdefault("nonlinear", {}).update({"d_pm_per_V": np.asarray(self.d_voigt).tolist(), **self.d_info})
         return d
 
     @classmethod
@@ -191,9 +196,76 @@ class Material:
             source=source,
             n2=(float(nl["n2"]) if np.isscalar(nl["n2"]) else [list(map(float, r)) for r in nl["n2"]])
             if nl.get("n2") is not None else None,
-            n2_info={k: v for k, v in nl.items() if k != "n2"},
+            n2_info={k: v for k, v in nl.items() if k != "n2" and k not in _D_KEYS},
+            d_voigt=_d_tensor(name, nl, d.get("crystal_class")),
+            d_info={k: v for k, v in nl.items() if k in _D_KEYS and k != "d_pm_per_V"},
             extra={k: v for k, v in d.items() if k not in {"optical", "magnetic", "acoustic", "description", "crystal_class", "references", "orientations", "nonlinear"}},
         )
+
+
+# --- second-order nonlinearity ------------------------------------------------
+_D_KEYS = ("d_pm_per_V", "point_group", "d_reference", "d_wavelength_um", "d_data_source")
+#: point groups implied by the library's crystal_class names
+_POINT_GROUPS = {"trigonal_3m": "3m", "orthorhombic_mm2": "mm2"}
+#: symmetry relations d[row, col] = sign * d[row0, col0] (1-based contracted indices, standard IEEE setting:
+#: 3m with the mirror normal to X), completed from the independent constants; Kleinman where noted below
+_D_RELATIONS = {
+    "3m": {(2, 4): (1, (1, 5)), (3, 2): (1, (3, 1)), (1, 6): (-1, (2, 2)), (2, 1): (-1, (2, 2))},
+    "mm2": {},
+    "6mm": {(2, 4): (1, (1, 5)), (3, 2): (1, (3, 1))},
+    "4mm": {(2, 4): (1, (1, 5)), (3, 2): (1, (3, 1))},
+    "43m": {(2, 5): (1, (1, 4)), (3, 6): (1, (1, 4))},
+    "32": {(1, 2): (-1, (1, 1)), (2, 6): (-1, (1, 1)), (2, 5): (-1, (1, 4))},
+}
+_D_KLEINMAN = {"3m": {(1, 5): (3, 1)}, "6mm": {(1, 5): (3, 1)}, "4mm": {(1, 5): (3, 1)},
+               "mm2": {(1, 5): (3, 1), (2, 4): (3, 2)}}
+
+
+def d_from_components(comp: Any, point_group: str | None = None) -> np.ndarray:
+    """Contracted second-order tensor ``d_iJ`` (3x6, crystal axes) from named components (``d33``, ``d31``...).
+
+    ``J`` = 1..6 for XX, YY, ZZ, YZ, XZ, XY; ``P_i = 2 eps0 d_iJ (E E)_J`` with the sums ``2 E_Y E_Z`` ... in
+    the shear slots.  Components not given are completed for the point groups 3m, mm2, 4mm, 6mm, 43m, 32,
+    with Kleinman symmetry (``d15 = d31``, ``d24 = d32``) when the shear constant is missing.  Without a
+    point group the components are used as given; a 3x6 list is used unchanged."""
+    if not isinstance(comp, Mapping):
+        d = np.asarray(comp, float)
+        if d.shape != (3, 6):
+            raise ValueError(f"d tensor must be a 3x6 (contracted) matrix or named components, got shape {d.shape}")
+        return d
+    pg = str(point_group).replace("-", "").replace("_", "") if point_group else None
+    if pg is not None and pg not in _D_RELATIONS:
+        raise ValueError(f"unknown point group {point_group!r} for the d tensor; known: {sorted(_D_RELATIONS)} "
+                         "(or give a 3x6 matrix)")
+    given: dict[tuple[int, int], float] = {}
+    for key, val in comp.items():
+        k = "".join(ch for ch in str(key) if ch.isdigit())
+        if len(k) != 2 or not (1 <= int(k[0]) <= 3 and 1 <= int(k[1]) <= 6):
+            raise ValueError(f"bad d component name {key!r} (d11 ... d36)")
+        given[int(k[0]), int(k[1])] = float(val)
+    for a, b in (_D_KLEINMAN.get(pg) or {}).items():
+        if a not in given and b in given:
+            given[a] = given[b]
+    for a, (sgn, b) in (_D_RELATIONS.get(pg) or {}).items():
+        if b in given:
+            v = sgn * given[b]
+            if a in given and not np.isclose(given[a], v):
+                raise ValueError(f"d{a[0]}{a[1]} = {given[a]} contradicts point group {pg} (expected {v})")
+            given[a] = v
+    d = np.zeros((3, 6))
+    for (i, j), v in given.items():
+        d[i - 1, j - 1] = v
+    return d
+
+
+def _d_tensor(name: str, nl: Mapping[str, Any], crystal_class: str | None) -> np.ndarray | None:
+    if nl.get("d_pm_per_V") is None:
+        return None
+    pg = nl.get("point_group") or _POINT_GROUPS.get(str(crystal_class or "").lower())
+    try:
+        return d_from_components(nl["d_pm_per_V"], pg)
+    except ValueError as exc:
+        raise ValueError(f"material {name!r}: {exc}") from None
 
 
 # --- Voigt helpers ------------------------------------------------------------

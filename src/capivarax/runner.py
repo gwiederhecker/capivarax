@@ -232,8 +232,12 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         return run_acoustic(cfg, base_dir, write=write, verbose=verbose)
     if physics == "brillouin":
         return run_brillouin(cfg, base_dir, write=write, verbose=verbose)
+    if physics == "chi2":
+        from .chi2 import run_chi2
+
+        return run_chi2(cfg, base_dir, write=write, verbose=verbose)
     if physics != "optical":
-        raise ValueError(f"physics must be 'optical', 'acoustic' or 'brillouin', not {physics!r}")
+        raise ValueError(f"physics must be 'optical', 'acoustic', 'brillouin' or 'chi2', not {physics!r}")
     cfg_full = cfg                      # as given (kept in the results)
     cfg, sym = apply_symmetry(cfg)      # reduced domain + wall conditions, if geometry.symmetry is set
     solver = build_problem(cfg, base_dir)

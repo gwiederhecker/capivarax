@@ -24,6 +24,9 @@ materials:
     nonlinear:                          # Kerr coefficient for gamma (m^2/W); number or [[wl_um, n2], ...]
       n2: 2.4e-19
       reference: "Author, Journal (year)"
+      d_pm_per_V: {d22: 2.2, d31: -4.6, d33: -25.0}   # chi2/2, crystal axes; or a 3x6 matrix (docs/chi2.md)
+      point_group: 3m                   # completes named d components: 3m, mm2, 4mm, 6mm, 43m, 32
+      d_reference: "Author, Journal (year)"
     orientations:                       # named orientations usable in inputs
       x-cut-y-prop: {lab_axes: {y: X, z: Y}}
 ```

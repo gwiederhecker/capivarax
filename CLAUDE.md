@@ -101,6 +101,8 @@ api.mesh_convergence(m, [2, 1, 0.5], lambda s: {"neff": s.solve(1.55, 1)[0].neff
 * Brillouin loss: `brillouin.mechanical_q` (uniform), `viscosity: true` (material eta), `m.pml(...)` (acoustic
   problem only: leaky elastic modes). Compare `b.spectrum` / `b.modal_spectrum` / `b.driven` (`docs/brillouin.md`,
   `validation/brillouin_left_right/`).
+* Second-order processes: `physics: chi2` or `api.chi2(m)` (SHG, SFG, DFG, SPDC; `docs/chi2.md`). Needs a region with a
+  `d` tensor (LiNbO3, KTP). In x-cut LiNbO3 the quasi-TE second harmonic is not mode 0: solve 4-6 modes.
 * Sweeps: put geometry parameters first and cache the simulation per geometry with
   `functools.lru_cache(maxsize=1)`, so wavelength/material points reuse the mesh. `sim.set_material`
   and `sim.set_orientation` change a live problem without remeshing; geometry needs a new `m.optical()`.

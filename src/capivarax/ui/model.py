@@ -797,7 +797,7 @@ def convert_physics(cfg: dict[str, Any], target: str, saved: dict[str, Any] | No
     optically (and back) without editing the YAML by hand."""
     target = "acoustic" if target in ("acoustic", "mechanical") else "optical"
     out = copy.deepcopy(cfg)
-    for k in (*OPTICAL_KEYS, *ACOUSTIC_KEYS, "physics", "solver"):
+    for k in (*OPTICAL_KEYS, *ACOUSTIC_KEYS, "chi2", "physics", "solver"):
         out.pop(k, None)
     directory = (cfg.get("output") or {}).get("directory")
     out.pop("output", None)

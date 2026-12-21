@@ -60,6 +60,7 @@ or drag a box or lasso over several, to apply the chosen condition; the result i
 | Modes | any `results.json` in the workspace, including every point of a sweep; discretisation and solver table (DOFs split by field, constrained DOFs, eigenproblem, boundary and symmetry walls, tolerance, shift, solve time, largest residual); mode table and per-mode tiles; field viewer (below); *Save field (FEM triangles, .npz)* downloads the selected mode in native FEM form (`docs/fem_fields.md`), and the acoustic Modes tab has the same for u |
 | Dispersion | any per-mode quantity versus wavelength or frequency for every mode (or the tracked branch); D_int(mu) for resonators, with the pump wavelength, ring radius and µ max adjustable after the run (recomputed from the saved sweep, no new solve); CSV export |
 | Sweeps | results of a parameter sweep: any quantity against any swept parameter, wavelength or frequency, one curve per value of another dimension, remaining dimensions fixed or shown as separate curves; point table, CSV, and *Open selected point in Modes* for its fields |
+| Chi2 (SHG, SPDC) | SHG, SFG, DFG and SPDC (`docs/chi2.md`): dispersion over the band of the process, a mode picked per wave from a gallery, every mode combination, contributions by `d_iJ` in crystal or lab axes, integrand maps, phase matching with live length and poling. *2. Compute overlaps* repeats only the overlaps after changing the process or a wavelength |
 
 ## Domain symmetry
 `geometry.symmetry: {x: pec|pmc, y: pec|pmc}` meshes only the half `x >= x_c` and/or `y >= y_c` of
