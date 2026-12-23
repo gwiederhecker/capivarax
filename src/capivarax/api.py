@@ -48,8 +48,8 @@ from typing import Any, Callable, Iterable, Sequence
 import numpy as np
 
 __all__ = ["optical", "acoustic", "brillouin", "chi2", "load", "OpticalSimulation", "AcousticSimulation",
-           "BrillouinSimulation", "Chi2Simulation", "OpticalMode", "AcousticMode", "Matrices", "DofInfo", "MeshData",
-           "sweep", "SweepResult", "mesh_convergence"]
+           "BrillouinSimulation", "GainSpectrum", "Chi2Simulation", "OpticalMode", "AcousticMode", "Matrices", "DofInfo",
+           "MeshData", "sweep", "SweepResult", "mesh_convergence"]
 
 
 # =============================================================================== inputs
@@ -995,6 +995,8 @@ class BrillouinSimulation:
     >>> res["couplings"][k]["gain_peak_per_W_per_m"]; b.spectrum(f_GHz, res["couplings"])
     >>> b.modal_spectrum(f_GHz, res)                   # left/right (bi-orthogonal) modal sum
     >>> d = b.driven(f_GHz, res)                       # driven acoustic problem, no modes
+    >>> g = b.gain(res, method="auto", compare=True)   # one method (brillouin.method), lines, warnings
+    >>> g.plot(path="gain.png"); g.lines_frame(); g.warnings
     >>> b.maps(res["pump"], res["stokes"], res["acoustic"][k])   # FEMField of the integrands
 
     ``geometry.pml`` acts on the acoustic problem only (leaky elastic modes); loss is set by
@@ -1136,6 +1138,55 @@ class BrillouinSimulation:
                              for f, u in out["fields"].items()}
         return out
 
+    def gain(self, result: dict[str, Any], method: str | None = None, start_GHz: float | None = None,
+             stop_GHz: float | None = None, points: int | None = None, driven_points: int | None = None,
+             compare: bool | Sequence[str] = False, driven_below_q: float | None = None) -> "GainSpectrum":
+        """The gain spectrum of a :meth:`run` with one method, as ``capivarax run`` reports it in
+        ``results.json`` (``brillouin.gain_spectrum``).
+
+        ``method``: ``"energy"`` (energy-normalised Lorentzians), ``"modal"`` (left/right sum with complex
+        residues), ``"driven"`` (driven acoustic problem, one sparse LU per frequency on
+        :meth:`driven_grid`) or ``"auto"`` (:func:`capivarax.brillouin.choose_method`: energy for a
+        Hermitian problem, driven if a significant line has ``Q < driven_below_q``, modal otherwise).
+        Defaults come from the input's ``brillouin`` block (``method``, ``spectrum``, ``driven``,
+        ``driven_below_q``).  The range defaults to 0.95-1.05 x the span of the modes.  ``compare``:
+        also compute the other methods (``True`` = all three, or a list) for :meth:`GainSpectrum.plot`.
+
+        Returns a :class:`GainSpectrum`: ``frequency_GHz``, ``gain_per_W_per_m``, ``method``, ``reason``,
+        ``lines`` (per mode: complex resonance, ``quality_factor``, ``linewidth_MHz``, peak and
+        dispersive gain ``G^`` = the residue in gain units, ``residue_ratio``), ``warnings``
+        (overlapping lines, low-Q lines, optical force inside the PML, ...) and ``curves``."""
+        from .brillouin import choose_method, gain_diagnostics, gain_lines, gain_warnings
+
+        b = self.optical.cfg.get("brillouin") or {}
+        sp = b.get("spectrum") or {}
+        dcfg = b.get("driven") if isinstance(b.get("driven"), dict) else {}
+        an, cps = result["analysis"], result["couplings"]
+        fs = np.asarray(an["frequency_GHz"], float)
+        lo = float(start_GHz if start_GHz is not None else sp.get("start_GHz", max(fs.min() * 0.95, 0.0)))
+        hi = float(stop_GHz if stop_GHz is not None else sp.get("stop_GHz", fs.max() * 1.05))
+        npts = int(points or sp.get("points", 4001))
+        low_q = float(driven_below_q if driven_below_q is not None else b.get("driven_below_q", 50.0))
+        req = (method or b.get("method", "auto")).lower()
+        diag = gain_diagnostics(an, not self.acoustic.solver.nonhermitian, range_GHz=(lo, hi), low_q=low_q)
+        used, reason = choose_method(req, diag)
+        want = {used}
+        if compare:
+            want |= {"energy", "modal", "driven"} if compare is True else {str(c).lower() for c in compare}
+        f = np.linspace(lo, hi, npts)
+        curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        if "energy" in want:
+            curves["energy"] = (f, self.spectrum(f, cps))
+        if "modal" in want:
+            curves["modal"] = (f, self.modal_spectrum(f, result))
+        if "driven" in want:
+            fd = self.driven_grid(result, float(dcfg.get("start_GHz", lo)), float(dcfg.get("stop_GHz", hi)),
+                                  int(driven_points or dcfg.get("points", 101)), per_line=int(dcfg.get("per_line", 15)))
+            curves["driven"] = (fd, self.driven(fd, result)["gain_per_W_per_m"])
+        fsel, Gsel = curves[used]
+        warns = gain_warnings(used, diag, an, (lo, hi), check_top=stop_GHz is not None or "stop_GHz" in sp)
+        return GainSpectrum(fsel, Gsel, used, req, reason, gain_lines(an, cps), warns, curves, diag)
+
     def maps(self, pump: OpticalMode, stokes: OpticalMode, amode: AcousticMode):
         """Integrand and permittivity-change maps of one triplet as a :class:`FEMField`
         (``deps_pe_*``, ``f_pe_*``, ``f_ro_*``, ...; same as ``fem_overlap_*.npz``)."""
@@ -1144,6 +1195,55 @@ class BrillouinSimulation:
 
         rec = self.coupling(pump, stokes, amode)
         return FEMField(overlap_maps(self.coupling_solver, amode.raw, rec))
+
+
+class GainSpectrum:
+    """A Brillouin gain spectrum with the method that made it (:meth:`BrillouinSimulation.gain`).
+
+    ``frequency_GHz``, ``gain_per_W_per_m`` (1/(W m)), ``method`` (used), ``requested``, ``reason``,
+    ``lines`` (one dict per acoustic resonance: ``frequency_GHz``, ``frequency_imag_GHz``,
+    ``quality_factor``, ``linewidth_MHz``, ``gain_peak_per_W_per_m`` = ``Re G^``,
+    ``gain_dispersive_per_W_per_m`` = ``Im G^``, ``gain_peak_energy_per_W_per_m``, ``residue_ratio``,
+    ``fano_asymmetry``), ``warnings`` (strings), ``curves`` ({method: (f, G)}) and ``diagnostics``."""
+
+    def __init__(self, f, G, method, requested, reason, lines, warnings, curves, diagnostics):
+        self.frequency_GHz = np.asarray(f, float)
+        self.gain_per_W_per_m = np.asarray(G, float)
+        self.method, self.requested, self.reason = method, requested, reason
+        self.lines, self.warnings, self.curves, self.diagnostics = lines, warnings, curves, diagnostics
+
+    @property
+    def peak(self) -> tuple[float, float]:
+        """(frequency in GHz, gain in 1/(W m)) of the largest sample."""
+        k = int(np.argmax(self.gain_per_W_per_m))
+        return float(self.frequency_GHz[k]), float(self.gain_per_W_per_m[k])
+
+    def lines_frame(self):
+        """:attr:`lines` as a pandas DataFrame (complex ``residue_ratio`` kept as complex)."""
+        import pandas as pd
+
+        return pd.DataFrame(self.lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        """The ``brillouin.gain_spectrum`` record of ``results.json`` plus method, lines and warnings."""
+        f0, g0 = self.peak
+        return {"method": self.method, "requested": self.requested, "reason": self.reason,
+                "frequency_GHz": self.frequency_GHz.tolist(), "gain_per_W_per_m": self.gain_per_W_per_m.tolist(),
+                "peak_frequency_GHz": f0, "peak_gain_per_W_per_m": g0, "warnings": list(self.warnings),
+                "lines": [{k: ([v.real, v.imag] if isinstance(v, complex) else v) for k, v in ln.items()}
+                          for ln in self.lines]}
+
+    def plot(self, ax=None, path: str | None = None, log: bool = False, lines: bool = True):
+        """Every computed curve (the method used drawn thick) and, with ``lines``, a marker per resonance
+        at its peak gain ``Re G^``."""
+        from .plotting import plot_gain
+
+        return plot_gain(self, ax=ax, path=path, log=log, lines=lines)
+
+    def __repr__(self) -> str:
+        f0, g0 = self.peak
+        return (f"GainSpectrum({self.method}, {len(self.frequency_GHz)} points, peak {g0:.4g} 1/(W m) at "
+                f"{f0:.5f} GHz, {len(self.warnings)} warning(s))")
 
 
 # =============================================================================== chi2

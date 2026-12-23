@@ -156,6 +156,152 @@ def modal_gain_spectrum(f_GHz, analysis: dict[str, Any], modes=None) -> np.ndarr
     return analysis["prefactor"] * np.imag((R[None, :] / den).sum(axis=1))
 
 
+#: gain methods of ``brillouin.method`` (``auto`` picks one of the other three, :func:`choose_method`)
+GAIN_METHODS = ("auto", "energy", "modal", "driven")
+#: labels used in results, plots and the UI
+GAIN_METHOD_LABELS = {"energy": "energy-normalised Lorentzians", "modal": "left/right modal sum",
+                      "driven": "driven problem"}
+
+
+def gain_lines(analysis: dict[str, Any], couplings: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """One record per resonance of a left/right analysis (:meth:`BrillouinCoupling.modal_analysis`):
+    ``acoustic_mode``, ``frequency_GHz`` (real part of the complex resonance), ``frequency_imag_GHz``,
+    ``linewidth_MHz`` (FWHM ``gamma/2 pi``), ``quality_factor`` (``Re Omega / gamma``), ``gain_peak_per_W_per_m``
+    (``Re G^``), ``gain_dispersive_per_W_per_m`` (``Im G^``: the residue in gain units is ``G^``, so that
+    ``G_m(Omega) = Im[G^ (gamma/2) / (Omega_m - Omega - i gamma/2)]``), ``fano_asymmetry`` and, from the
+    matching ``couplings`` record, ``gain_peak_energy_per_W_per_m`` (energy-normalised peak),
+    ``residue_ratio`` (complex, 1 for a Hermitian problem) and ``family``."""
+    by_mode = {c["acoustic_mode"]: c for c in (couplings or [])}
+    out = []
+    for k, idx in enumerate(analysis["index"]):
+        gh = complex(analysis["gain_complex_per_W_per_m"][k])
+        ok = np.isfinite(gh.real)
+        c = by_mode.get(idx, {})
+        rr = c.get("residue_ratio")
+        qf = float(analysis["quality_factor"][k])
+        out.append({
+            "acoustic_mode": int(idx), "family": c.get("family"),
+            "frequency_GHz": float(analysis["frequency_GHz"][k]),
+            "frequency_imag_GHz": float(analysis["frequency_imag_GHz"][k]),
+            "linewidth_MHz": float(analysis["linewidth_MHz"][k]),
+            "quality_factor": qf if np.isfinite(qf) else None,
+            "gain_peak_per_W_per_m": gh.real if ok else None,
+            "gain_dispersive_per_W_per_m": gh.imag if ok else None,
+            "fano_asymmetry": gh.imag / gh.real if ok and gh.real != 0 else None,
+            "gain_peak_energy_per_W_per_m": c.get("gain_peak_per_W_per_m"),
+            "residue_ratio": complex(*rr) if rr else None,
+        })
+    return out
+
+
+def gain_diagnostics(analysis: dict[str, Any], hermitian: bool, *, range_GHz: tuple[float, float] | None = None,
+                     significant: float = 1e-2, low_q: float = 50.0, pml_force: float = 1e-4,
+                     gram: float = 0.1) -> dict[str, Any]:
+    """What decides the gain method, from a left/right analysis.  ``range_GHz``: only lines whose
+    resonance (within one linewidth) falls in the spectrum range count as significant.
+
+    * ``significant``: positions of the lines with ``|G^| >= significant`` x the strongest;
+    * ``overlapping``: pairs of significant lines closer than their mean linewidth
+      (``|f_1 - f_2| < (FWHM_1 + FWHM_2)/2``): ``(k1, k2, separation / mean linewidth)``; only for a
+      non-Hermitian problem (with one loss tangent the Lorentzians add exactly) and not for degenerate
+      pairs (separation below 10% of the linewidth: numerically split degenerate modes);
+    * ``low_q``: significant lines with a quality factor below ``low_q`` (strongly leaky or lossy);
+    * ``unpaired_significant``: modes without a left vector, missing from the modal sum;
+    * ``force_fraction_in_pml``: share of ``|b|^2`` inside the acoustic PML;
+    * ``gram_offdiagonal_max``: largest normalised off-diagonal ``y_n^T M u_m`` (near-degenerate modes).
+    """
+    gh = np.abs(np.nan_to_num(np.asarray(analysis["gain_complex_per_W_per_m"], complex)))
+    f = np.asarray(analysis["frequency_GHz"], float)
+    lw = np.asarray(analysis["linewidth_MHz"], float) * 1e-3
+    if range_GHz is not None:
+        gh = np.where((f + lw >= range_GHz[0]) & (f - lw <= range_GHz[1]), gh, 0.0)
+    sig = [int(k) for k in np.flatnonzero(gh >= significant * gh.max())] if gh.size and gh.max() > 0 else []
+    qf = np.asarray(analysis["quality_factor"], float)
+    over = []
+    srt = sorted(sig, key=lambda k: f[k])
+    for a, b in zip(srt, srt[1:]):
+        mean = 0.5 * (lw[a] + lw[b])
+        r = abs(f[b] - f[a]) / mean if mean > 0 else np.inf
+        # a Hermitian problem (one loss tangent) adds Lorentzians exactly; degenerate pairs (r ~ 0, e.g.
+        # the two flexural modes of a rod) are one line handled by the Gram inverse
+        if not hermitian and 0.1 < r < 1.0:
+            over.append((a, b, float(r)))
+    return {
+        "hermitian": bool(hermitian), "significant": sig, "overlapping": over,
+        "low_q": [k for k in sig if np.isfinite(qf[k]) and qf[k] < low_q], "low_q_threshold": float(low_q),
+        "unpaired_significant": list(analysis.get("unpaired") or []),
+        "force_fraction_in_pml": float(analysis.get("force_fraction_in_pml") or 0.0),
+        "pml_force_threshold": float(pml_force),
+        "gram_offdiagonal_max": float(analysis.get("gram_offdiagonal_max") or 0.0), "gram_threshold": float(gram),
+    }
+
+
+def choose_method(requested: str, diagnostics: dict[str, Any]) -> tuple[str, str]:
+    """The gain method to use and why. ``auto``: ``energy`` for a Hermitian elastic problem (uniform
+    loss tangent, no viscosity, no PML: the Lorentzians are exact and equal the left/right sum),
+    ``driven`` when a significant line has ``Q`` below the threshold or modes have no left vector
+    (strongly leaky bands, where the modal sum converges slowly), ``modal`` otherwise (lossy or leaky
+    lines, PML present)."""
+    req = str(requested or "auto").lower()
+    if req not in GAIN_METHODS:
+        raise ValueError(f"brillouin.method must be one of {', '.join(GAIN_METHODS)}, not {requested!r}")
+    if req != "auto":
+        return req, "requested"
+    d = diagnostics
+    if d["hermitian"]:
+        return "energy", ("Hermitian elastic problem (uniform loss tangent, no viscosity, no PML): the "
+                          "energy-normalised Lorentzians are exact")
+    if d["low_q"]:
+        return "driven", (f"{len(d['low_q'])} significant line(s) with Q < {d['low_q_threshold']:g} (strongly "
+                          "leaky or lossy band): the modal sum converges slowly there")
+    if d["unpaired_significant"]:
+        return "driven", "modes without a left eigenvector are missing from the modal sum"
+    return "modal", "lossy or leaky modes (viscosity or PML): left/right modal sum with complex residues"
+
+
+def gain_warnings(method: str, diagnostics: dict[str, Any], analysis: dict[str, Any],
+                  range_GHz: tuple[float, float] | None = None, check_top: bool = True) -> list[str]:
+    """Plain-text warnings about the gain spectrum computed with ``method`` (empty when nothing is off).
+    ``range_GHz`` with ``check_top`` (a range the user asked for) is checked against the modes solved
+    (warning when it goes beyond the highest mode by more than the mean spacing of the modes)."""
+    d = diagnostics
+    f = np.asarray(analysis["frequency_GHz"], float)
+    qf = np.asarray(analysis["quality_factor"], float)
+    idx = analysis["index"]
+    out = []
+    spacing = (f.max() - f.min()) / (f.size - 1) if f.size > 1 else 0.05 * (f.max() if f.size else 0.0)
+    if check_top and range_GHz is not None and f.size and range_GHz[1] > f.max() + spacing:
+        out.append(f"The spectrum goes up to {range_GHz[1]:.4g} GHz but the highest acoustic mode solved is at "
+                   f"{f.max():.4g} GHz: lines above it are missing from the energy-normalised and modal spectra "
+                   "(the driven problem has them). Solve more acoustic modes (acoustic_solver.num_modes) or "
+                   "narrow the range.")
+    if d["force_fraction_in_pml"] > d["pml_force_threshold"]:
+        out.append(f"{100 * d['force_fraction_in_pml']:.2g}% of the optical force lies inside the acoustic PML: the "
+                   "optical modes have not decayed before the layer (the optical problem has no PML). Enlarge the "
+                   "domain or move the PML away from the core.")
+    if d["overlapping"]:
+        pairs = ", ".join(f"modes {idx[a]}/{idx[b]} at {f[a]:.4f}/{f[b]:.4f} GHz (separation "
+                          f"{r:.2f} x mean linewidth)" for a, b, r in d["overlapping"][:4])
+        more = f" and {len(d['overlapping']) - 4} more" if len(d["overlapping"]) > 4 else ""
+        tail = (" Energy-normalised Lorentzians add intensities and miss their interference: use modal or driven."
+                if method == "energy" else " Lines interfere: the left/right sum and the driven problem include it.")
+        out.append(f"Overlapping lines: {pairs}{more}.{tail}")
+    if method == "energy" and not d["hermitian"]:
+        out.append("Energy-normalised gain of a non-Hermitian problem (viscosity or PML): int rho |u|^2 of a leaky "
+                   "mode grows with the domain, so the peak depends on where the PML starts. Use modal or driven.")
+    if method in ("energy", "modal") and d["low_q"]:
+        lst = ", ".join(f"mode {idx[k]} ({f[k]:.3f} GHz, Q {qf[k]:.3g})" for k in d["low_q"][:4])
+        out.append(f"Strongly leaky or lossy lines (Q < {d['low_q_threshold']:g}): {lst}. A modal sum converges "
+                   "slowly there (PML continuum); check with the driven problem.")
+    if method in ("energy", "modal") and d["unpaired_significant"]:
+        out.append(f"Modes {d['unpaired_significant']} have no left eigenvector and are left out of the modal sum.")
+    if d["gram_offdiagonal_max"] > d["gram_threshold"]:
+        out.append(f"Near-degenerate modes (largest normalised y_n^T M u_m off the diagonal "
+                   f"{d['gram_offdiagonal_max']:.2g}): handled with the Gram inverse, but individual residues are "
+                   "ill-conditioned; only their sum is meaningful.")
+    return out
+
+
 @dataclass
 class _Mats:
     eps: fem.Function     # DG0 (3,3) relative permittivity (lab frame)

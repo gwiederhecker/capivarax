@@ -45,7 +45,21 @@ class BrillouinTab:
         self.br_deg = pn.widgets.IntSlider(name="Degree (Lagrange)", start=1, end=4, value=2, width=150)
         self.br_target = pn.widgets.FloatInput(name="Frequency target (GHz, blank = lowest)", value=None, step=0.5,
                                                width=230)
-        self.br_qm = pn.widgets.FloatInput(name="Mechanical Q_m", value=1000.0, start=1.0, step=100, width=130)
+        self.br_qm = pn.widgets.FloatInput(name="Mechanical Q_m (blank = none)", value=1000.0, start=1.0, step=100,
+                                           width=190)
+        self.br_visc = pn.widgets.Checkbox(name="Material viscosity (η tensors)", value=False, align="end")
+        self.br_pml = pn.widgets.Checkbox(name="Acoustic PML (the Structure's PML; acts on the elastic problem only)",
+                                          value=False)
+        self.br_method = pn.widgets.Select(
+            name="Gain method", value="auto", width=260,
+            options={"Auto (recommended)": "auto", "Energy-normalised Lorentzians": "energy",
+                     "Left/right modal sum": "modal", "Driven problem": "driven"})
+        self.br_driven = pn.widgets.Checkbox(name="Also solve the driven problem (overlay)", value=False, align="end")
+        self.br_dpts = pn.widgets.IntInput(name="Driven: uniform points", value=101, start=2, end=5000, step=20,
+                                           width=160)
+        self.br_method_note = note("")
+        for w in (self.br_method, self.br_qm, self.br_visc, self.br_pml):
+            w.param.watch(lambda e: self._br_method_hint(), "value")
         self.br_f0 = pn.widgets.FloatInput(name="Spectrum from (GHz)", value=None, step=0.5, width=140)
         self.br_f1 = pn.widgets.FloatInput(name="to (GHz, blank = auto)", value=None, step=0.5, width=160)
         self.br_maps = pn.widgets.Checkbox(name="Save integrand maps for the significant modes (FEM .npz)", value=True)
@@ -93,7 +107,9 @@ class BrillouinTab:
             pn.Row(self.br_nopt, self.br_wl, self.br_pump, self.br_stokes),
             self.br_q_note,
             pn.Row(self.br_nac, self.br_deg, self.br_target),
-            pn.Row(self.br_qm, self.br_f0, self.br_f1),
+            pn.Row(self.br_qm, self.br_visc), self.br_pml,
+            pn.Row(self.br_method, self.br_dpts, self.br_driven),
+            pn.Row(self.br_f0, self.br_f1), self.br_method_note,
             self.br_maps,
             pn.Row(self.br_run, self.br_cancel), self.br_progress, self.br_status,
             width=620)
@@ -110,11 +126,18 @@ class BrillouinTab:
         br_refresh.on_click(lambda e: self._refresh_results_list())
         self.br_summary = pn.pane.Markdown("No Brillouin results loaded.")
         self.br_tiles = pn.pane.HTML("")
+        self.br_warn = pn.pane.HTML("")
         self.br_opt_table = pn.widgets.Tabulator(pd.DataFrame(), height=150, show_index=False, disabled=True,
                                                  pagination=None, layout="fit_data_table")
         self.br_logy = pn.widgets.Checkbox(name="log scale", value=True, align="end")
-        self.br_qm_view = pn.widgets.FloatInput(name="Q_m for the plot", value=None, start=1.0, step=100, width=140)
-        for w in (self.br_logy, self.br_qm_view):
+        self.br_qm_view = pn.widgets.FloatInput(name="Q_m for the energy curve", value=None, start=1.0, step=100,
+                                                width=170)
+        self.br_show = pn.widgets.CheckButtonGroup(name="Curves", options={"Energy-normalised": "energy",
+                                                                           "Left/right modal": "modal",
+                                                                           "Driven": "driven"},
+                                                   value=["energy", "modal", "driven"], button_type="primary",
+                                                   button_style="outline", align="end")
+        for w in (self.br_logy, self.br_qm_view, self.br_show):
             w.param.watch(lambda e: self._br_plot(), "value")
         self.br_fig = pn.pane.Plotly(height=420)
         self.br_fig.param.watch(self._br_click, "click_data")
@@ -133,9 +156,9 @@ class BrillouinTab:
                                                button_type="primary", width=300, disabled=True)
         results = card(
             "Results",
-            pn.Row(self.br_res_select, br_refresh), self.br_summary, self.br_tiles,
+            pn.Row(self.br_res_select, br_refresh), self.br_summary, self.br_tiles, self.br_warn,
             pn.pane.Markdown("**Optical modes** (pump and Stokes marked)"), self.br_opt_table,
-            pn.Row(self.br_logy, self.br_qm_view), self.br_fig,
+            pn.Row(self.br_show, self.br_logy, self.br_qm_view), self.br_fig,
             note("Click a marker or a row to see that acoustic mode's overlap components and maps. Overlaps are "
                  "∫f dA = Q / (max|u| √(P_p P_s)) in mN/(W m) (APL Photonics 4, 071101, Eq. 9); G/Q_m = 2ω |∫f|² / "
                  "(m_eff Ω²). The phase of each acoustic mode makes the moving-boundary overlap real positive."),
@@ -157,13 +180,22 @@ class BrillouinTab:
             wl = M.wavelengths_of(cfg) if M.physics_of(cfg) == "optical" else []
             if wl:
                 self.br_wl.value = float(wl[0])
+            self._br_method_hint()
             return
         b = cfg.get("brillouin") or {}
         a = cfg.get("acoustic_solver") or {}
         self.br_scatter.value = str(b.get("scattering", "backward"))
         self.br_pump.value = int(b.get("pump_mode", 0))
         self.br_stokes.value = int(b.get("stokes_mode", 0))
-        self.br_qm.value = float(b.get("mechanical_q", 1000.0))
+        qm = b.get("mechanical_q", 1000.0)
+        self.br_qm.value = None if qm is None else float(qm)
+        self.br_visc.value = bool(b.get("viscosity", False))
+        self.br_pml.value = bool((cfg.get("geometry") or {}).get("pml"))
+        self.br_method.value = str(b.get("method", "auto"))
+        dv = b.get("driven", False)
+        self.br_driven.value = bool(dv)
+        if isinstance(dv, dict) and dv.get("points"):
+            self.br_dpts.value = int(dv["points"])
         sp = b.get("spectrum") or {}
         self.br_f0.value, self.br_f1.value = sp.get("start_GHz"), sp.get("stop_GHz")
         self.br_maps.value = str(b.get("maps", "significant")).lower() not in ("none", "false")
@@ -174,6 +206,7 @@ class BrillouinTab:
         wl = M.wavelengths_of(cfg)
         if wl:
             self.br_wl.value = float(wl[0])
+        self._br_method_hint()
 
     def _br_input(self) -> dict[str, Any]:
         cfg = self.cfg
@@ -188,8 +221,34 @@ class BrillouinTab:
             pump_mode=int(self.br_pump.value), stokes_mode=int(self.br_stokes.value),
             optical_modes=int(self.br_nopt.value), wavelength=float(self.br_wl.value or 1.55),
             acoustic_modes=int(self.br_nac.value), degree=int(self.br_deg.value), boundary=boundary,
-            frequency_target_GHz=self.br_target.value, mechanical_q=float(self.br_qm.value or 1000.0),
-            spectrum=(self.br_f0.value, self.br_f1.value), maps=bool(self.br_maps.value))
+            frequency_target_GHz=self.br_target.value, mechanical_q=self.br_qm.value or None,
+            spectrum=(self.br_f0.value, self.br_f1.value), maps=bool(self.br_maps.value),
+            method=self.br_method.value, viscosity=bool(self.br_visc.value), pml=bool(self.br_pml.value),
+            driven=bool(self.br_driven.value),
+            driven_points=int(self.br_dpts.value) if int(self.br_dpts.value or 101) != 101 else None)
+
+    def _br_method_hint(self) -> None:
+        """What auto will do with the current loss settings, and what each choice costs."""
+        has_pml = bool((self.cfg.get("geometry") or {}).get("pml"))
+        pml = bool(self.br_pml.value) and has_pml
+        lossy = pml or bool(self.br_visc.value)
+        m = self.br_method.value
+        txt = []
+        if self.br_pml.value and not has_pml:
+            txt.append("No PML is set in <b>Structure</b>: the run has none.")
+        if not lossy and not self.br_qm.value:
+            txt.append("<b>No loss at all</b> (no Q_m, viscosity or PML): the lines have zero width.")
+        if m == "auto":
+            txt.append("Auto: " + ("<b>left/right modal sum</b>, or the <b>driven problem</b> if a significant line has "
+                                   "Q &lt; 50 (strongly leaky band)." if lossy else
+                                   "<b>energy-normalised Lorentzians</b> (Hermitian problem: exact, and equal to the "
+                                   "left/right sum)."))
+        elif m == "energy" and lossy:
+            txt.append("With viscosity or a PML the energy-normalised peak depends on the domain size; prefer modal.")
+        if m == "driven" or self.br_driven.value or m == "auto" and lossy:
+            txt.append("The driven problem costs one sparse LU per frequency: the uniform points plus 15 around "
+                       "every significant line, over the spectrum range.")
+        self.br_method_note.object = "<div class='cx-note'>" + " ".join(txt) + "</div>"
 
     def _br_q_estimate(self) -> None:
         """q from the optical results shown in Modes, when they are at the chosen wavelength."""
@@ -438,28 +497,45 @@ class BrillouinTab:
               ("Pump n_eff", f"{opt.get('pump', {}).get('neff', float('nan')):.6f}"),
               ("Stokes n_eff", f"{opt.get('stokes', {}).get('neff', float('nan')):+.6f}"),
               ("Acoustic q", f"{b.get('wavenumber_per_um', float('nan')):.5g} /µm"),
-              ("Q_m", f"{b.get('mechanical_q', float('nan')):g}")]
+              ("Q_m", "none" if b.get("mechanical_q") is None else f"{b['mechanical_q']:g}")]
+        meth = r.method
+        lossy = [k for k, v in (("viscosity", (b.get("loss") or {}).get("viscosity")),
+                                ("PML", (b.get("loss") or {}).get("pml"))) if v]
+        if lossy:
+            tl.append(("Loss", " + ".join(lossy)))
+        tl.append(("Gain method", meth["used"] + (" (auto)" if meth.get("requested") == "auto" else "")))
         if st:
-            tl += [("Strongest mode", f"{st['acoustic_mode']} at {st['frequency_GHz']:.5f} GHz"),
-                   ("Peak gain", f"{st['gain_peak_per_W_per_m']:.4g} 1/(W m)")]
+            tl.append(("Strongest mode", f"{st['acoustic_mode']} at {st['frequency_GHz']:.5f} GHz"))
+        pk = r.peak()
+        if pk:
+            tl.append(("Peak gain", f"{pk[1]:.4g} 1/(W m) at {pk[0]:.5f} GHz"))
         self.br_tiles.object = tiles_html(tl)
+        self.br_warn.object = self._br_warn_html(meth, r.warnings)
+        self._syncing = True
+        try:
+            self.br_show.value = list(dict.fromkeys(["energy", "modal", "driven"] if r.nonhermitian else [meth["used"]]))
+        finally:
+            self._syncing = False
         od = pd.DataFrame(r.optical_rows())
         self.br_opt_table.value = od
         self.br_opt_table.formatters = {c: NumberFormatter(format=_num_format(c)) for c in od.columns
                                         if od[c].dtype.kind == "f"}
         df = pd.DataFrame(self.br_rows)
-        for c in ("G_over_Qm_per_W_per_m", "G_peak_per_W_per_m", "m_eff_kg_per_m"):
+        for c in ("G_over_Qm_per_W_per_m", "G_peak_per_W_per_m", "G_peak_LR_per_W_per_m", "m_eff_kg_per_m", "Q",
+                  "linewidth_MHz", "fano"):
             if c in df:  # numbro has no exponent format: keep 4 significant digits, shown as plain text
                 df[c] = [float(f"{v:.4g}") if v is not None else None for v in df[c]]
         self._syncing = True
         try:
             self.br_table.value = df
-            fm: dict[str, Any] = {c: {"type": "plaintext"} for c in ("G_over_Qm_per_W_per_m", "G_peak_per_W_per_m",
-                                                                    "m_eff_kg_per_m")}
+            fm: dict[str, Any] = {c: {"type": "plaintext"} for c in (
+                "G_over_Qm_per_W_per_m", "G_peak_per_W_per_m", "G_peak_LR_per_W_per_m", "m_eff_kg_per_m", "Q",
+                "linewidth_MHz", "fano")}
             fm.update({c: NumberFormatter(format="0.0000") for c in df.columns if c.endswith("mN_per_W_per_m")})
             fm["frequency_GHz"] = NumberFormatter(format="0.00000")
             self.br_table.formatters = {c: f for c, f in fm.items() if c in df.columns}
-            best = int(np.argmax(df["G_over_Qm_per_W_per_m"].to_numpy())) if len(df) else None
+            key = "G_peak_LR_per_W_per_m" if r.nonhermitian and "G_peak_LR_per_W_per_m" in df else "G_over_Qm_per_W_per_m"
+            best = int(np.nanargmax(pd.to_numeric(df[key], errors="coerce").fillna(-np.inf).to_numpy())) if len(df) else None
             self.br_table.selection = [best] if best is not None else []
         finally:
             self._syncing = False
@@ -472,11 +548,27 @@ class BrillouinTab:
             return
         sel = self.br_table.selection[0] if self.br_table.selection else None
         qm = self.br_qm_view.value
-        f, G = r.spectrum(q_m=qm) if qm else r.spectrum()
+        curves = r.curves(q_m=qm)
+        used = r.method["used"]
+        shown = {k: v for k, v in curves.items() if k in (self.br_show.value or []) or k == used}
+        f, G = curves.get(used, curves["energy"])
         rows = self.br_rows
         if qm:
             rows = [{**row, "G_peak_per_W_per_m": row["G_over_Qm_per_W_per_m"] * qm} for row in rows]
-        self.br_fig.object = P.gain_spectrum_figure(f, G, rows, selected=sel, log=bool(self.br_logy.value))
+        peak_key = "G_peak_LR_per_W_per_m" if used != "energy" else "G_peak_per_W_per_m"
+        self.br_fig.object = P.gain_spectrum_figure(f, G, rows, selected=sel, log=bool(self.br_logy.value),
+                                                    curves=shown, used=used, peak_key=peak_key)
+
+    @staticmethod
+    def _br_warn_html(meth: dict[str, Any], warnings: list[str]) -> str:
+        why = html.escape(str(meth.get("reason") or ""))
+        out = (f"<div class='cx-note'><b>Gain method: {html.escape(meth.get('label') or meth['used'])}</b>"
+               + (f" ({why})" if why and why != "requested" else "") + "</div>")
+        if warnings:
+            items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
+            out += ("<div style='border-left:4px solid #d97706;background:#fff7ed;padding:6px 10px;margin:6px 0;"
+                    f"font-size:0.9em'><b>Warnings</b><ul style='margin:4px 0 0 0'>{items}</ul></div>")
+        return out
 
     def _br_click(self, event) -> None:
         pts = (event.new or {}).get("points") or []
