@@ -47,8 +47,8 @@ from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
-__all__ = ["optical", "acoustic", "brillouin", "load", "OpticalSimulation", "AcousticSimulation",
-           "BrillouinSimulation", "OpticalMode", "AcousticMode", "Matrices", "DofInfo", "MeshData",
+__all__ = ["optical", "acoustic", "brillouin", "chi2", "load", "OpticalSimulation", "AcousticSimulation",
+           "BrillouinSimulation", "Chi2Simulation", "OpticalMode", "AcousticMode", "Matrices", "DofInfo", "MeshData",
            "sweep", "SweepResult", "mesh_convergence"]
 
 
@@ -1146,6 +1146,92 @@ class BrillouinSimulation:
         return FEMField(overlap_maps(self.coupling_solver, amode.raw, rec))
 
 
+# =============================================================================== chi2
+class Chi2Simulation:
+    """Second-order overlaps (SHG, SFG, DFG, SPDC) between modes of one guide (:mod:`capivarax.chi2`).
+
+    >>> c = api.chi2(model)
+    >>> res = c.run("shg", 1.55, num_modes=6)                 # every combination of the modes
+    >>> best = res["couplings"][0]                            # sorted by kappa
+    >>> best["eta_qpm_percent_per_W_cm2"], best["qpm_period_um"], best["crystal_components"]["d33"]
+    >>> b = c.dispersion(0.74, 1.65, points=21, num_modes=6)  # branches linked by field overlap
+    >>> t = c.tuning(res, best, b, length_mm=5)               # phase matching against wavelength
+    """
+
+    def __init__(self, src: Any, base_dir: str | None = None):
+        from .chi2 import Chi2Coupling
+
+        self.optical = src if isinstance(src, OpticalSimulation) else OpticalSimulation(src, base_dir)
+        if self.optical.symmetry:
+            raise ValueError("chi2 does not support geometry.symmetry yet")
+        self.coupler = Chi2Coupling(self.optical.solver)
+
+    def coupling(self, m1: OpticalMode, m2: OpticalMode, m3: OpticalMode, process: str = "shg",
+                 qpm: dict[str, Any] | None = None, length_mm: float = 10.0) -> dict[str, Any]:
+        """The record of one triplet with ``omega_3 = omega_1 + omega_2`` (keys as in ``results.json``;
+        components as complex numbers).  In SHG give the same mode twice for one-mode pumping."""
+        w = (m1.wavelength, m2.wavelength, m3.wavelength)
+        if abs(1 / w[0] + 1 / w[1] - 1 / w[2]) > 1e-9 / w[2]:
+            raise ValueError(f"the wavelengths {w} um do not conserve energy (1/l3 = 1/l1 + 1/l2)")
+        c = self.coupler
+        T = c.products([c.fields(m1.raw)], [c.fields(m2.raw)], [c.fields(m3.raw)])[:, 0, 0, 0]
+        return c.record(T, (m1.raw, m2.raw, m3.raw), w, process, qpm, length_mm)
+
+    def run(self, process: str = "shg", wavelength: float | None = None, signal: float | None = None,
+            num_modes: int | None = None, qpm: dict[str, Any] | None = None, length_mm: float = 10.0) -> dict[str, Any]:
+        """Modes at the wavelengths of the process and every coupling, strongest first:
+        ``{"process", "wavelengths_um", "roles", "modes": (list1, list2, list3), "couplings"}``.
+        ``wavelength`` / ``signal`` as in :func:`capivarax.chi2.process_waves`."""
+        from .chi2 import ROLES, process_waves
+
+        waves = process_waves(process, self.optical._wl(wavelength), signal)
+        at = {w: self.optical.solve(w, num_modes) for w in sorted(set(waves))}
+        lists = tuple(at[w] for w in waves)
+        recs = self.coupler.couplings([[m.raw for m in l] for l in lists], waves, process, qpm, length_mm)
+        recs.sort(key=lambda r: -r["kappa_per_sqrtW_cm"])
+        return {"process": process, "wavelengths_um": waves, "roles": ROLES[process], "modes": lists, "couplings": recs}
+
+    def dispersion(self, start_um: float, stop_um: float, points: int = 21, num_modes: int | None = None,
+                   verbose: bool = False) -> list[dict[str, list]]:
+        """Dispersion tables (n_eff, n_g, beta_2, ...) of every mode branch on a grid uniform in frequency."""
+        from .chi2 import _ModeSampler, branch_table, track_branches
+
+        wl = 1 / np.linspace(1 / stop_um, 1 / start_um, int(points))
+        sam = _ModeSampler(self.optical.solver, [r["tag"] for r in self.coupler.regions])
+        br, _ = track_branches(self.optical.solver, wl, int(num_modes or self.optical.num_modes), self.optical.n_target,
+                               sam, verbose=verbose)
+        return [branch_table(b) for b in br]
+
+    @staticmethod
+    def tuning(result: dict[str, Any], coupling: dict[str, Any], branches: list[dict[str, list]], length_mm: float = 10.0,
+               period_um: float | None = None, order: int = 1, duty: float = 0.5, **kw) -> dict[str, Any]:
+        """:func:`capivarax.chi2.tuning_curve` of a coupling of :meth:`run` on the tables of
+        :meth:`dispersion` (the branch of every wave: nearest n_eff at its wavelength)."""
+        from .chi2 import C0, branch_beta, qpm_factor, tuning_curve
+
+        waves, p = result["wavelengths_um"], result["process"]
+        tabs = []
+        for wl, n in zip(waves, coupling["neff"]):
+            w = 2 * np.pi * C0 / (wl * 1e-6)
+            d = [abs(float(branch_beta(t)(w)) * C0 / w - n) if len(t["wavelength_um"]) > 1 else np.nan for t in branches]
+            if not np.isfinite(d).any() or np.nanmin(d) > 2e-3:
+                raise ValueError(f"no branch passes through n_eff = {n:.5f} at {wl:g} um")
+            tabs.append(branches[int(np.nanargmin(d))])
+        pump, sig = {"shg": (waves[0], None), "sfg": (waves[0], waves[1])}.get(p, (waves[2], waves[0]))
+        return tuning_curve(p, tabs, pump, sig, coupling["kappa_per_sqrtW_cm"] * qpm_factor(order, duty), length_mm,
+                            period_um, order, **kw)
+
+    def maps(self, m1: OpticalMode, m2: OpticalMode, m3: OpticalMode, process: str = "shg"):
+        """Integrands of one triplet as a :class:`FEMField` (``f_d11`` ... crystal axes, ``fl_d11`` ... lab axes)."""
+        from .chi2 import integrand_maps, kappa_scale
+        from .femfield import FEMField
+
+        rec = self.coupling(m1, m2, m3, process)
+        regs = [{"tag": r["tag"], "rotation": r["R"], "d_crystal_pm_per_V": r["d"]} for r in self.coupler.regions]
+        scale = kappa_scale(process, (m1.wavelength, m2.wavelength, m3.wavelength), process == "shg" and m1.index == m2.index)
+        return FEMField(integrand_maps(m1.field(), m2.field(), m3.field(), regs, scale, complex(*rec["phase"])))
+
+
 # =============================================================================== constructors
 def optical(src: Any, base_dir: str | None = None, comm=None) -> OpticalSimulation:
     """Live optical simulation from a :class:`~capivarax.builder.Model`, an input dict or a YAML path."""
@@ -1162,14 +1248,21 @@ def brillouin(src: Any, base_dir: str | None = None, acoustic_settings: dict[str
     return BrillouinSimulation(src, base_dir, acoustic_settings)
 
 
+def chi2(src: Any, base_dir: str | None = None) -> Chi2Simulation:
+    """Second-order overlaps (SHG, SFG, DFG, SPDC) between the modes of one guide."""
+    return Chi2Simulation(src, base_dir)
+
+
 def load(src: Any, base_dir: str | None = None):
-    """The simulation matching the input's ``physics`` (optical, acoustic or brillouin)."""
+    """The simulation matching the input's ``physics`` (optical, acoustic, brillouin or chi2)."""
     cfg, bd = _as_cfg(src, base_dir)
     phys = str(cfg.get("physics", "optical")).lower()
     if phys == "acoustic":
         return AcousticSimulation(cfg, bd)
     if phys == "brillouin":
         return BrillouinSimulation(cfg, bd)
+    if phys == "chi2":
+        return Chi2Simulation(cfg, bd)
     return OpticalSimulation(cfg, bd)
 
 

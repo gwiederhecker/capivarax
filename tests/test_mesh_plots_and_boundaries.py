@@ -269,10 +269,10 @@ def test_app_physics_switch_and_boundary_picking(tmp_path):
     app = App(str(tmp_path))
     app.view()
     names = app._tab_names()
-    assert names[-2:] == ["Sweeps", "Brillouin"] and app._tab_items()[3][1].objects[0] is app.tab_boundaries
+    assert names[-3:] == ["Sweeps", "Chi2 (SHG, SPDC)", "Brillouin"] and app._tab_items()[3][1].objects[0] is app.tab_boundaries
     app._load_text(M.dump_input(copy.deepcopy(ACOUSTIC)))
     assert app.physics.value == "mechanical"
-    assert app._tab_names() == names[:-2] + ["Brillouin"] and len(app.tabs.objects) == 8
+    assert app._tab_names() == names[:-3] + ["Brillouin"] and len(app.tabs.objects) == 8
     assert app._tab_items()[3][1].objects[0] is app.tab_ac_boundaries
     assert app.void_mats == {"vac"}
     assert app.bc_spec["segments"][0]["at"] == [0.3, -0.6]

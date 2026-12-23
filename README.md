@@ -40,6 +40,9 @@ GPL-3.0-or-later.
   at the phase-matched q on the same mesh, anisotropic photoelastic + roto-optic + moving-boundary overlaps
   with every tensor component reported, gain per mode and gain spectrum; silica rod vs APL Photonics 4,
   071101 (2019) Fig. 9 (`docs/brillouin.md`, `validation/silica_rod_brillouin.py`).
+* Second-order processes, `physics: chi2`: SHG, SFG, DFG and SPDC overlap integrals between modes, split by
+  `d_iJ` component (crystal or lab axes) with integrand maps, broadband dispersion linked into branches and
+  phase-matching curves (`docs/chi2.md`, `validation/chi2_shg_tfln.py`).
 * Python geometry API (`capivarax.builder`): build cross-sections from shapes in a script and emit the
   input YAML, with checks, a quick plot and the exact mesh (`docs/python_api.md`, `examples/python/`);
   `CLAUDE.md` is the guide for writing geometry scripts with Claude.
@@ -136,6 +139,7 @@ A = sim.matrices()                        # K0, K1, K2, M as scipy.sparse
 * `docs/dispersion.md`: GVD, D_int and gamma: method, input, output, validation.
 * `docs/fem_fields.md`: saved mode fields in native FEM form (`fem_*.npz`: nodes, triangles, nodal values) and how to read, evaluate and integrate them.
 * `docs/brillouin.md`: Brillouin gain: pump/Stokes choice, phase matching, coupling formulas (anisotropic), normalisation, outputs, validation.
+* `docs/chi2.md`: SHG, SFG, DFG and SPDC: formulas, d tensors, input, contributions by component, phase matching, limits.
 * `docs/cylindrical.md`: axisymmetric resonators (rings, disks, rods) in cylindrical coordinates: azimuthal order m (optics), eigenfrequency at given m (acoustics), tensors, PML, infinite-cylinder benchmarks.
 * `docs/twist.md`: helically twisted guides (helicoidal coordinates), angular momentum, PCF example.
 * `docs/validation.md`: what is validated, to what accuracy, and what is not.

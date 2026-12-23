@@ -127,6 +127,10 @@ materials:
       n2: [[0.532, 8.25e-19], [1.064, 9.33e-20]]
       reference: "R. DeSalvo et al., IEEE J. Quantum Electron. 32, 1324 (1996), doi:10.1109/3.511545; E along c, Z-scan"
       data_source: "refractiveindex.info main/LiNbO3/n2/DeSalvo.yml (CC0)"
+      # chi2/2 in crystal axes (pm/V); 3m completes d15 = d24 = d32 = d31 (Kleinman), d16 = d21 = -d22
+      d_pm_per_V: {d22: 2.2, d31: -4.6, d33: -25.0}
+      point_group: 3m
+      d_reference: "values used by C. Wang et al., Optica 5, 1438 (2018), doi:10.1364/OPTICA.5.001438, for SHG of 1.55 um; dispersive: 20.5 pm/V for d33 at 2.05 um in M. Jankowski et al., Optica 7, 40 (2020)"
     crystal_class: trigonal_3m
     optical:
       type: uniaxial
@@ -174,6 +178,11 @@ materials:
       n2: 2.40e-19
       reference: "R. DeSalvo et al., IEEE J. Quantum Electron. 32, 1324 (1996), doi:10.1109/3.511545; E along Y, 1064 nm"
       data_source: "refractiveindex.info main/KTiOPO4/n2/DeSalvo-beta.yml (CC0)"
+      # chi2/2 in crystal axes (pm/V), relative to d11 = 0.308 pm/V of quartz, +-10 %
+      d_pm_per_V: {d15: 2.04, d24: 3.92, d31: 2.76, d32: 4.74, d33: 18.5}
+      point_group: mm2
+      d_wavelength_um: 0.88
+      d_reference: "H. Vanherzeele, J. D. Bierlein, Opt. Lett. 17, 982 (1992), doi:10.1364/OL.17.000982; SHG of 0.88 um"
     crystal_class: orthorhombic_mm2
     optical:
       type: biaxial

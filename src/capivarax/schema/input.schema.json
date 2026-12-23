@@ -16,10 +16,11 @@
       "enum": [
         "optical",
         "acoustic",
-        "brillouin"
+        "brillouin",
+        "chi2"
       ],
       "default": "optical",
-      "description": "optical (default): electromagnetic modes at given wavelength(s). acoustic: elastic modes of the solid regions at given axial wavenumber(s) q; regions whose material has no density/stiffness are void (traction-free). brillouin: SBS gain between a pump and a Stokes optical mode (solver = optics, acoustic_solver = elastics, both on the same mesh) through every acoustic mode at the phase-matched q."
+      "description": "optical (default): electromagnetic modes at given wavelength(s). acoustic: elastic modes of the solid regions at given axial wavenumber(s) q; regions whose material has no density/stiffness are void (traction-free). brillouin: SBS gain between a pump and a Stokes optical mode (solver = optics, acoustic_solver = elastics, both on the same mesh) through every acoustic mode at the phase-matched q. chi2: second-order overlap integrals (SHG, SFG, DFG, SPDC) between the modes at the wavelengths of the process (docs/chi2.md)."
     },
     "materials": {
       "type": "object",
@@ -892,6 +893,148 @@
           "default": 0.001
         }
       }
+    },
+    "chi2": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "physics: chi2. Process, modes and phase matching (capivarax.chi2); `wavelength` is the fundamental (shg), the first input (sfg) or the high-frequency pump (dfg, spdc)",
+      "properties": {
+        "process": {
+          "enum": [
+            "shg",
+            "sfg",
+            "dfg",
+            "spdc"
+          ],
+          "default": "shg"
+        },
+        "signal_wavelength_um": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "sfg: second input; dfg, spdc: signal (spdc default: degenerate, 2 x pump). The idler follows from energy conservation"
+        },
+        "modes": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "selected mode of every wave, by index (decreasing n_eff at that wavelength); a wave left out takes the mode with the largest kappa. shg: fundamental, fundamental_b (default: same as fundamental; another one for type II), second_harmonic. sfg: pump, signal, sum. dfg, spdc: signal, idler, pump",
+          "properties": {
+            "fundamental": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fundamental_b": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "second_harmonic": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pump": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "signal": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sum": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "idler": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "couplings": {
+          "enum": [
+            "all",
+            "selected",
+            "none"
+          ],
+          "default": "all",
+          "description": "all: every combination of the solved modes; selected: only the selected triplet; none: modes and dispersion only"
+        },
+        "dispersion": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "start_um": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "exclusiveMinimum": 0
+                },
+                "stop_um": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "exclusiveMinimum": 0
+                },
+                "points": {
+                  "type": "integer",
+                  "minimum": 2,
+                  "default": 21
+                },
+                "num_modes": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "fields": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "with output.fields: save E of every mode at every wavelength"
+                }
+              }
+            }
+          ],
+          "default": false,
+          "description": "solve every mode over the band (default: from the shortest to the longest wavelength of the process with 10 % margin, uniform in frequency) and link them into branches by field overlap; gives n_eff, n_g, beta_2 and the phase-matching curve"
+        },
+        "length_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 10
+        },
+        "qpm": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "poling of the nonlinear crystal",
+          "properties": {
+            "order": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            },
+            "duty": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 1,
+              "default": 0.5
+            },
+            "period_um": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "description": "null: matched at the nominal wavelengths"
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -1408,6 +1551,53 @@
               "type": "string"
             },
             "data_source": {
+              "type": "string"
+            },
+            "d_pm_per_V": {
+              "description": "second-order tensor d = chi2/2 in crystal axes: named contracted components {d33: ...} (completed by point_group) or a 3x6 matrix",
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "patternProperties": {
+                    "^d[1-3][1-6]$": {
+                      "type": "number"
+                    }
+                  }
+                },
+                {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "array",
+                    "minItems": 6,
+                    "maxItems": 6,
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                }
+              ]
+            },
+            "point_group": {
+              "enum": [
+                "3m",
+                "mm2",
+                "4mm",
+                "6mm",
+                "43m",
+                "-43m",
+                "32"
+              ]
+            },
+            "d_reference": {
+              "type": "string"
+            },
+            "d_wavelength_um": {
+              "type": "number"
+            },
+            "d_data_source": {
               "type": "string"
             }
           }

@@ -824,7 +824,7 @@ class Model:
             jsonschema = None
         schema = _schema()
         if not any(k in cfg for k in ("wavelength", "wavenumber", "azimuthal_order")):
-            warnings.append("geometry only: set wavelength (optics, brillouin) or physics='acoustic' with "
+            warnings.append("geometry only: set wavelength (optics, brillouin, chi2) or physics='acoustic' with "
                             "wavenumber before running")
             schema = {k: v for k, v in schema.items() if k != "anyOf"}
         if jsonschema is not None:
@@ -1041,8 +1041,14 @@ class Model:
 
         return BrillouinSimulation(self, base_dir, acoustic_settings)
 
+    def chi2(self, base_dir: str | None = None):
+        """SHG, SFG, DFG and SPDC overlaps between the modes of this guide (:class:`capivarax.api.Chi2Simulation`)."""
+        from .api import Chi2Simulation
+
+        return Chi2Simulation(self, base_dir)
+
     def simulation(self, base_dir: str | None = None):
-        """The live simulation matching ``physics`` (optical, acoustic or brillouin)."""
+        """The live simulation matching ``physics`` (optical, acoustic, brillouin or chi2)."""
         from .api import load
 
         return load(self, base_dir)

@@ -754,24 +754,33 @@ class OpticalModeSolver:
         ``u^H [ (K1 + 2 beta K2) dbeta - (2 k0 M + k0^2 dM/dk0) dk0 ] u = 0``.
         Exact for lossless media; for lossy media the real part is reported.
         """
-        wl = md.wavelength
-        m = self.assemble(wl)
-        u = md.u.x.petsc_vec
-        tmp = u.duplicate()
+        return self.group_indices([md], rel_step)[0]
 
-        left = self._left_vector(u)
+    def group_indices(self, modes: list[Mode], rel_step: float = 1e-4) -> list[float]:
+        """:meth:`group_index` of several modes of the same wavelength with one set of assemblies."""
+        if not modes:
+            return []
+        wl, k0 = modes[0].wavelength, modes[0].k0
+        if any(md.wavelength != wl for md in modes):
+            raise ValueError("group_indices: all modes must have the same wavelength")
+        tmp = modes[0].u.x.petsc_vec.duplicate()
+        m = self.assemble(wl)
+        vecs = [(md.u.x.petsc_vec, self._left_vector(md.u.x.petsc_vec)) for md in modes]
 
         def quad(A):
-            A.mult(u, tmp)
-            return tmp.dot(left)  # left^H A u  (PETSc dot conjugates the 2nd arg: y^H x)
+            out = []
+            for u, left in vecs:
+                A.mult(u, tmp)
+                out.append(tmp.dot(left))  # left^H A u  (PETSc dot conjugates the 2nd arg: y^H x)
+            return np.array(out)
 
-        num_b = quad(m["K1"]) + 2 * md.beta * quad(m["K2"])
+        beta = np.array([md.beta for md in modes])
+        num_b = quad(m["K1"]) + 2 * beta * quad(m["K2"])
         M0 = quad(m["M"])
-        k0 = md.k0
         dk = rel_step * k0
         Mp = quad(self.assemble(2 * np.pi / (k0 + dk))["M"])
         Mm = quad(self.assemble(2 * np.pi / (k0 - dk))["M"])
         dM = (Mp - Mm) / (2 * dk)
         self.assemble(wl)
         num_k = 2 * k0 * M0 + k0**2 * dM
-        return float((num_k / num_b).real)
+        return [float(v) for v in (num_k / num_b).real]

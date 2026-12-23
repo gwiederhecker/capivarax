@@ -72,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"strongest: acoustic mode {st['acoustic_mode']} at {st['frequency_GHz']:.6f} GHz, "
                       f"peak gain {st['gain_peak_per_W_per_m']:.6g} 1/(W m)")
             return 0
+        if res.get("physics") == "chi2":
+            return 0  # run() printed the modes and the selected coupling
         for s in res["solves"]:
             key = f"wl={s['wavelength_um']}" if "wavelength_um" in s else f"beta={s['beta_per_um']}"
             if "azimuthal_order" in s:
