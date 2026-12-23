@@ -78,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
             for w in b.get("warnings") or []:
                 print(f"warning: {w}")
             return 0
+        if res.get("physics") == "chi2":
+            return 0  # run() printed the modes and the selected coupling
         for s in res["solves"]:
             key = f"wl={s['wavelength_um']}" if "wavelength_um" in s else f"beta={s['beta_per_um']}"
             if "azimuthal_order" in s:

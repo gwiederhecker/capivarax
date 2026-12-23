@@ -34,6 +34,8 @@ from ..symmetry import check_tensors
 from ..transforms import twist_rate
 from . import expr as X
 from .brillouin_tab import BrillouinTab
+from .chi2_tab import Chi2Tab
+from .chi2_view import Chi2Results, is_chi2
 from . import model as M
 from . import plots as P
 from . import sweeps as S
@@ -234,7 +236,7 @@ def _parse_values(text: str) -> list[float] | None:
     return [float(v) for v in vals] if vals else None
 
 
-class App(BrillouinTab):
+class App(BrillouinTab, Chi2Tab):
     def __init__(self, workspace: str = ".", watch: bool = True, poll_s: float = 1.5, lock_folder: bool = False):
         self.workspace = os.path.abspath(workspace)
         os.makedirs(self.workspace, exist_ok=True)
@@ -283,6 +285,7 @@ class App(BrillouinTab):
         self._build_sweeps()
         self._build_acoustic()
         self._build_brillouin()
+        self._build_chi2()
         self._set_cfg(self.cfg, source="init")
         self._mark_clean()
         self._refresh_results_list()
@@ -301,6 +304,8 @@ class App(BrillouinTab):
                 self._cfg_to_forms(cfg)
             if hasattr(self, "br_pump"):
                 self._br_cfg_to_forms(cfg)
+            if hasattr(self, "ch_process"):
+                self._ch_cfg_to_forms(cfg)
             if source != "coords":
                 self._coords_to_forms(cfg)
             if source != "mesh":
@@ -1057,7 +1062,8 @@ class App(BrillouinTab):
                               ("Modes", self.tab_ac_modes), ("Dispersion", self.tab_ac_dispersion)]
         else:
             items = common + [("Boundaries", self.tab_boundaries), ("Run & sweeps", self.tab_run),
-                              ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion), ("Sweeps", self.tab_sweeps)]
+                              ("Modes", self.tab_modes), ("Dispersion", self.tab_dispersion), ("Sweeps", self.tab_sweeps),
+                              ("Chi2 (SHG, SPDC)", self.tab_chi2)]
         items.append(("Brillouin", self.tab_brillouin))  # optics + acoustics on one mesh: in both sets
         # Tabs take their titles from the objects' (constant) names when the list is replaced: wrap each once
         wraps = self.__dict__.setdefault("_tab_wraps", {})
@@ -1778,6 +1784,9 @@ class App(BrillouinTab):
         if M.is_brillouin(self.cfg):
             self.run_status.object = "The input is a Brillouin gain run (`physics: brillouin`): start it in the **Brillouin** tab."
             return
+        if is_chi2(self.cfg):
+            self.run_status.object = "The input is a chi2 run (`physics: chi2`): start it in the **Chi2** tab."
+            return
         problems = M.validate_input(self.cfg)
         if problems and not ("dispersion" in self.cfg and all("dispersion" in p or "wavelength" in p for p in problems)):
             self.run_status.object = "**Fix the input first:**\n" + "\n".join(f"* {p}" for p in problems)
@@ -1940,17 +1949,21 @@ class App(BrillouinTab):
                 labels[sw.point_results(pt["index"])] = (
                     f"{os.path.basename(sd)} · point {pt['index']}: "
                     + ", ".join(f"{lab} = {v:g}" for lab, v in zip(sw.labels, pt["values"])))
-        opts, ac_opts, br_opts = {}, {}, {}
+        opts, ac_opts, br_opts, ch_opts = {}, {}, {}, {}
         for p in paths:
             d = os.path.dirname(p)
             lab = labels.get(p) or os.path.relpath(os.path.dirname(d) if os.path.basename(d) == "out" else d, self.workspace)
             if lab == ".":  # an input run in the folder itself (a script's `capivarax run x.yaml`)
                 lab = os.path.relpath(d, self.workspace)
             (ac_opts if M.AcousticResults.is_acoustic(p) else br_opts if M.BrillouinResults.is_brillouin(p)
-             else opts)[lab] = p
+             else ch_opts if Chi2Results.is_chi2(p) else opts)[lab] = p
         if hasattr(self, "br_res_select"):
             self._refresh_br_results_list(br_opts, select if select and select in br_opts.values() else None)
             if select in br_opts.values():
+                select = None
+        if hasattr(self, "ch_res_select"):
+            self._refresh_ch_results_list(ch_opts, select if select and select in ch_opts.values() else None)
+            if select in ch_opts.values():
                 select = None
         if hasattr(self, "ac_res_select"):
             self._refresh_ac_results_list(ac_opts, select if select and select in ac_opts.values() else None)
@@ -2009,6 +2022,12 @@ class App(BrillouinTab):
         if M.BrillouinResults.is_brillouin(path):
             self._load_brillouin(path)
             self._goto("Brillouin")
+            return
+        if Chi2Results.is_chi2(path):
+            if switch:
+                self.physics.value = "optical"
+            self._load_chi2(path)
+            self._goto("Chi2 (SHG, SPDC)")
             return
         if switch:
             self.physics.value = "optical"
@@ -2415,6 +2434,8 @@ class App(BrillouinTab):
                   _hz(res["D2_over_2pi_Hz"])),
                  ("D₃/2π", _hz(res["D3_over_2pi_Hz"])),
                  ("µ inside the swept band", f"{mu.min()} … {mu.max()}" if len(mu) else "none")]
+        if res.get("g0_over_2pi_Hz") is not None:
+            tiles.append(("Kerr g₀/2π (LLE, per photon)", _hz(res["g0_over_2pi_Hz"])))
         self.d_dint_info.object = tiles_html(tiles)
         if self.d_x.value and self.d_y1.value:
             self._plot_dispersion()
@@ -2428,9 +2449,10 @@ class App(BrillouinTab):
             return io.StringIO("")
         head = (f"# pump_wavelength_um={res['pump_wavelength_um']:.9g}, round_trip_length_um={res['round_trip_length_um']:.9g}, "
                 f"FSR_GHz={res['FSR_GHz']:.9g}, D2_over_2pi_Hz={res['D2_over_2pi_Hz']:.9g}, "
-                f"D3_over_2pi_Hz={res['D3_over_2pi_Hz']:.9g}\n")
-        df = pd.DataFrame({"mu": res["mu"], "Dint_over_2pi_GHz_exact": res["Dint_over_2pi_GHz_exact"],
-                           "Dint_over_2pi_GHz_taylor": res["Dint_over_2pi_GHz_taylor"]})
+                f"D3_over_2pi_Hz={res['D3_over_2pi_Hz']:.9g}"
+                + (f", g0_over_2pi_Hz={res['g0_over_2pi_Hz']:.9g}" if res.get("g0_over_2pi_Hz") is not None else "") + "\n")
+        cols = ["mu", "frequency_THz", "Dint_over_2pi_GHz_exact", "Dint_over_2pi_GHz_taylor", "g_over_2pi_Hz", "kerr_weight"]
+        df = pd.DataFrame({k: res[k] for k in cols if k in res})
         return io.StringIO(head + df.to_csv(index=False))
 
     def _plot_dispersion(self) -> None:

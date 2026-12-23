@@ -72,7 +72,7 @@ rotate by multiples of 90 deg and hole lattices by their symmetry angle.
 | `scale_mesh(factor)` | multiply every element size (global, per region, zones) by `factor` |
 | `mesh_controls()` | global and per-region mesh settings |
 | `plot_mesh(path=None, ax=None, color_by="region")` | build and draw the mesh (`"region"`, `"material"`, `"size"`, `"quality"`) |
-| `optical()`, `acoustic()`, `brillouin()`, `simulation()` | live simulation (see below), no files written |
+| `optical()`, `acoustic()`, `brillouin()`, `chi2()`, `simulation()` | live simulation (see below), no files written |
 | `run(path=None)` | save and solve; returns the results dict |
 
 `check()` reports as **errors**: schema violations, unknown materials, a region entirely outside
@@ -124,9 +124,10 @@ A.residual(md)                       # ||T(beta) u|| / ||K(beta) u||
 
 | object | what it holds |
 |---|---|
-| `OpticalSimulation` | `solve(wl, num_modes, n_target, backward)`, `solve_beta(beta= or neff=, material_wavelength=)`, `track(wls)`, `dispersion(wls)` (beta_1..4, D, ...), `overlap(a, b)`, `matrices(wl, raw=False)`, `mesh`, `dofs`, `info()`, `tensors(wl)`, `permittivity(region)`, `set_material(region, name)`, `set_orientation(region, spec)`, `define_material(name, spec)`, `acoustic()`; `solver`, `bundle`, `V` are the dolfinx-level objects |
+| `OpticalSimulation` | `solve(wl, num_modes, n_target, backward)`, `solve_beta(beta= or neff=, material_wavelength=)`, `track(wls)`, `dispersion(wls)` (beta_1..4, D, ...), `kerr_overlaps(modes, quartets, radius_um=)` (per-mode Kerr couplings g_{mu nu eta rho} of a comb, rank-1 check), `overlap(a, b)`, `matrices(wl, raw=False)`, `mesh`, `dofs`, `info()`, `tensors(wl)`, `permittivity(region)`, `set_material(region, name)`, `set_orientation(region, spec)`, `define_material(name, spec)`, `acoustic()`; `solver`, `bundle`, `V` are the dolfinx-level objects |
 | `AcousticSimulation` | `solve(q, num_modes, frequency_target_GHz)`, `matrices(q, raw=False)`, `mesh` (solid sub-mesh), `full_mesh`, `dofs`, `scales()`, `stiffness(region)`, `set_material`, `set_orientation`; `solver` is the `ElasticModeSolver` |
 | `BrillouinSimulation` | `run(pump=, stokes=, scattering=, num_acoustic=, mechanical_q=, viscosity=, frequency_target_GHz=)` returns optical modes, pump, Stokes, q, acoustic modes, their couplings and the left/right `analysis`; `spectrum(f, couplings)` (Lorentzians, energy norm), `modal_spectrum(f, res)` (left/right, complex norm), `driven(f, res, fields_at=)` (driven acoustic problem: gain and displacement), `driven_grid(res, f0, f1, points)`; `gain(res, method='auto', start_GHz=, stop_GHz=, compare=True)` -> `GainSpectrum` (the method used and why, per-line Q / linewidth / `G^`, warnings, `plot()`; `brillouin.method` in `docs/brillouin.md`); `coupling(p, s, a)`, `maps(p, s, a)` (integrand FEMField), `stokes_mode(mode)`, `wavenumber(p, s)`. `geometry.pml` acts on the acoustic problem only (`docs/brillouin.md`) |
+| `Chi2Simulation` | `run(process, wavelength, signal=, num_modes=, qpm=, length_mm=)` returns the modes of every wave and all `couplings`, strongest first (`kappa_per_sqrtW_cm`, `crystal_components`, `lab_components`, `qpm_period_um`, ...); `coupling(m1, m2, m3, process)`, `maps(m1, m2, m3, process)` (integrand FEMField), `dispersion(start_um, stop_um, points=)` (branches), `tuning(result, coupling, branches, length_mm=, period_um=)` (`docs/chi2.md`) |
 | `OpticalMode` / `AcousticMode` | `beta`, `neff`, `k0`, `wavelength` / `q`, `frequency_GHz`, `omega`, `family`; `properties` (the `results.json` record), `vector` (eigenvector in the dof numbering), `parts()` (split by subspace), `field()` (FEMField), `eval(x, y)`, `plot(component)`, `save(path)` (`fem_*.npz`), `function` (dolfinx), `expressions()` (UFL E and Z0 H, optics), `raw` (solver object) |
 | `MeshData` | `points`, `triangles`, `cell_tags`, `regions`, `nodes`/`cells` (curved geometry), `cell_sizes()`, `areas()`, `quality()`, `region_cells(name)`, `summary()`, `plot()` |
 | `DofInfo` | per dof: `space` (`e_t`/`e_z`, `u_x`/`u_y`/`u_z`), `entity_dim`, `entity`, `coords`, `constrained`; `free`, `cell_dofs[label]` (C, k), `of(label)`, `counts()`, `plot()` |
@@ -202,5 +203,6 @@ same name (the tests check this); `coupler_gap_scan.py` writes one input per cou
 
 API examples: `fem_data_tour.py` (mesh, dofs, scipy matrices cross-checked with `scipy.sparse.linalg.eigs`,
 mode plots), `width_wavelength_sweep.py` (cached simulations, two-parameter sweep),
-`mesh_convergence.py` (slot waveguide with a refinement zone, convergence of n_eff and A_eff) and
-`brillouin_api.py` (silica rod SBS: couplings, spectrum, integrand map).
+`mesh_convergence.py` (slot waveguide with a refinement zone, convergence of n_eff and A_eff),
+`brillouin_api.py` (silica rod SBS: couplings, spectrum, integrand map) and `chi2_shg_spdc.py` (SHG and
+SPDC in a TFLN ridge).

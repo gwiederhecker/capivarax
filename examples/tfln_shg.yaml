@@ -1,0 +1,27 @@
+# SHG 1.55 -> 0.775 um in an x-cut thin-film LiNbO3 ridge (600 nm film, 400 nm etch, 1.2 um top, 60 deg
+# walls) on SiO2, air above: broadband dispersion, every mode combination, d_iJ contributions,
+# integrand maps and phase-matching curve (docs/chi2.md).  About a minute on one core.
+name: x-cut TFLN ridge SHG
+physics: chi2
+geometry:
+  domain: {shape: rectangle, center: [0, 0.3], width: 7.0, height: 4.6, material: Air}
+  regions:
+    - {name: box, shape: rectangle, center: [0, -1.0], width: 7.0, height: 2.0, material: SiO2}
+    - {name: slab, shape: rectangle, center: [0, 0.1], width: 7.0, height: 0.2,
+       material: LiNbO3, orientation: x-cut-y-prop, mesh_size: 0.08}
+    - {name: ridge, shape: trapezoid, center: [0, 0.4], bottom_width: 1.662, top_width: 1.2, height: 0.4,
+       material: LiNbO3, orientation: x-cut-y-prop, mesh_size: 0.08}
+  mesh: {size: 0.3}
+wavelength: 1.55                  # the fundamental; pump for dfg and spdc
+solver:
+  num_modes: 6                    # per wavelength; the TE second harmonic is not the first mode here
+  element: {family: N1curl, degree: 2}
+chi2:
+  process: shg                    # shg | sfg | dfg | spdc
+  # modes: {fundamental: 0, second_harmonic: 2}    # default: the strongest combination
+  dispersion: {points: 21}
+  length_mm: 10
+  qpm: {order: 1, duty: 0.5}      # period_um: null = matched at 1.55 um
+output:
+  directory: out_tfln_shg
+  fields: {grid: null}

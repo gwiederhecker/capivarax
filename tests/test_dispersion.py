@@ -141,3 +141,78 @@ def test_silica_nanowire_against_exact_he11():
     mid = slice(3, -3)
     assert np.max(np.abs(tab["beta2_ps2_per_km"][mid] - ex["beta2"][mid])) < 0.5
     assert np.max(np.abs(tab["beta3_ps3_per_km"][mid] / ex["beta3"][mid] - 1)) < 2e-3
+
+
+def test_kerr_coupling_rate_in_resonator_block():
+    """g = hbar omega gamma v_g^2 / L at the pump and per mode number; rank-1 weights (g_mu/g0)^(1/4)."""
+    from capivarax.dispersion import HBAR, kerr_coupling_rate
+
+    w0 = 2 * np.pi * C0 / 1.55e-6
+    wl = np.linspace(1.40, 1.72, 81)
+    om = 2 * np.pi * C0 / (wl * 1e-6)
+    beta, beta1 = _poly_beta(om, w0, 7.4e6, 2.1 / C0, -100e-27, 0.5e-39)
+    tab = dispersion_table(wl, beta * 1e-6, beta1 * C0)
+    tab["gamma_per_W_per_m"] = 1.0 + 0.5 * (tab["omega_rad_per_s"] - w0) / w0  # 1/(W m), smooth
+    R = 100.0
+    L = 2 * np.pi * R * 1e-6
+    res = resonator_dispersion(tab, 1.55, radius_um=R, mu_max=40)
+    vg = C0 / 2.1  # n_g = C0 * beta1 = 2.1 at the pump
+    assert np.isclose(res["g0_over_2pi_Hz"] * 2 * np.pi, HBAR * w0 * 1.0 * vg**2 / L, rtol=1e-6)
+    om_mu = np.asarray(res["frequency_THz"]) * 2 * np.pi * 1e12
+    ok = np.isfinite(om_mu)
+    x = (om_mu[ok] - w0)
+    ng_mu = C0 * (2.1 / C0 - 100e-27 * x + 0.5e-39 * x**2 / 2)
+    g_mu = kerr_coupling_rate(om_mu[ok], 1.0 + 0.5 * x / w0, ng_mu, L)
+    assert np.allclose(np.asarray(res["g_over_2pi_Hz"])[ok] * 2 * np.pi, g_mu, rtol=1e-4)
+    g0 = res["g0_over_2pi_Hz"] * 2 * np.pi
+    assert np.allclose(np.asarray(res["kerr_weight"])[ok], (g_mu / g0) ** 0.25, rtol=1e-4)
+    del tab["gamma_per_W_per_m"]
+    assert "g0_over_2pi_Hz" not in resonator_dispersion(tab, 1.55, radius_um=R, mu_max=5)
+
+
+@pytest.mark.slow
+def test_kerr_overlaps_te10_filled_box():
+    """PEC box filled with a Kerr medium: TE10 has one profile at every frequency, so with unit-power
+    fields K_{mu nu eta rho} = 1.5 n^2 n2 sqrt(prod k_i / beta_i) / (a b) exactly (complex phase
+    removed by the gauge), and the four-mode coupling is exactly rank-1."""
+    a, b = 2.0, 1.0
+    s = make_solver({"domain": {"shape": "rectangle", "center": [a / 2, b / 2], "width": a, "height": b,
+                                "material": "glass"}, "mesh": {"size": 0.08}}, _filled_box_lib())
+    wls = [1.30, 1.55, 1.80, 1.45]
+    mds = [s.solve_wavelength(wl, 1)[0] for wl in wls]
+    for md in mds:
+        md.u.x.array[:] *= np.exp(1j * 0.7 * md.wavelength)  # arbitrary phases: the gauge must undo them
+    quartets = [(0, 1, 1, 2), (3, 0, 2, 1), (0, 0, 1, 1), (2, 2, 2, 2)]
+    K, _ = s.kerr_overlap_integrals(mds, quartets, chi3_wavelength=1.55, reference=1)
+    n_sq = make_model(SELL).eps(1.55).real
+    kb = np.array([(2 * np.pi / md.wavelength) / md.beta.real for md in mds])
+    for q, k in zip(quartets, K):
+        exact = 1.5 * n_sq * 2.0e-20 * np.sqrt(np.prod(kb[list(q)])) / (a * b * 1e-12)
+        assert abs(k / exact - 1) < 2e-4, (q, k, exact)
+
+
+@pytest.mark.slow
+def test_kerr_overlaps_api_diagonal_and_rank1(tmp_path):
+    """api: the diagonal coupling equals hbar omega gamma v_g^2 / L with the mode's own gamma, and in
+    the filled box the rank-1 rule is exact."""
+    from capivarax import api
+    from capivarax.dispersion import HBAR
+
+    a, b = 2.0, 1.0
+    cfg = {"geometry": {"domain": {"shape": "rectangle", "center": [a / 2, b / 2], "width": a, "height": b,
+                                   "material": "glass"}, "mesh": {"size": 0.1}},
+           "materials": {"define": {"glass": {"optical": {"type": "isotropic", "n": 1.45},
+                                              "nonlinear": {"n2": 2.0e-20}}}},
+           "wavelength": 1.55, "solver": {"num_modes": 1, "boundary": "pec"}}
+    sim = api.optical(cfg, base_dir=str(tmp_path))
+    modes = [sim.solve(wl, 1)[0] for wl in (1.40, 1.55, 1.70)]
+    r = sim.kerr_overlaps(modes, [(0, 1, 1, 2), (1, 1, 1, 1), (0, 0, 2, 2)], reference=1, radius_um=50)
+    L = 2 * np.pi * 50e-6
+    p = modes[1].properties
+    vg = C0 / p["group_index"]
+    om = 2 * np.pi * C0 / 1.55e-6
+    assert np.isclose(r["g_over_2pi_Hz"][1].real * 2 * np.pi, HBAR * om * p["gamma_per_W_per_m"] * vg**2 / L,
+                      rtol=1e-6)
+    assert np.isclose(r["gamma_per_W_per_m"][1], p["gamma_per_W_per_m"], rtol=1e-9)
+    assert np.max(np.abs(r["rank1_error"])) < 1e-4
+    assert np.max(np.abs(np.asarray(r["g_over_2pi_Hz"]).imag)) < 1e-6 * np.max(np.abs(r["g_over_2pi_Hz"]))

@@ -232,8 +232,12 @@ def run(path_or_dict: str | dict[str, Any], write: bool = True, verbose: bool = 
         return run_acoustic(cfg, base_dir, write=write, verbose=verbose)
     if physics == "brillouin":
         return run_brillouin(cfg, base_dir, write=write, verbose=verbose)
+    if physics == "chi2":
+        from .chi2 import run_chi2
+
+        return run_chi2(cfg, base_dir, write=write, verbose=verbose)
     if physics != "optical":
-        raise ValueError(f"physics must be 'optical', 'acoustic' or 'brillouin', not {physics!r}")
+        raise ValueError(f"physics must be 'optical', 'acoustic', 'brillouin' or 'chi2', not {physics!r}")
     cfg_full = cfg                      # as given (kept in the results)
     cfg, sym = apply_symmetry(cfg)      # reduced domain + wall conditions, if geometry.symmetry is set
     solver = build_problem(cfg, base_dir)
@@ -658,8 +662,11 @@ def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, gri
         out["warning"] = f"field overlap below threshold at {low} um: possible mode crossing; check the track"
     rcfg = dcfg.get("resonator")
     if rcfg:
+        rtab = tab
+        if sym and sym.get("factor"):  # gamma referred to the full guide (as _rescale_to_full does later)
+            rtab = {**tab, "gamma_per_W_per_m": np.asarray(tab["gamma_per_W_per_m"], float) / sym["factor"]}
         out["resonator"] = resonator_dispersion(
-            tab, float(rcfg.get("pump_wavelength_um", wls[len(wls) // 2])),
+            rtab, float(rcfg.get("pump_wavelength_um", wls[len(wls) // 2])),
             radius_um=rcfg.get("radius_um"), fsr_GHz=rcfg.get("fsr_GHz"),
             length_um=rcfg.get("length_um"), mu_max=int(rcfg.get("mu_max", 100)))
     if outdir and (grid or fem_out):
@@ -683,9 +690,10 @@ def _run_dispersion(solver, cfg, dcfg, num_modes, n_target, outdir, verbose, gri
         np.savetxt(os.path.join(outdir, "dispersion.csv"), arr, delimiter=",", header=",".join(keys), comments="")
         if rcfg:
             r = out["resonator"]
-            np.savetxt(os.path.join(outdir, "dint.csv"),
-                       np.column_stack([r["mu"], r["Dint_over_2pi_GHz_exact"], r["Dint_over_2pi_GHz_taylor"]]),
-                       delimiter=",", header="mu,Dint_over_2pi_GHz_exact,Dint_over_2pi_GHz_taylor", comments="")
+            cols = ["mu", "frequency_THz", "Dint_over_2pi_GHz_exact", "Dint_over_2pi_GHz_taylor"]
+            cols += [k for k in ("g_over_2pi_Hz", "kerr_weight") if k in r]
+            np.savetxt(os.path.join(outdir, "dint.csv"), np.column_stack([np.asarray(r[k], float) for k in cols]),
+                       delimiter=",", header=",".join(cols), comments="")
     return out
 
 
