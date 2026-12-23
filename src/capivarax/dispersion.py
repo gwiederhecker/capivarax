@@ -20,6 +20,17 @@ resonances satisfy ``beta(omega_mu) L = 2 pi (m0 + mu)``.  With the pump on reso
 ``beta(omega_mu) = beta(omega_0) + 2 pi mu / L`` on a cubic spline of the sampled ``beta(omega)``;
 ``mu`` whose resonance falls outside the swept band are reported as NaN.
 
+Kerr coupling rate of the Lugiato-Lefever equation (photon-number units, ``|A|^2`` = intracavity
+photons, ``dA/dt = ... + i g |A|^2 A``): for a ring treated as a straight guide,
+
+    g(omega) = hbar omega gamma(omega) v_g(omega)^2 / L,
+
+exact for the vector (Afshar-Monro) ``gamma`` and equal to ``hbar omega^2 c n2 / (n0^2 V_eff)`` in the
+scalar limit; ``v_g`` comes from the Hellmann-Feynman group index, so material dispersion is included.
+The comb's per-mode couplings follow the factorised (rank-1) rule
+``g_{mu nu eta rho} ~ g0 w_mu w_nu w_eta w_rho`` with ``w_mu = (g(omega_mu) / g0)^(1/4)``
+(the photon-number-conserving form; exact quartets: :meth:`capivarax.api.OpticalSimulation.kerr_overlaps`).
+
 Approximation: the ring is treated as a straight guide of length ``L`` (no bend-induced
 change of the mode); a bent-guide solver (conformal map, again a coordinate transform) is
 the natural refinement.
@@ -34,8 +45,9 @@ from scipy.interpolate import CubicSpline
 from scipy.optimize import brentq
 
 C0 = 299_792_458.0  # m/s
+HBAR = 1.054571817e-34  # J s
 
-__all__ = ["C0", "wavelength_grid", "dispersion_table", "resonator_dispersion"]
+__all__ = ["C0", "HBAR", "wavelength_grid", "dispersion_table", "resonator_dispersion", "kerr_coupling_rate"]
 
 
 def wavelength_grid(spec: Any) -> list[float]:
@@ -101,10 +113,23 @@ def dispersion_table(wl_um, beta_per_um, ng, window: int = 7) -> dict[str, np.nd
     }
 
 
+def kerr_coupling_rate(omega_rad_per_s, gamma_per_W_per_m, group_index, length_m):
+    """LLE Kerr coupling ``g = hbar omega gamma v_g^2 / L`` (rad/s per photon) of a ring of round-trip
+    length ``L`` treated as a straight guide; ``gamma`` in 1/(W m), ``v_g = c / n_g``."""
+    om = np.asarray(omega_rad_per_s, float)
+    vg = C0 / np.asarray(group_index, float)
+    return HBAR * om * np.asarray(gamma_per_W_per_m, float) * vg**2 / float(length_m)
+
+
 def resonator_dispersion(table: dict[str, np.ndarray], pump_wavelength_um: float,
                          radius_um: float | None = None, fsr_GHz: float | None = None,
                          length_um: float | None = None, mu_max: int = 100) -> dict[str, Any]:
-    """D_1, D_2, D_3 at the pump and D_int(mu), Taylor and exact, from a :func:`dispersion_table`."""
+    """D_1, D_2, D_3 at the pump and D_int(mu), Taylor and exact, from a :func:`dispersion_table`.
+
+    When the table has ``gamma_per_W_per_m`` (a material with ``n2``), also the Kerr coupling rate:
+    ``g0_over_2pi_Hz`` at the pump, ``g_over_2pi_Hz`` and the rank-1 weights ``kerr_weight``
+    ``w_mu = (g(omega_mu)/g0)^(1/4)`` per mode number (``omega_mu`` from the exact D_int; NaN outside
+    the band), see :func:`kerr_coupling_rate`."""
     omega = table["omega_rad_per_s"]
     beta = table["beta_per_m"]
     if len(omega) < 4:
@@ -144,6 +169,24 @@ def resonator_dispersion(table: dict[str, np.ndarray], pump_wavelength_um: float
             exact[i] = brentq(f, omega[0], omega[-1], xtol=1e-6) - wp - D1 * mu
     taylor = D2 * mus**2 / 2 + D3 * mus**3 / 6
     two_pi = 2 * np.pi
+    omega_mu = wp + D1 * mus + exact
+    kerr: dict[str, Any] = {}
+    gam = np.asarray(table.get("gamma_per_W_per_m", []), float)
+    if gam.size == omega.size and np.isfinite(gam).sum() >= 4:
+        ok = np.isfinite(gam)
+        g = kerr_coupling_rate(omega[ok], gam[ok], table["group_index"][ok], L)
+        gspl = CubicSpline(omega[ok], g)
+        lo, hi = omega[ok][0], omega[ok][-1]
+        if lo <= wp <= hi:
+            g0 = float(gspl(wp))
+            inside = np.isfinite(omega_mu) & (omega_mu >= lo) & (omega_mu <= hi)
+            g_mu = np.full(mus.shape, np.nan)
+            g_mu[inside] = gspl(omega_mu[inside])
+            kerr = {
+                "g0_over_2pi_Hz": g0 / two_pi,
+                "g_over_2pi_Hz": (g_mu / two_pi).tolist(),
+                "kerr_weight": (np.abs(g_mu / g0) ** 0.25).tolist(),
+            }
     return {
         "pump_wavelength_um": pump_wavelength_um,
         "round_trip_length_um": L * 1e6,
@@ -154,5 +197,7 @@ def resonator_dispersion(table: dict[str, np.ndarray], pump_wavelength_um: float
         "mu": mus.tolist(),
         "Dint_over_2pi_GHz_exact": (exact / two_pi / 1e9).tolist(),
         "Dint_over_2pi_GHz_taylor": (taylor / two_pi / 1e9).tolist(),
+        "frequency_THz": (omega_mu / two_pi / 1e12).tolist(),
+        **kerr,
         "note": "straight-guide approximation of the ring (no bend correction)",
     }

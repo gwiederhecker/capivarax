@@ -575,7 +575,8 @@ class Results:
         eps = 1e-9 * (band[1] - band[0])  # stay inside the band after the um -> rad/s round trip
         p = float(min(max(float(pump_wavelength_um), band[0] + eps), band[1] - eps))
         t = self.dispersion["table"]
-        tab = {k: np.asarray(t[k], float) for k in RESONATOR_TABLE_KEYS}
+        keys = RESONATOR_TABLE_KEYS + tuple(k for k in ("gamma_per_W_per_m", "group_index") if k in t)
+        tab = {k: np.asarray(t[k], float) for k in keys}
         o = np.argsort(tab["omega_rad_per_s"])
         tab = {k: v[o] for k, v in tab.items()}
         out = resonator_dispersion(tab, p, radius_um=float(radius_um), mu_max=int(mu_max))

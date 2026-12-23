@@ -688,6 +688,37 @@ class OpticalModeSolver:
         gamma = md.k0 * 1e6 * I * 1e12 / 4.0
         return {"gamma_per_W_per_m": gamma}
 
+    def kerr_overlap_integrals(self, mds: list[Mode], quartets, chi3_wavelength: float,
+                               reference: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """Four-mode Kerr overlaps ``K_{mu nu eta rho} = 1/4 int n^2 n2 F dA`` (1/W), unit-power fields.
+
+        ``F = [(e_mu*.e_nu)(e_eta.e_rho*) + (e_mu*.e_eta)(e_nu.e_rho*) + (e_mu*.e_rho*)(e_nu.e_eta)] / 3``
+        (isotropic chi(3), Kleinman), the coupling of ``a_nu a_eta a_rho*`` into ``a_mu``.  ``n^2 n2``
+        (= 3 chi(3) / (4 eps0 c)) is evaluated once, at ``chi3_wavelength``, so chi(3) is frequency
+        independent.  The diagonal is ``K_iiii = gamma_i / k0_i`` (:meth:`nonlinear_gamma`).
+
+        Phase gauge: each mode is multiplied by a unit phase that makes ``int e_i . e_ref* dA`` real
+        positive (``ref = mds[reference]``), a smooth gauge along one mode family; FWM-type ``K``
+        are complex in general and only meaningful in a consistent gauge.  Returns ``(K, phases)``.
+        """
+        Es = [self.fields(md.u, md.beta, md.k0, physical=True)[0] for md in mds]
+        dot = lambda a, b: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+        cj = lambda a: ufl.as_vector([ufl.conj(a[i]) for i in range(3)])
+        Eref = Es[reference]
+        phases = np.ones(len(mds), complex)
+        for i, E in enumerate(Es):
+            p = self._scalar(self.w_phys * dot(E, cj(Eref)) * self.dx)
+            if abs(p) > 0:
+                phases[i] = np.conj(p) / abs(p)
+        w = self._kerr_weight(chi3_wavelength)
+        K = np.zeros(len(quartets), complex)
+        for q, (m, n, e, r) in enumerate(quartets):
+            a, b, c, d = cj(Es[m]), Es[n], Es[e], cj(Es[r])
+            F = (dot(a, b) * dot(c, d) + dot(a, c) * dot(b, d) + dot(a, d) * dot(b, c)) / 3
+            ph = np.conj(phases[m]) * phases[n] * phases[e] * np.conj(phases[r])
+            K[q] = ph * self._scalar(self.w_phys * w * F * self.dx) * 1e12 / 4.0
+        return K, phases
+
     def _left_vector(self, u: PETSc.Vec) -> PETSc.Vec:
         """Vector ``y`` such that ``y^H T(beta) = 0`` (as used by PETSc ``dot``).
 

@@ -95,6 +95,7 @@ A.reduced(); A.residual(modes[0])          # free dofs only; check against the s
 ac = sim.acoustic(); ac.solve(q)           # elastic modes on the same mesh (AcousticMode)
 b = m.brillouin(); r = b.run(num_acoustic=40)   # couplings, b.spectrum(f, r["couplings"]), b.maps(...)
 b.modal_spectrum(f, r); b.driven(f, r)          # lossy/leaky acoustics: left/right modal sum, driven problem
+k = sim.kerr_overlaps(sim.track(wls), [(0, 5, 5, 10)], radius_um=100)  # LLE Kerr couplings per mode quartet
 res = api.sweep(fn, width=[...], wl=[...])      # fn(**point) -> dict of numbers; res.grid/plot/save
 api.mesh_convergence(m, [2, 1, 0.5], lambda s: {"neff": s.solve(1.55, 1)[0].neff.real})
 ```

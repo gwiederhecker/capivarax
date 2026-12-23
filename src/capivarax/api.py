@@ -718,6 +718,72 @@ class OpticalSimulation:
         tab = dispersion_table([m.wavelength for m in modes], [m.beta for m in modes], ng)
         return {k: np.asarray(v) for k, v in tab.items()}
 
+    def kerr_overlaps(self, modes: Sequence[OpticalMode], quartets: Iterable[Sequence[int]] | None = None, *,
+                      reference: int = 0, chi3_wavelength: float | None = None, radius_um: float | None = None,
+                      length_um: float | None = None) -> dict[str, Any]:
+        """Per-mode Kerr couplings of a comb, beyond the single ``g0`` of the Lugiato-Lefever equation.
+
+        ``modes``: optical modes on this mesh (e.g. ``sim.track(...)``, one per comb line); ``quartets``:
+        index tuples ``(mu, nu, eta, rho)`` into ``modes`` for the term ``a_nu a_eta a_rho*`` in the
+        equation of ``a_mu`` (default: the diagonal ``(i, i, i, i)``).  Returns
+
+        * ``K_per_W``: ``1/4 int n^2 n2 F dA`` with unit-power fields (complex; ``K_iiii = gamma_i/k0_i``),
+          chi(3) frozen at ``chi3_wavelength`` (default: the reference mode's wavelength);
+        * ``gamma_per_W_per_m``: ``k0_i K_iiii`` per mode, ``group_index``, ``omega_rad_per_s``, ``phase``;
+        * with ``radius_um`` or ``length_um`` (ring as a straight guide of round trip ``L``):
+          ``g_over_2pi_Hz = hbar sqrt(prod omega_i v_i) K / (2 pi c L)`` in photon-number units, its
+          rank-1 estimate ``g_rank1_over_2pi_Hz = (prod g_iiii)^(1/4)`` and ``rank1_error = |g| / g_rank1 - 1``.
+
+        The symmetric ``sqrt(prod omega_i v_i)`` prefactor conserves photon number; the diagonal equals
+        ``hbar omega gamma v_g^2 / L``.  Selection rules (``nu + eta = mu + rho`` in mode number) are the
+        caller's.  Modes need a group index: solve at fixed wavelength (``solve`` or ``track``).
+        """
+        from .dispersion import C0, HBAR
+
+        modes = list(modes)
+        if not modes:
+            raise ValueError("kerr_overlaps needs at least one mode")
+        quartets = [tuple(int(i) for i in q) for q in (quartets if quartets is not None
+                                                        else [(i, i, i, i) for i in range(len(modes))])]
+        for q in quartets:
+            if len(q) != 4 or min(q) < 0 or max(q) >= len(modes):
+                raise ValueError(f"quartet {q}: four indices into modes (0..{len(modes) - 1})")
+        if any(m.driver != "fixed_wavelength" for m in modes):
+            raise ValueError("kerr_overlaps needs modes solved at fixed wavelength (group index)")
+        cwl = float(chi3_wavelength if chi3_wavelength is not None else modes[reference].material_wavelength)
+        s = self.solver
+        diag = sorted({i for q in quartets for i in q})
+        K, phases = s.kerr_overlap_integrals([m.raw for m in modes], quartets + [(i, i, i, i) for i in diag],
+                                             cwl, reference)
+        factor = self.symmetry["factor"] if self.symmetry else 1
+        K = K / factor
+        Kq, Kd = K[: len(quartets)], dict(zip(diag, K[len(quartets):].real))
+        omega = np.array([2 * np.pi * C0 / (m.wavelength * 1e-6) for m in modes])
+        ng = np.array([m.properties["group_index"] for m in modes])
+        k0 = omega / C0
+        out: dict[str, Any] = {
+            "quartets": np.array(quartets, int),
+            "K_per_W": Kq,
+            "omega_rad_per_s": omega,
+            "group_index": ng,
+            "phase": phases,
+            "gamma_per_W_per_m": np.array([k0[i] * Kd[i] if i in Kd else np.nan for i in range(len(modes))]),
+            "chi3_wavelength_um": cwl,
+        }
+        if radius_um is not None or length_um is not None:
+            L = float(length_um) * 1e-6 if length_um is not None else 2 * np.pi * float(radius_um) * 1e-6
+            wv = omega * C0 / ng  # omega_i v_i
+
+            def g(q, k):
+                return HBAR * np.sqrt(np.prod(wv[list(q)])) * k / (C0 * L) / (2 * np.pi)
+
+            gq = np.array([g(q, k) for q, k in zip(quartets, Kq)])
+            gd = {i: g((i, i, i, i), Kd[i]) for i in diag}
+            r1 = np.array([np.prod([gd[i] for i in q]) ** 0.25 for q in quartets])
+            out.update(round_trip_length_um=L * 1e6, g_over_2pi_Hz=gq, g_rank1_over_2pi_Hz=r1,
+                       rank1_error=np.abs(gq) / r1 - 1)
+        return out
+
     def overlap(self, a: OpticalMode, b: OpticalMode) -> float:
         """``|a^H M b| / sqrt(a^H M a  b^H M b)`` with the mass matrix at ``a``'s wavelength (same mesh)."""
         self.solver.assemble(a.material_wavelength)
