@@ -8,7 +8,7 @@ conda environment as the solver (`panel`, `plotly` and `pandas` are in `environm
 * **One code path.** The UI edits the declarative input (the YAML the CLI reads) and calls
   `capivarax mesh input.yaml`, `capivarax run input.yaml` and `capivarax batch <sweep dir>` in a subprocess. Results come back
   through `results.json` and the sampled-field `.npz` files. Material and orientation previews call
-  `capivarax.materials` and `capivarax.rotations` directly. No physics lives in `capivarax.ui`;
+  `capivarax.materials`, `capivarax.rotations` and `capivarax.crystal` directly. No physics lives in `capivarax.ui`;
   dispersion quantities (beta2, D, gamma, D_int) are displayed exactly as the solver wrote them. The one
   exception is D_int at another pump or ring radius, which the Dispersion tab recomputes from the saved
   sweep with the solver's own `capivarax.dispersion.resonator_dispersion`.
@@ -55,12 +55,37 @@ or drag a box or lasso over several, to apply the chosen condition; the result i
 |---|---|
 | Structure | YAML editor (schema-validated as you type), geometry preview in input order, **twist** (period or rate, handedness, axis; greyed out when any material is anisotropic, and it switches symmetry off), **coordinate system** (Cartesian or cylindrical: rotation axis, reference radius, tensor frame; see `docs/cylindrical.md`), region table with editable material and mesh sizes; open/save input files and examples |
 | Materials & orientation | per region: material and orientation as *cut + rotation* (a named cut, then a rotation about a lab axis with a typed or dragged angle), *Euler angles* (sequence and three typed angles) or any orientation spec; shows R, eps_crystal, eps_lab at a chosen wavelength, the crystal axes in the lab frame and principal indices versus wavelength. *Sweep this angle* sends the rotation to the sweep form |
+| Material library | browse every material of the shipped libraries (`builtin`, `numbat`), of the files in `materials.library` and of `materials.define`: bulk dispersion and Sellmeier coefficients, index and slowness surfaces, tensor components against direction, tensors in crystal and lab axes; **Use in this region** writes the choice to the input (see below) |
 | Mesh | global size and geometric order; runs `capivarax mesh` (the reduced domain when symmetry is on); triangle, vertex and edge counts, edge lengths and shape quality; **finite-element unknowns** of the mixed space for the chosen element (transverse, longitudinal, total) and for the other element choices on the same mesh |
 | Run & sweeps | wavelength: single or sweep (uniform in wavelength or frequency), tracked-mode dispersion with optional ring resonator; **parameter sweeps**: up to three nested levels over any numeric input; solver and output settings; progress, log and cancel |
 | Modes | any `results.json` in the workspace, including every point of a sweep; discretisation and solver table (DOFs split by field, constrained DOFs, eigenproblem, boundary and symmetry walls, tolerance, shift, solve time, largest residual); mode table and per-mode tiles; field viewer (below); *Save field (FEM triangles, .npz)* downloads the selected mode in native FEM form (`docs/fem_fields.md`), and the acoustic Modes tab has the same for u |
 | Dispersion | any per-mode quantity versus wavelength or frequency for every mode (or the tracked branch); D_int(mu) for resonators, with the pump wavelength, ring radius and µ max adjustable after the run (recomputed from the saved sweep, no new solve); CSV export |
 | Sweeps | results of a parameter sweep: any quantity against any swept parameter, wavelength or frequency, one curve per value of another dimension, remaining dimensions fixed or shown as separate curves; point table, CSV, and *Open selected point in Modes* for its fields |
 | Chi2 (SHG, SPDC) | SHG, SFG, DFG and SPDC (`docs/chi2.md`): dispersion over the band of the process, a mode picked per wave from a gallery, every mode combination, contributions by `d_iJ` in crystal or lab axes, integrand maps, phase matching with live length and poling. *2. Compute overlaps* repeats only the overlaps after changing the process or a wavelength |
+
+## Material library
+Search by name, class, author or description, or keep only materials that have given data (dispersive
+index, birefringence, stiffness, photoelastic, viscosity, n₂, d). The orientation (a cut plus a rotation
+about a lab axis, or any orientation spec) and the wavelength on the left apply to every page; choosing
+another material of the same crystal class keeps the orientation. The physics is in
+`capivarax/crystal.py` and can be used from scripts (`docs/materials.md`).
+
+| Page | Content |
+|---|---|
+| Dispersion | n, group index, β₂, D, birefringence and k of each principal axis; the dispersion formula with its coefficients, resonance wavelengths and range; zero-dispersion wavelengths; n₂(λ). For a tabulated index the derivatives are estimates from a smooth fit, whose residual is shown |
+| Index surface (optics) | the two sheets of n(k̂), phase velocity or ray velocity, in 3D (cut open) and in the three lab planes, with the optic axes; coloured by wave or by walk-off angle. The anisotropy is drawn ×5 by default because it is small; hover and tick labels give true values |
+| Slowness surface (acoustics) | the three sheets of 1/v, phase velocity or group velocity (wave surface) from the Christoffel equation. No piezoelectric stiffening: the library has no piezoelectric constants |
+| Components vs direction | polar and unrolled plots of any component of ε, c, p, η or d in axes that turn with the guide in a lab plane (z–x is the wafer plane), or in `r, φ, z` around a ring in a fixed crystal. Dotted: negative values |
+| Tensors | all tensors in crystal axes and in the lab frame |
+| Data sheet | the entry as a material file, to download and edit |
+
+**Use in this region** sets the material and orientation of a region. If the material is in a library
+the input does not list, that library is added in front of the others, so the materials of the other
+regions do not change (later libraries win); a name that would resolve to another material (`Air`,
+`Vacuum`) is refused with a message.
+
+![slowness surface of x-cut LiNbO3](screenshots/material-library/3_slowness_linbo3.png)
+![photoelastic components against the guide direction](screenshots/material-library/4_photoelastic_vs_direction.png)
 
 ## Domain symmetry
 `geometry.symmetry: {x: pec|pmc, y: pec|pmc}` meshes only the half `x >= x_c` and/or `y >= y_c` of

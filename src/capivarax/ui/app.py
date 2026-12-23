@@ -41,6 +41,8 @@ from . import plots as P
 from . import sweeps as S
 from . import watch as W
 from .contextclick import ContextClickPlot
+from .library_tab import TAB_NAME as LIBRARY_TAB
+from .library_tab import LibraryTab
 
 # Columns with a fixed width but content-driven height are intended; silence Bokeh's W-1005 about them.
 from bokeh.core.validation import silence  # noqa: E402
@@ -236,7 +238,7 @@ def _parse_values(text: str) -> list[float] | None:
     return [float(v) for v in vals] if vals else None
 
 
-class App(BrillouinTab, Chi2Tab):
+class App(BrillouinTab, Chi2Tab, LibraryTab):
     def __init__(self, workspace: str = ".", watch: bool = True, poll_s: float = 1.5, lock_folder: bool = False):
         self.workspace = os.path.abspath(workspace)
         os.makedirs(self.workspace, exist_ok=True)
@@ -286,6 +288,7 @@ class App(BrillouinTab, Chi2Tab):
         self._build_acoustic()
         self._build_brillouin()
         self._build_chi2()
+        self._build_library()
         self._set_cfg(self.cfg, source="init")
         self._mark_clean()
         self._refresh_results_list()
@@ -360,6 +363,7 @@ class App(BrillouinTab, Chi2Tab):
         self._refresh_sweep_summary()
         self._refresh_dof_estimate()
         self._refresh_status()
+        self._ml_cfg_changed()
 
     def _refresh_status(self) -> None:
         cfg = self.cfg
@@ -1056,7 +1060,7 @@ class App(BrillouinTab, Chi2Tab):
         """The tabs of the chosen solver.  Both solvers use the same names in the same order
         (structure, materials, mesh, boundaries, run, modes, dispersion), so switching keeps the place."""
         common = [("Structure", self.tab_structure), ("Materials & orientation", self.tab_orientation),
-                  ("Mesh", self.tab_mesh)]
+                  (LIBRARY_TAB, self.tab_library), ("Mesh", self.tab_mesh)]
         if self.physics.value == "mechanical":
             items = common + [("Boundaries", self.tab_ac_boundaries), ("Run & sweeps", self.tab_ac_run),
                               ("Modes", self.tab_ac_modes), ("Dispersion", self.tab_ac_dispersion)]
@@ -3280,6 +3284,7 @@ class App(BrillouinTab, Chi2Tab):
     def view(self) -> pn.template.FastListTemplate:
         self.tabs = pn.Tabs(*self._tab_items(), dynamic=False)
         self._shown_tabs = self._tab_names()
+        self.tabs.param.watch(lambda e: self._ml_on_tab(), "active")
         if pn.state.curdoc is not None and pn.state.curdoc.session_context is not None:
             self._start_watch()  # per browser session; stopped by Panel when the session ends
         from .. import __version__
