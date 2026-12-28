@@ -997,19 +997,23 @@ def is_brillouin(cfg: dict[str, Any]) -> bool:
 def brillouin_input(cfg: dict[str, Any], optical: dict[str, Any] | None, *, scattering: str = "backward",
                     pump_mode: int = 0, stokes_mode: int = 0, optical_modes: int = 4, wavelength: float = 1.55,
                     acoustic_modes: int = 60, degree: int = 2, boundary: Any = "free",
-                    frequency_target_GHz: float | None = None, mechanical_q: float = 1000.0,
-                    spectrum: tuple[float, float] | None = None, maps: bool = True) -> dict[str, Any]:
+                    frequency_target_GHz: float | None = None, mechanical_q: float | None = 1000.0,
+                    spectrum: tuple[float, float] | None = None, maps: bool = True, method: str = "auto",
+                    viscosity: bool = False, pml: bool = False, driven: bool = False,
+                    driven_points: int | None = None) -> dict[str, Any]:
     """A ``physics: brillouin`` run from the current input: name, materials and geometry are kept
-    (without PML, twist, symmetry, cylindrical coordinates); the optical solver settings come from
-    the input when it is optical (or Brillouin), else from ``optical`` (the settings put aside by the
-    Optical | Mechanical switch) or the defaults; the elastic settings and the pump/Stokes choice
-    from the arguments.  Fields are written as native FEM files only (no grid)."""
+    (without twist, symmetry, cylindrical coordinates; ``geometry.pml`` only with ``pml``, where it
+    acts on the acoustic problem); the optical solver settings come from the input when it is optical
+    (or Brillouin), else from ``optical`` (the settings put aside by the Optical | Mechanical switch)
+    or the defaults; the elastic settings, the pump/Stokes choice and the gain method from the
+    arguments (``mechanical_q=None``: no uniform loss; ``driven``: also solve the driven problem for
+    comparison, always done for ``method="driven"``).  Fields are written as native FEM files only."""
     name = str(cfg.get("name") or "run")
     out: dict[str, Any] = {"name": name if is_brillouin(cfg) else f"{name} (Brillouin)", "physics": "brillouin"}
     if cfg.get("materials"):
         out["materials"] = copy.deepcopy(cfg["materials"])
     g = copy.deepcopy(cfg.get("geometry") or {})
-    for k in ("pml", "twist", "symmetry", "clip", "coordinates"):
+    for k in ("twist", "symmetry", "clip", "coordinates") + (() if pml else ("pml",)):
         g.pop(k, None)
     out["geometry"] = g
     src = cfg if physics_of(cfg) == "optical" else (optical or DEFAULT_SETTINGS["optical"])
@@ -1026,9 +1030,14 @@ def brillouin_input(cfg: dict[str, Any], optical: dict[str, Any] | None, *, scat
         a["frequency_target_GHz"] = float(frequency_target_GHz)
     out["acoustic_solver"] = a
     b: dict[str, Any] = {"scattering": scattering, "pump_mode": int(pump_mode), "stokes_mode": int(stokes_mode),
-                         "mechanical_q": float(mechanical_q), "maps": "significant" if maps else "none"}
+                         "mechanical_q": None if not mechanical_q else float(mechanical_q),
+                         "maps": "significant" if maps else "none", "method": str(method or "auto")}
+    if viscosity:
+        b["viscosity"] = True
     if spectrum and spectrum[0] is not None and spectrum[1] is not None and spectrum[1] > spectrum[0]:
         b["spectrum"] = {"start_GHz": float(spectrum[0]), "stop_GHz": float(spectrum[1]), "points": 4001}
+    if driven or method == "driven" or driven_points:
+        b["driven"] = {"points": int(driven_points)} if driven_points else True
     out["brillouin"] = b
     out["output"] = {"fields": {"grid": None}}
     return out
@@ -1092,10 +1101,14 @@ class BrillouinResults:
             o = c["overlap_N_per_W_per_m"]
             rows.append({
                 "mode": c["acoustic_mode"], "frequency_GHz": c["frequency_GHz"], "family": c.get("family") or "",
+                "Q": c.get("mechanical_q_total") if c.get("mechanical_q_total") is not None else c.get("mechanical_q"),
+                "linewidth_MHz": c.get("linewidth_MHz"),
+                "G_peak_LR_per_W_per_m": c.get("gain_peak_biorthogonal_per_W_per_m"),
                 "G_over_Qm_per_W_per_m": c["gain_over_Qm_per_W_per_m"], "G_peak_per_W_per_m": c["gain_peak_per_W_per_m"],
                 "total_mN_per_W_per_m": o["total"][0] * 1e3, "photoelastic_mN_per_W_per_m": o["photoelastic"][0] * 1e3,
                 "moving_boundary_mN_per_W_per_m": o["moving_boundary"][0] * 1e3,
                 "roto_optic_mN_per_W_per_m": o["roto_optic"][0] * 1e3,
+                "fano": c.get("fano_asymmetry"),
                 "m_eff_kg_per_m": c.get("effective_mass_kg_per_m"), "maps": bool(c.get("overlap_file")),
             })
         return rows
@@ -1139,6 +1152,45 @@ class BrillouinResults:
         hi = stop if stop is not None else (sp["frequency_GHz"][-1] if sp else max(fs) * 1.05)
         f = np.linspace(lo, hi, int(points))
         return f, gain_spectrum(f, self.modes, q_m)
+
+    @property
+    def method(self) -> dict[str, Any]:
+        """``{"requested", "used", "reason", "label"}`` (results before ``brillouin.method``: energy)."""
+        b = self.data.get("brillouin") or {}
+        return b.get("method") or {"requested": "energy", "used": "energy", "reason": "results without a gain method",
+                                   "label": "energy-normalised Lorentzians"}
+
+    @property
+    def warnings(self) -> list[str]:
+        return list((self.data.get("brillouin") or {}).get("warnings") or [])
+
+    @property
+    def nonhermitian(self) -> bool:
+        return not ((self.data.get("brillouin") or {}).get("loss") or {}).get("hermitian", True)
+
+    def curves(self, q_m: float | None = None) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Every gain spectrum in the file by method: ``energy`` (Lorentzians; recomputed for ``q_m``),
+        ``modal`` (left/right sum) and ``driven`` (when solved), each (GHz, 1/(W m))."""
+        b = self.data.get("brillouin") or {}
+        sp = b.get("spectrum") or {}
+        out = {"energy": self.spectrum(q_m=q_m)}
+        if sp.get("gain_modal_per_W_per_m"):
+            out["modal"] = (np.asarray(sp["frequency_GHz"]), np.asarray(sp["gain_modal_per_W_per_m"]))
+        sd = b.get("spectrum_driven")
+        if sd:
+            out["driven"] = (np.asarray(sd["frequency_GHz"]), np.asarray(sd["gain_per_W_per_m"]))
+        return out
+
+    def peak(self) -> tuple[float, float] | None:
+        """(GHz, 1/(W m)) of the peak of the spectrum of the method used."""
+        gs = (self.data.get("brillouin") or {}).get("gain_spectrum")
+        if gs:
+            return gs["peak_frequency_GHz"], gs["peak_gain_per_W_per_m"]
+        f, G = self.spectrum()
+        if not len(G):
+            return None
+        k = int(np.argmax(G))
+        return float(f[k]), float(G[k])
 
     def components(self, i: int) -> dict[str, dict[str, complex]]:
         """Per-component overlaps (N/(W m)) of the ``i``-th coupled mode, by mechanism."""

@@ -229,3 +229,41 @@ def plot_sweep(res, x: str, y, by: str | None = None, ax=None, path: str | None 
         ax.legend(fontsize=8)
     ax.grid(alpha=0.3)
     return _finish(ax, path)
+
+
+#: colours and labels of the three gain methods (matplotlib and the UI use the same)
+GAIN_STYLES = {"energy": ("#7f7f7f", "energy-normalised Lorentzians"),
+               "modal": ("#1f77b4", "left/right modal sum"),
+               "driven": ("#d62728", "driven problem")}
+
+
+def plot_gain(g, ax=None, path: str | None = None, log: bool = False, lines: bool = True):
+    """A :class:`capivarax.api.GainSpectrum`: every computed method (the one used thick, the others thin)
+    and a marker per acoustic resonance at ``Re G^`` (left/right peak gain)."""
+    ax = _axes(ax, path, (7, 4.5))
+    order = [m for m in ("energy", "modal", "driven") if m in g.curves and m != g.method] + [g.method]
+    for m in order:
+        f, G = g.curves[m]
+        col, lab = GAIN_STYLES[m]
+        used = m == g.method
+        ax.plot(f, G, color=col, lw=2.0 if used else 1.0, ls="-" if used or m != "energy" else "--",
+                marker="." if m == "driven" and len(f) < 400 else None, ms=3,
+                label=lab + (" (used)" if used else ""), zorder=3 if used else 2)
+    if lines and g.lines:
+        f0 = [ln["frequency_GHz"] for ln in g.lines if ln["gain_peak_per_W_per_m"] is not None]
+        g0 = [ln["gain_peak_per_W_per_m"] for ln in g.lines if ln["gain_peak_per_W_per_m"] is not None]
+        lo, hi = g.frequency_GHz.min(), g.frequency_GHz.max()
+        keep = [(a, b) for a, b in zip(f0, g0) if lo <= a <= hi and b > 0]
+        if keep:
+            ax.plot(*zip(*keep), "o", ms=4, mfc="none", color="k", label="Re G^ per mode", zorder=4)
+    if log:
+        ax.set_yscale("log")
+        top = max(float(np.max(G)) for _, G in g.curves.values())
+        if top > 0:
+            ax.set_ylim(top * 1e-6, top * 2)
+    ax.set_xlabel("frequency (GHz)")
+    ax.set_ylabel("gain (1/(W m))")
+    ax.set_title(f"Brillouin gain, {g.method}" + (f" ({len(g.warnings)} warning(s))" if g.warnings else ""))
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.3)
+    return _finish(ax, path)

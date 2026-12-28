@@ -738,7 +738,11 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
         mechanical_q: 1000             # uniform loss tangent 1/Q_m of every solid (null: none)
         viscosity: false               # true: material viscosity tensors, C -> C - i Omega eta
         viscosity_frequency_GHz: 9     # Omega of the modal eigenproblem (default: frequency_target_GHz)
-        driven: false                  # true or {points: 101}: also solve the driven acoustic problem
+        method: auto                   # gain spectrum: energy | modal | driven | auto (energy if Hermitian,
+                                       # driven if a significant line has Q < driven_below_q, else modal)
+        driven_below_q: 50
+        driven: false                  # true or {start_GHz, stop_GHz, points: 101, per_line: 15}: also solve
+                                       # the driven acoustic problem (always done for method: driven)
         spectrum: {start_GHz: 5, stop_GHz: 15, points: 4001}   # default: around the modes
         maps: true                     # integrand / permittivity-change maps (fem_overlap_*.npz)
 
@@ -748,11 +752,12 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
     reference without modes.
 
     Optics and acoustics share the mesh (solid regions form the elastic domain).  Writes
-    ``results.json``, ``brillouin_modes.csv``, ``brillouin_spectrum.csv`` and, with
-    ``output.fields``, the native FEM files of pump, Stokes, every acoustic mode and the overlap maps.
+    ``results.json``, ``brillouin_modes.csv``, ``brillouin_spectrum.csv``, ``brillouin_gain.csv`` (the method
+    used) and, with ``output.fields``, the native FEM files of pump, Stokes, every acoustic mode and the overlap maps.
     """
-    from .brillouin import (COMPONENTS, MB_COMPONENTS, BrillouinCoupling, gain_spectrum, modal_gain_spectrum,
-                            phase_matching_wavenumber)
+    from .brillouin import (COMPONENTS, GAIN_METHOD_LABELS, GAIN_METHODS, MB_COMPONENTS, BrillouinCoupling,
+                            choose_method, gain_diagnostics, gain_lines, gain_spectrum, gain_warnings,
+                            modal_gain_spectrum, phase_matching_wavenumber)
     from .elastic import ElasticModeSolver, ElasticSettings
 
     t0 = time.time()
@@ -775,6 +780,10 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
     Qm = None if Qm is None else float(Qm)
     viscosity = bool(bcfg.get("viscosity", False))
     driven = bcfg.get("driven", False)
+    method = str(bcfg.get("method", "auto")).lower()
+    if method not in GAIN_METHODS:
+        raise ValueError(f"brillouin.method must be one of {', '.join(GAIN_METHODS)}, not {method!r}")
+    low_q = float(bcfg.get("driven_below_q", 50.0))
     how = str(bcfg.get("stokes_field", "auto")).lower()
     maps = bcfg.get("maps", "significant")
     if maps is True:
@@ -943,10 +952,21 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
                                                   "gain_peak_per_W_per_m": couplings[k]["gain_peak_per_W_per_m"],
                                                   "gain_peak_biorthogonal_per_W_per_m":
                                                       couplings[k].get("gain_peak_biorthogonal_per_W_per_m")}
-        if driven:
+        diag = gain_diagnostics(analysis, not esolver.nonhermitian, range_GHz=(lo, hi), low_q=low_q)
+        used, reason = choose_method(method, diag)
+        warns = gain_warnings(used, diag, analysis, (lo, hi), check_top="stop_GHz" in sp)
+        results["brillouin"]["method"] = {"requested": method, "used": used, "reason": reason,
+                                          "label": GAIN_METHOD_LABELS[used]}
+        results["brillouin"]["warnings"] = warns
+        results["brillouin"]["lines"] = gain_lines(analysis, couplings)
+        if verbose:
+            print(f"  gain method: {used} ({reason})")
+            for w in warns:
+                print(f"  WARNING: {w}")
+        if driven or used == "driven":
             dcfg = driven if isinstance(driven, dict) else {}
             fd = bc.driven_grid(analysis, float(dcfg.get("start_GHz", lo)), float(dcfg.get("stop_GHz", hi)),
-                                int(dcfg.get("points", 101)))
+                                int(dcfg.get("points", 101)), per_line=int(dcfg.get("per_line", 15)))
             dr = bc.driven_spectrum(pump, stokes, q, fd)
             results["brillouin"]["spectrum_driven"] = {
                 "frequency_GHz": fd.tolist(), "gain_per_W_per_m": dr["gain_per_W_per_m"].tolist(),
@@ -954,6 +974,15 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
                 "gain_lorentzian_per_W_per_m": gain_spectrum(fd, couplings).tolist()}
             if verbose:
                 print(f"  driven problem: {len(fd)} frequencies, max G = {dr['gain_per_W_per_m'].max():.4e} 1/(W m)")
+        if used == "driven":
+            sd = results["brillouin"]["spectrum_driven"]
+            fsel, Gsel = np.asarray(sd["frequency_GHz"]), np.asarray(sd["gain_per_W_per_m"])
+        else:
+            fsel, Gsel = f, (G if used == "energy" else Gm)
+        kp = int(np.argmax(Gsel))
+        results["brillouin"]["gain_spectrum"] = {
+            "method": used, "frequency_GHz": fsel.tolist(), "gain_per_W_per_m": Gsel.tolist(),
+            "peak_frequency_GHz": float(fsel[kp]), "peak_gain_per_W_per_m": float(Gsel[kp])}
     if outdir and msh.comm.rank == 0:
         if fem_out:
             for lab, md in (("pump", pump), ("stokes", stokes)):
@@ -988,6 +1017,9 @@ def run_brillouin(cfg: dict[str, Any], base_dir: str = ".", write: bool = True, 
             np.savetxt(os.path.join(outdir, "brillouin_spectrum.csv"),
                        np.c_[sp["frequency_GHz"], sp["gain_per_W_per_m"], sp["gain_modal_per_W_per_m"]], delimiter=",",
                        header="frequency_GHz,gain_per_W_per_m,gain_modal_per_W_per_m", comments="")
+            gs = results["brillouin"]["gain_spectrum"]
+            np.savetxt(os.path.join(outdir, "brillouin_gain.csv"), np.c_[gs["frequency_GHz"], gs["gain_per_W_per_m"]],
+                       delimiter=",", header=f"frequency_GHz,gain_{gs['method']}_per_W_per_m", comments="")
             sd = results["brillouin"].get("spectrum_driven")
             if sd:
                 np.savetxt(os.path.join(outdir, "brillouin_spectrum_driven.csv"),

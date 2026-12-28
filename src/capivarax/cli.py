@@ -70,7 +70,13 @@ def main(argv: list[str] | None = None) -> int:
             if b.get("strongest_mode"):
                 st = b["strongest_mode"]
                 print(f"strongest: acoustic mode {st['acoustic_mode']} at {st['frequency_GHz']:.6f} GHz, "
-                      f"peak gain {st['gain_peak_per_W_per_m']:.6g} 1/(W m)")
+                      f"energy-normalised peak gain {st['gain_peak_per_W_per_m']:.6g} 1/(W m)")
+            gs, me = b.get("gain_spectrum"), b.get("method") or {}
+            if gs:
+                print(f"gain ({me.get('label', gs['method'])}, method {me.get('requested', '?')}): peak "
+                      f"{gs['peak_gain_per_W_per_m']:.6g} 1/(W m) at {gs['peak_frequency_GHz']:.6f} GHz")
+            for w in b.get("warnings") or []:
+                print(f"warning: {w}")
             return 0
         if res.get("physics") == "chi2":
             return 0  # run() printed the modes and the selected coupling
