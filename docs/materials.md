@@ -49,6 +49,26 @@ Named components are mirrored for stiffness and viscosity. From the independent 
 (`c22=c11, c23=c13, c55=c44, c66=(c11-c12)/2`, and for 3m `c24=-c14, c56=c14`); `trigonal_3m`
 photoelastic tensors use the (non-symmetric) Nye form. Anything else: give the full 6x6 list.
 
+## Looking at a material
+The **Material library** tab of `capivarax ui` (`docs/ui.md`) shows everything below. From Python:
+
+```python
+import numpy as np
+from capivarax import crystal
+from capivarax.materials import load_library, describe_model
+
+ln = load_library(["numbat"])["LiNbO3_1973_Auld"]
+n = crystal.plane_directions(np.arange(0, 360), normal="y")      # wafer plane, from z to x
+w = crystal.acoustic_waves(ln.stiffness_lab({"lab_axes": {"y": "X", "z": "Y"}}), ln.density, n)
+w["v"], w["group"], w["power_angle_deg"]                         # 3 waves, fastest first; slowness = 1/v
+o = crystal.optical_waves(ln.eps_lab(1.55), n)                   # o["index"], o["ray"], o["walkoff_deg"]
+p = crystal.in_plane_components(ln, "photoelastic", np.arange(0, 360))  # (360, 6, 6), axes turn with the guide
+
+si3n4 = load_library(["builtin"])["Si3N4"].optical.models["n"]
+crystal.material_dispersion(si3n4, [1.31, 1.55])                 # n, group_index, beta2, D
+describe_model(si3n4)["rows"]                                    # Sellmeier coefficients with their meaning
+```
+
 ## Built-in materials
 `Vacuum, Air (Ciddor), SiO2 (Malitson), Si (Li 1980, tabulated 1.2-14 um), Si3N4 (Luke 2015),
 LiNbO3 (congruent, Zelmon 1997), Al2O3 (sapphire, Malitson), KTP (Kato 2002)`.

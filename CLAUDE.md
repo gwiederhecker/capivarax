@@ -116,6 +116,8 @@ api.mesh_convergence(m, [2, 1, 0.5], lambda s: {"neff": s.solve(1.55, 1)[0].neff
 * `src/capivarax/builder.py`: the geometry API (no FEM imports at module level);
   `src/capivarax/api.py`: live simulations, FEM data, matrices, sweeps; `plotting.py`: plots.
 * `src/capivarax/geometry.py`: YAML geometry -> gmsh mesh; `runner.py`: `capivarax run`.
+* `src/capivarax/crystal.py`: bulk plane waves (slowness, index surfaces), rotated tensor components, material
+  dispersion; shown by the UI's Material library tab (`ui/library_tab.py`, `ui/library_view.py`).
 * Solvers: `solver.py` (optics), `elastic.py` (acoustics), `brillouin.py`; UI in `src/capivarax/ui`
   (holds no physics: it edits the YAML and runs the CLI).
 * Tests: `pytest -m "not slow"` (needs the conda env from `environment.yml`, Linux/macOS or WSL).
